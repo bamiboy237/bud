@@ -13,6 +13,7 @@ import logging
 import os
 import sqlite3
 from collections.abc import Awaitable, Callable, Generator
+from contextvars import Context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -70,7 +71,7 @@ class Item:
         shown: dict[str, Any] = {"id": self.id, "kind": self.kind, "title": self.title}
         shown["status"] = self.status
         if self.due_at is not None:
-            shown["due"] = self.due_at.isoformat(timespec="minutes")
+            shown["due"] = self.due_at.astimezone(UTC).isoformat(timespec="seconds")
         return shown
 
 
@@ -196,6 +197,7 @@ class Background:
         )
         if created:
             self._watch(item)
+            self._notify_changed(item, item.status)
         return item
 
     def follow_up(
@@ -221,6 +223,7 @@ class Background:
         )
         if created:
             self._watch(item)
+            self._notify_changed(item, item.status)
         return item
 
     def start(
@@ -249,34 +252,42 @@ class Background:
         )
         if created:
             self._watch(item)
+            self._notify_changed(item, item.status)
         return item
 
-    def cancel(self, session_id: str, id: int) -> bool:
+    def cancel_by_id(self, session_id: str, item_id: int) -> bool:
         """Call on the event loop: it cancels the task that follows the item."""
-        item = self._get(id)
+        if not 1 <= item_id <= 2**63 - 1:
+            return False
+        item = self._get(item_id)
         if item is None or item.session_id != session_id:
             return False
-        if not (self._claim(id, "waiting", "cancelled") or self._claim(id, "running", "cancelled")):
+        if item.status not in ("waiting", "running") or not self._claim(
+            item_id, item.status, "cancelled"
+        ):
             return False
-        task = self._tasks.pop(id, None)
+        task = self._tasks.pop(item_id, None)
         if task is not None:
             task.cancel()  # a command's process group is killed and reaped by shell.run
+        self._notify_changed(item, "cancelled")
         return True
+
+    cancel = cancel_by_id
 
     def stop_commands(self, session_id: str) -> int:
         """Stop this chat's running commands, as /stop does; reminders keep waiting."""
         stopped = 0
         for item in self.items(session_id):
-            if item.kind == "command" and self.cancel(session_id, item.id):
+            if item.kind == "command" and self.cancel_by_id(session_id, item.id):
                 stopped += 1
         return stopped
 
     def _watch(self, item: Item) -> None:
         if item.id in self._tasks:
             return
-        task = asyncio.get_running_loop().create_task(self._follow(item))
+        task = asyncio.get_running_loop().create_task(self._follow(item), context=Context())
         self._tasks[item.id] = task
-        task.add_done_callback(lambda _: self._tasks.pop(item.id, None))
+        task.add_done_callback(lambda _: self._tasks.pop(item.id, None), context=Context())
 
     async def _follow(self, item: Item) -> None:
         try:
@@ -298,6 +309,7 @@ class Background:
             await asyncio.sleep(min(wait, CHECK_SECONDS))
         if item.status == "waiting" and not self._claim(item.id, "waiting", "running"):
             return
+        self._notify_changed(item, "running")
         while True:
             try:
                 if item.kind == "follow_up":
@@ -310,6 +322,7 @@ class Background:
                     accepted = self._publish(item, "done", text)
                 if accepted:
                     self._claim(item.id, "running", "done")
+                    self._notify_changed(item, "done")
                     return
             except Exception:
                 logger.exception("Timer %d could not deliver. It will retry.", item.id)
@@ -375,6 +388,16 @@ class Background:
             logger.warning("Did not save background log %d: %s", item.id, exc)
             return None
 
+    def _notify_changed(self, item: Item, status: str) -> None:
+        broadcast = getattr(self.hub, "broadcast", None)
+        if broadcast is None:
+            return
+        broadcast(
+            item.session_id,
+            "background.changed",
+            {"id": item.id, "kind": item.kind, "status": status},
+        )
+
     def _publish(self, item: Item, status: str, text: str, log: Path | None = None) -> bool:
         if self.hub is None:
             logger.warning("Background item %d finished before the hub was bound", item.id)
@@ -420,14 +443,17 @@ class Background:
         def session(ctx: RunContext[None]) -> str | None:
             metadata = ctx.metadata or {}
             if metadata.get("bud_task_id") is not None:
-                return None  # a job's own session is not where the owner reads
+                return None  # A job's own session is not where the owner reads.
             found = metadata.get("bud_session_id")
             return found if isinstance(found, str) and found else None
 
         def owner_words(ctx: RunContext[None]) -> str | None:
             """The owner's own request for this turn. A job report or other turn the owner
             did not write has none, and cannot start background work."""
-            found = (ctx.metadata or {}).get("bud_request")
+            metadata = ctx.metadata or {}
+            if metadata.get("bud_occurrence_id") is not None:
+                return None
+            found = metadata.get("bud_request")
             return found if isinstance(found, str) and found.strip() else None
 
         def source(ctx: RunContext[None]) -> str:
@@ -474,11 +500,7 @@ class Background:
                 at: ISO time with a UTC offset.
             """
             where = session(ctx)
-            if (
-                where is None
-                or owner_words(ctx) is None
-                or (ctx.metadata or {}).get("bud_occurrence_id") is not None
-            ):
+            if where is None or owner_words(ctx) is None:
                 return {"error": "Only the owner can ask for a follow-up in their chat."}
             due = due_time(minutes_from_now, at)
             if isinstance(due, str):
@@ -548,7 +570,7 @@ class Background:
                 id: The id from remind_me, run_in_background, or list_background.
             """
             where = session(ctx)
-            if where is None or not background.cancel(where, id):
+            if where is None or not background.cancel_by_id(where, id):
                 return {"error": f"Nothing waiting or running has id {id} in this chat."}
             return {"cancelled": id}
 

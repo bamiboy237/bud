@@ -147,6 +147,21 @@ from bud.world.store import World
 logger = logging.getLogger(__name__)
 # Workspace reads that never ask: the harness FileSystem tools and read_document.
 FILE_READS = WORKSPACE_READ_TOOLS | {DOCUMENT_TOOL}
+WORKSPACE_MEDIA_TYPES = {
+    ".gif": "image/gif",
+    ".htm": "text/html",
+    ".html": "text/html",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".log": "text/plain",
+    ".markdown": "text/markdown",
+    ".md": "text/markdown",
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".txt": "text/plain",
+    ".webp": "image/webp",
+}
 
 
 def _noop() -> None:
@@ -170,6 +185,9 @@ class NewMessage(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list, max_length=5)
     origin: MessageOrigin = Field(default_factory=MessageOrigin)
     message_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+    supersedes_message_id: str | None = Field(
         default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$"
     )
 
@@ -1426,15 +1444,30 @@ def _create_app(
 
     @app.get("/sessions/{session_id}/conversation")
     def get_conversation(session_id: str) -> dict:
-        require_session(session_id)
-        data = runner.snapshot(session_id).model_dump()
+        data = get_session(session_id).model_dump()
         data["transcript"] = [web_source_payload(turn) for turn in data["transcript"]]
         return data
 
     @app.get("/sessions/{session_id}")
     def get_session(session_id: str) -> Snapshot:
         require_session(session_id)
-        return runner.snapshot(session_id)
+        state = runner.snapshot(session_id)
+        state.background_items = [item.view() for item in background.items(session_id)]
+        return state
+
+    @app.get("/session")
+    def get_primary_session() -> Snapshot:
+        session_id = log.existing_primary_session()
+        if session_id is None:
+            raise HTTPException(404, "No primary session.")
+        return get_session(session_id)
+
+    @app.post("/sessions/{session_id}/background/{item_id}/cancel")
+    async def cancel_background_item(session_id: str, item_id: int) -> dict:
+        require_session(session_id)
+        if not background.cancel_by_id(session_id, item_id):
+            raise HTTPException(404, "No active background item with that ID.")
+        return {"ok": True, "id": item_id}
 
     @app.get("/sessions/{session_id}/source/{seq}")
     def get_source(session_id: str, seq: int) -> dict:
@@ -1467,6 +1500,23 @@ def _create_app(
             "date": datetime.fromtimestamp(info.st_mtime_ns / 1e9, tz=UTC).date().isoformat(),
             "content": content,
         }
+
+    @app.get("/workspace/file")
+    def get_workspace_file(path: str) -> Response:
+        content = read_workspace_bytes(workspace, path, limit=ATTACHMENT_BYTES)
+        if content is None:
+            raise HTTPException(404, "Unknown workspace file.")
+        media_type = WORKSPACE_MEDIA_TYPES.get(
+            Path(path).suffix.lower(), "application/octet-stream"
+        )
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        if media_type in ("text/html", "image/svg+xml"):
+            headers["Content-Security-Policy"] = (
+                "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; img-src data: blob:; "
+                "form-action 'none'; base-uri 'none'"
+            )
+        return Response(content, media_type=media_type, headers=headers)
 
     @app.get("/sessions/{session_id}/tasks/{task_id}")
     def get_task(session_id: str, task_id: int) -> dict:
@@ -1546,6 +1596,7 @@ def _create_app(
                 message.message_id or uuid4().hex,
                 message.origin.model_dump(),
                 attachments=message.attachments,
+                supersedes_message_id=message.supersedes_message_id,
             )
         except QueueFull as exc:
             raise HTTPException(429, str(exc)) from None

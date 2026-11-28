@@ -142,7 +142,7 @@ class Harness:
                         "load_tool_result",
                         "keep_tool_result",
                     }
-                    if self.policy.decide(name) == "allow"
+                    if name != "read_webpage" and self.policy.decide(name) == "allow"
                 },
                 max_retries=harness_cfg.code_mode_max_retries,
                 max_tool_calls=harness_cfg.code_mode_max_tool_calls,

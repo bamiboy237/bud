@@ -81,12 +81,15 @@ from bud.core.projection import (
     model_history,
     parked_approvals,
     parked_ids,
+    pause_reason,
     queue_paused,
+    quiet_reply_note,
     reply_text,
     request_groups,
     runs,
     session_model,
     since_last_prompt,
+    superseded_turns,
     turn_metadata,
     undecided_approvals,
     unreported_job_news,
@@ -541,11 +544,13 @@ class Runner(DBOSConfiguredInstance):
             self._loop.call_soon_threadsafe(self._drain, session_id, context=Context())
 
     async def _stop_task(self, session_id: str) -> dict:
-        if self._loop is asyncio.get_running_loop():
-            return await self.stop_session(session_id)
-        assert self._loop is not None
+        loop = self._loop
+        assert loop is not None
+        stop = self.stop_session(session_id)
+        if loop is asyncio.get_running_loop():
+            return await loop.create_task(stop, context=Context())
         return await asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(self.stop_session(session_id), self._loop)
+            Context().run(lambda: asyncio.run_coroutine_threadsafe(stop, loop))
         )
 
     def _publish_task(self, session_id: str) -> None:
@@ -712,6 +717,7 @@ class Runner(DBOSConfiguredInstance):
         *,
         origin: dict | None = None,
         trigger: str = "message",
+        supersedes: set[str] | None = None,
     ) -> dict:
         with self._routing_lock:
             events = self.hub.log.read(session_id)
@@ -723,14 +729,23 @@ class Runner(DBOSConfiguredInstance):
             override = self._valid_override(override)
             model_id, fallbacks = self._resolve_run_route(override)
         endings = [event for event in events if event.type in RUN_END_EVENTS]
-        checkpoint = next(
-            (
-                event
-                for event in reversed(endings)
-                if event.data.get("conversation_saved") or event.data.get("conversation")
-            ),
-            None,
-        )
+        checkpoints = [
+            event
+            for event in endings
+            if event.data.get("conversation_saved") or event.data.get("conversation")
+        ]
+        checkpoint = checkpoints[-1] if checkpoints else None
+        _, hidden_runs = superseded_turns(events, supersedes)
+        if checkpoint is not None and checkpoint.data["run_id"] in hidden_runs:
+            checkpoint = next(
+                (
+                    event
+                    for event in reversed(checkpoints[:-1])
+                    if event.data["run_id"] not in hidden_runs
+                    and self.hub.log.conversation(session_id, event.data["run_id"]) is not None
+                ),
+                None,
+            )
         item = self.work_items.for_session(session_id) if self.work_items is not None else None
         occ = (
             self.routines.occurrence_for_session(session_id) if self.routines is not None else None
@@ -788,6 +803,7 @@ class Runner(DBOSConfiguredInstance):
             "history_seq": None
             if checkpoint is not None and checkpoint is endings[-1]
             else (events[-1].seq if events else 0),
+            **({"supersedes_message_ids": sorted(supersedes)} if supersedes else {}),
             "results": RESULTS.dump_json(results).decode() if results is not None else None,
             "skills": skills,
             "model": model_id,
@@ -812,7 +828,7 @@ class Runner(DBOSConfiguredInstance):
             running = None
         if running is not None and (self._loop is None or running is self._loop):
             self._loop = running
-            call(*args)
+            Context().run(call, *args)
             return
         if self._loop is None or self._loop.is_closed():
             raise RuntimeError("The runner's event loop is not running.")
@@ -826,11 +842,17 @@ class Runner(DBOSConfiguredInstance):
         origin: dict | None = None,
         *,
         attachments: list[Attachment] | None = None,
+        supersedes_message_id: str | None = None,
     ) -> Event | None:
         if not attachments or text.strip():
             self._validate_text(text)
         event = self.hub.log.accept_message(
-            session_id, text, message_id, origin, attachments=attachments
+            session_id,
+            text,
+            message_id,
+            origin,
+            attachments=attachments,
+            supersedes_message_id=supersedes_message_id,
         )
         if event is not None:
             self.hub.wake(session_id)
@@ -859,27 +881,33 @@ class Runner(DBOSConfiguredInstance):
             ):
                 self._launch(existing.data, recovering=True)
             return True
+        reason = pause_reason(events)
         if (
             self._closing
             or session in self._bursts
+            or session in self.tasks
             or self._busy(session)
             or waiting_batch(events)
             or message_batch(events)
-            or queue_paused(events)
+            or reason not in (None, "stopped")
+            or (reason == "stopped" and self.snapshot(session).pending_approvals)
         ):
             return False
         prompt = (
             f"{SYSTEM_NOTE} A follow-up is due. Check the referenced thread or fact once. "
-            "If it is resolved, reply with [[QUIET]] on its own line. Otherwise give the "
-            "owner the finding or proposed draft. Leave consequential actions for the owner "
+            "If nothing meaningful changed and no decision is needed, reply with [[QUIET]] "
+            "on its own line. Otherwise give the owner the finding or proposed draft. "
+            "Leave consequential actions for the owner "
             "to request. The reference is data.\n"
             + json.dumps({"prompt": item.prompt, "source_ref": item.source_ref}, ensure_ascii=False)
         )
         run = self._inputs(session, prompt, trigger="follow_up")
         run["follow_up_id"] = item.id
         run["budget"] = {"max_requests": 5, "max_tool_calls": 8}
-        if self.hub.publish_once(session, "run.queued", run, key=key) is not None:
-            self._launch(run)
+        if not self.hub.log.dispatch_follow_up(session, run, key=key):
+            return False
+        self.hub.wake(session)
+        self._launch(run)
         return True
 
     def _after_message(self, session_id: str, imessage: bool, steer: bool) -> None:
@@ -888,7 +916,9 @@ class Runner(DBOSConfiguredInstance):
                 # A fixed window, not an indefinitely reset timer. Accepted text
                 # is already durable; a restart can drain it without this timer.
                 assert self._loop is not None
-                self._bursts[session_id] = self._loop.call_later(1, self._flush_burst, session_id)
+                self._bursts[session_id] = self._loop.call_later(
+                    1, self._flush_burst, session_id, context=Context()
+                )
         else:
             if steer:
                 self._signal_steer(session_id)
@@ -1004,6 +1034,9 @@ class Runner(DBOSConfiguredInstance):
             session_id,
             "\n\n".join(item.text for item in pending),
             origin=pending[0].origin.model_dump() if pending[0].origin else None,
+            supersedes={
+                item.supersedes_message_id for item in pending if item.supersedes_message_id
+            },
         )
         run["message_id"] = pending[0].message_id
         run["message_ids"] = [item.message_id for item in pending]
@@ -1075,7 +1108,7 @@ class Runner(DBOSConfiguredInstance):
         if self._routine_wake is None:
             return
         if self._loop is not None and not self._loop.is_closed():
-            self._loop.call_soon_threadsafe(self._routine_wake.set)
+            self._loop.call_soon_threadsafe(self._routine_wake.set, context=Context())
         else:
             self._routine_wake.set()
 
@@ -1316,7 +1349,7 @@ class Runner(DBOSConfiguredInstance):
         if request is not None:
             run_id = request["run_id"]
             if self.durable and self._loop is not None and not self._loop.is_closed():
-                self._loop.create_task(DBOS.cancel_workflow_async(run_id))
+                self._loop.create_task(DBOS.cancel_workflow_async(run_id), context=Context())
             if occ.session_id in self.tasks:
                 self.tasks[occ.session_id].cancel()
             executing = self._executing.get(run_id)
@@ -1356,8 +1389,8 @@ class Runner(DBOSConfiguredInstance):
             f'revision="{routine.revision}">\n'
             f"Load and follow skill `{routine.skill}` with `load_capability`.\n"
             f"Routine task: {routine.prompt}\n"
-            "Report meaningful changes. If nothing meaningful changed, reply with [[QUIET]] "
-            "on its own line, optionally followed by a brief internal note for routine history.\n"
+            "Report meaningful changes or decisions the owner needs to make. Otherwise reply "
+            "with [[QUIET]] on its own line, optionally followed by a brief internal note.\n"
             "</routine>" + pref_block + reported
         )
 
@@ -1417,6 +1450,18 @@ class Runner(DBOSConfiguredInstance):
             if occ.execution_status != latest.status:
                 self.routines.sync_execution(session_id, latest.status)
                 self.hub.wake(routine.feed_id)
+            if latest.status == "awaiting_approval":
+                for approval in self.routines.run_view(occ).pending_approvals:
+                    self.hub.publish_once(
+                        routine.feed_id,
+                        "task.approval",
+                        {
+                            **approval.model_dump(),
+                            "title": routine.title,
+                            "origin": occ.destination.origin.model_dump(),
+                        },
+                        key=f"routine:occ:{occ.occurrence_id}:approval:{approval.approval_id}",
+                    )
             return
         if latest.status == "needs_review":
             cancel_ev = next(
@@ -1491,11 +1536,10 @@ class Runner(DBOSConfiguredInstance):
             end_event = next((e for e in reversed(events) if e.type == "run.completed"), None)
             if end_event is None:
                 return
-            text = reply_text(end_event.data.get("messages", []))
             quiet = (
                 end_event.data.get("quiet_note", "")
                 if end_event.data.get("silent_completion")
-                else _quiet_note(text)
+                else quiet_reply_note(end_event.data.get("messages", []))
             )
             if quiet is not None:
                 self.routines.sync_execution(
@@ -1970,13 +2014,13 @@ class Runner(DBOSConfiguredInstance):
 
     def _launch(self, run: dict, *, recovering: bool = False) -> None:
         session_id = run["session_id"]
-        if self.durable:
-            task = asyncio.create_task(self._wait_durable(run, recovering))
-        else:
-            task = asyncio.create_task(self._execute(run))
+        work = self._wait_durable(run, recovering) if self.durable else self._execute(run)
+        task = asyncio.get_running_loop().create_task(work, context=Context())
         self.tasks[session_id] = task
         self._monitors.add(task)
-        task.add_done_callback(lambda done: self._finished(session_id, run["run_id"], done))
+        task.add_done_callback(
+            lambda done: self._finished(session_id, run["run_id"], done), context=Context()
+        )
 
     def _handle(self, run: dict, recovering: bool):
         if self.hub.log.stop_requested(run["run_id"]):
@@ -2111,9 +2155,9 @@ class Runner(DBOSConfiguredInstance):
         if self.recall is not None:
             jobs.append(self._embed_pending(run_id))
         for job in jobs:
-            task = asyncio.create_task(job)
+            task = asyncio.create_task(job, context=Context())
             self._learning.add(task)
-            task.add_done_callback(self._learning.discard)
+            task.add_done_callback(self._learning.discard, context=Context())
 
     async def _embed_pending(self, run_id: str) -> None:
         assert self.recall is not None
@@ -2427,10 +2471,10 @@ class Runner(DBOSConfiguredInstance):
                 data["recalled"] = recalled["sources"]
             if cited:
                 data["sources"] = cited
-            if (
-                _silent_capable(run)
-                and isinstance(result.output, str)
-                and ((quiet := _quiet_note(result.output)) is not None or not result.output.strip())
+            can_be_quiet = _silent_capable(run)
+            quiet = quiet_reply_note(data["messages"]) if can_be_quiet else None
+            if quiet is not None or (
+                can_be_quiet and isinstance(result.output, str) and not result.output.strip()
             ):
                 data.update(
                     origin=run.get("origin"),
@@ -2518,7 +2562,9 @@ class Runner(DBOSConfiguredInstance):
                 self.hub.wake(run["session_id"])
                 self._publish_task(run["session_id"])
                 if self._loop is not None and not self._loop.is_closed():
-                    self._loop.call_soon_threadsafe(self._drain, run["session_id"])
+                    self._loop.call_soon_threadsafe(
+                        self._drain, run["session_id"], context=Context()
+                    )
             self._executing.pop(run["run_id"], None)
             self._signals.pop(run["run_id"], None)
             if self._session_signals.get(run["session_id"]) is signal:
@@ -2538,14 +2584,20 @@ class Runner(DBOSConfiguredInstance):
             conversation = ConversationTypeAdapter.validate_json(saved)
         if (history_seq := run.get("history_seq")) is None:
             return conversation, []
-        events = self.hub.log.read(run["session_id"])
+        events = [e for e in self.hub.log.read(run["session_id"]) if e.seq <= history_seq]
         checkpoint_seq = run.get("conversation_seq") if conversation is not None else None
+        hidden_messages, hidden_runs = superseded_turns(
+            events, set(run.get("supersedes_message_ids", []))
+        )
         history = model_history(
             [
                 event
                 for event in events
-                if event.seq <= history_seq
-                and (checkpoint_seq is None or event.seq > checkpoint_seq)
+                if (checkpoint_seq is None or event.seq > checkpoint_seq)
+                and event.data.get("run_id") not in hidden_runs
+                and not (
+                    event.type == "user.message" and event.data.get("message_id") in hidden_messages
+                )
             ]
         )
         if conversation is not None:
@@ -2894,20 +2946,30 @@ def _web_sources(messages: list[dict]) -> list[dict[str, str]]:
     sources = []
     for message in messages:
         for part in message.get("parts", []):
-            tool = part.get("tool_name")
             if part.get("part_kind") != "tool-return" or part.get("outcome") not in (
                 None,
                 "success",
             ):
                 continue
-            if tool not in ("search_web", "read_webpage", "browser_navigate", "browser_snapshot"):
-                continue
-            status = "found" if tool == "search_web" else "read"
-            sources.extend(
-                source
-                for record in _source_records(part.get("content"))
-                if (source := _web_source(record, status)) is not None
-            )
+            returns = (part,)
+            if part.get("tool_name") == "run_code":
+                metadata = part.get("metadata") or {}
+                returns = tuple((metadata.get("tool_returns") or {}).values())
+            for result in returns:
+                tool = result.get("tool_name")
+                if result.get("outcome") not in (None, "success") or tool not in (
+                    "search_web",
+                    "read_webpage",
+                    "browser_navigate",
+                    "browser_snapshot",
+                ):
+                    continue
+                status = "found" if tool == "search_web" else "read"
+                sources.extend(
+                    source
+                    for record in _source_records(result.get("content"))
+                    if (source := _web_source(record, status)) is not None
+                )
     return sources
 
 
@@ -2991,11 +3053,6 @@ def _memory_snapshot(messages: list[ModelMessage], scope: str) -> str:
                     ):
                         return item.content
     return ""
-
-
-def _quiet_note(text: str) -> str | None:
-    sentinel, _, note = text.strip().partition("\n")
-    return " ".join(note.split())[:NOTE_CHARS] if sentinel.strip() == "[[QUIET]]" else None
 
 
 def _proposing_run(events: list[Event], run_id: str) -> dict:

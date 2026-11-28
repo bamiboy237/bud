@@ -3,7 +3,7 @@
 from contextlib import suppress
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from pydantic_ai.messages import (
     ModelMessage,
     ModelMessagesTypeAdapter,
@@ -69,6 +69,7 @@ class Turn(BaseModel):
     task_id: int | None = None
     # The event that holds this turn, so a client can jump to it.
     seq: int | None = None
+    message_id: str | None = None
     # What the reply's [S1]-style tags cite: session_id, seq, date, and a display label.
     sources: dict[str, dict] | list[WebSource] | None = None
     web_sources: list[WebSource] | None = None
@@ -105,6 +106,7 @@ class PendingApproval(BaseModel):
     # Why the call waits: the reviewer's fixed-text reason, and facts Bud looked up itself,
     # such as which site a browser tab really shows.
     review: dict[str, Any] | None = None
+    require_full_preview: bool = False
     # True when the owner may grant this tool standing permission from the card.
     grantable: bool = False
     task_id: int | None = None
@@ -115,12 +117,29 @@ class PendingApproval(BaseModel):
     next_run_at: str | None = None
     timezone: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_full_preview(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            review = data.get("review") or {}
+            if isinstance(review, dict) and (
+                data.get("require_full_preview") is True
+                or review.get("require_full_preview") is True
+            ):
+                return {
+                    **data,
+                    "require_full_preview": True,
+                    "review": {**review, "require_full_preview": True},
+                }
+        return data
+
 
 class QueuedMessage(BaseModel):
     message_id: str
     text: str
     origin: MessageOrigin | None = None
     attachments: list[Attachment] = Field(default_factory=list)
+    supersedes_message_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 TERMINAL_SETUP_STATUSES = frozenset({"connected", "cancelled", "rejected", "dismissed"})
@@ -291,6 +310,7 @@ class Snapshot(BaseModel):
     recent_runs: list[RunView] = Field(default_factory=list)
     tasks: list[TaskView] = Field(default_factory=list)
     routines: list[RoutineView] = Field(default_factory=list)
+    background_items: list[dict[str, Any]] = Field(default_factory=list)
     # Internal session preference. Clients still receive the existing snapshot fields.
     model: str | None = Field(default=None, exclude=True)
 
@@ -510,15 +530,109 @@ def spiral_notes(message: dict) -> set[str]:
     return {note["text"] for note in mark.get("notes", [])}
 
 
+def quiet_note(text: str) -> str | None:
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if line.strip() == "[[QUIET]]":
+            return " ".join(" ".join(lines[index + 1 :]).split())[:300]
+    return None
+
+
+def quiet_reply_note(messages: list[dict]) -> str | None:
+    for message in messages:
+        if message.get("kind") == "response":
+            note = quiet_note(_response_text(message))
+            if note is not None:
+                return note
+    return None
+
+
+def superseded_turns(
+    events: list[Event], targets: set[str] | None = None
+) -> tuple[set[str], set[str]]:
+    """Find replaced inputs and their runs, keeping any turn with a successful reply."""
+    users = [event.data for event in events if event.type == "user.message"]
+    replaced = (targets or set()) | {
+        data["supersedes_message_id"] for data in users if data.get("supersedes_message_id")
+    }
+    if not replaced:
+        return set(), set()
+    message_runs = {
+        data["message_id"]: data["run_id"]
+        for data in users
+        if data.get("message_id") and data.get("run_id")
+    }
+    parents: dict[str, str] = {}
+    replied: set[str] = set()
+    for event in events:
+        data = event.data
+        if event.type == "message.dispatched":
+            message_runs[data["message_id"]] = data["run_id"]
+        elif event.type == "run.queued":
+            for message_id in data.get("message_ids") or [data.get("message_id")]:
+                if message_id:
+                    message_runs.setdefault(message_id, data["run_id"])
+            if parent := data.get("continuation_of"):
+                parents[data["run_id"]] = parent
+        elif (
+            event.type == "run.completed"
+            and not data.get("silent_completion")
+            and not data.get("quiet")
+            and (data.get("report") or reply_text(data.get("messages", [])).strip())
+        ):
+            replied.add(data["run_id"])
+    for child, parent in reversed(parents.items()):
+        if child in replied:
+            replied.add(parent)
+    hidden_messages = {
+        data["message_id"]
+        for data in users
+        if data.get("message_id") in replaced
+        and message_runs.get(data["message_id"]) not in replied
+    }
+    hidden_runs = {message_runs[mid] for mid in hidden_messages if mid in message_runs}
+    for child, parent in parents.items():
+        if parent in hidden_runs and child not in replied:
+            hidden_runs.add(child)
+    return hidden_messages, hidden_runs
+
+
 def snapshot(session_id: str, events: list[Event]) -> Snapshot:
     transcript: list[Turn] = []
     blocks: dict[str, str] = {}
     run_turns: dict[str, Turn] = {}
     steered_slots: dict[str, list[Turn]] = {}
+    hidden_messages, hidden_runs = superseded_turns(events)
+    quiet_capable = {
+        event.data["run_id"]
+        for event in events
+        if event.type == "run.queued"
+        and (event.data.get("occurrence_id") or event.data.get("follow_up_id"))
+    }
+    quiet_runs = {
+        event.data["run_id"]
+        for event in events
+        if event.type in ("run.waiting", "run.completed")
+        and (
+            event.data.get("silent_completion")
+            or (
+                event.data["run_id"] in quiet_capable
+                and quiet_reply_note(event.data.get("messages", [])) is not None
+            )
+        )
+    }
     for event in events:
+        if event.data.get("run_id") in hidden_runs and event.type != "user.message":
+            continue
         match event.type:
             case "user.message":
-                if event.data.get("steered") and (steered_run := event.data.get("run_id")):
+                if event.data.get("message_id") in hidden_messages:
+                    continue
+                if (
+                    event.data.get("steered")
+                    and (steered_run := event.data.get("run_id"))
+                    and steered_run not in hidden_runs
+                ):
                     # Reserve a pre-steer assistant slot right before the steered message;
                     # empty slots are pruned once the transcript finishes.
                     slot = Turn(role="assistant", text="")
@@ -529,12 +643,13 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
                         role="user",
                         text=event.data["text"],
                         seq=event.seq,
+                        message_id=event.data.get("message_id"),
                         attachments=event.data.get("attachments", []),
                     )
                 )
                 blocks = {}
             case "run.waiting" | "run.completed":
-                if event.data.get("silent_completion"):
+                if event.data["run_id"] in quiet_runs:
                     continue
                 report = event.data.get("report")
                 run_id = event.data["run_id"]
@@ -608,6 +723,8 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
             case "text.reset" | "text.delta":
                 # Logs written before text became live-only stored each streamed piece.
                 run_id = event.data["run_id"]
+                if run_id in quiet_runs:
+                    continue
                 if run_id not in run_turns:
                     run_turns[run_id] = Turn(role="assistant", text="")
                     transcript.append(run_turns[run_id])
@@ -643,7 +760,7 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
         status=state,
         queue_paused=paused,
         queued_messages=queued_messages(events),
-        recent_runs=recent[-20:],
+        recent_runs=[run for run in recent if run.run_id not in hidden_runs][-20:],
         pending_approvals=[
             PendingApproval.model_validate(
                 {
