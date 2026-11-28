@@ -78,7 +78,8 @@ enum Citations {
                 .queryItems?
                 .first(where: { $0.name == "path" })?
                 .value
-            guard let path, !path.isEmpty else { return nil }
+            let raw = path ?? String(url.path().dropFirst())
+            guard let path = WorkspacePath.relative(raw) else { return nil }
             return .workspace(path: path)
         }
         guard let seq = Int(url.lastPathComponent) else { return nil }

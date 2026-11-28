@@ -5,6 +5,37 @@ import Testing
 @MainActor
 struct RunFailureTests {
     @Test
+    func resendingRemovesTheFailedTurnAndPostsItsMessageID() async throws {
+        let (requests, driver) = AsyncStream<URLRequest>.makeStream()
+        let companion = Companion()
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":1,"type":"user.message","data":{"message_id":"old","text":"hey bud"}}"#)))
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":2,"type":"run.failed","data":{"run_id":"failed","reason":"Stopped"}}"#)))
+        companion.connectForTesting(BudConnection(base: URL(string: "http://127.0.0.1:1")!, token: "test") { request in
+            driver.yield(request)
+            return (Data(#"{"accepted":true}"#.utf8), HTTPURLResponse(
+                url: request.url!, statusCode: 202, httpVersion: nil, headerFields: nil)!)
+        })
+        companion.editAndResendFailedTurn()
+        #expect(companion.draft == "hey bud")
+        companion.send()
+        #expect(companion.turns.isEmpty)
+
+        var iterator = requests.makeAsyncIterator()
+        let request = try #require(await iterator.next())
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(request.url?.path() == "/sessions/s1/messages")
+        #expect(body["supersedes_message_id"] as? String == "old")
+
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":3,"type":"user.message","data":{"message_id":"new","supersedes_message_id":"old","text":"hey bud"}}"#)))
+        #expect(companion.turns.filter(\.fromOwner).map(\.text) == ["hey bud"])
+        driver.finish()
+    }
+
+    @Test
     func liveRunFailedReusesStructuredReasonKindAndNextAndClearsPartialReply() throws {
         let companion = Companion()
         companion.apply(snapshot: ["last_seq": 1])

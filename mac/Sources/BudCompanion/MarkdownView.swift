@@ -117,6 +117,8 @@ private struct SelectableLayout {
     }
 
     private static func isNative(_ block: any Markup, equations: [Character: MarkdownEquation], rich: Bool) -> Bool {
+        if rich, InlineWidget(block) != nil { return true }
+        if let quote = block as? BlockQuote, MarkdownAlert(quote) != nil { return true }
         switch block {
         case is CodeBlock, is Markdown.Table:
             return true
@@ -343,7 +345,10 @@ fileprivate final class SelectableMarkdown {
         let ink = NSColor(Paper.inkPrimary)
         for (equation, range) in formulas.reversed() {
             let size = equation.display ? type.scaledSize + 2 : type.scaledSize
-            guard let glyph = MathTypesetter.glyph(equation, size: size, display: equation.display) else { continue }
+            guard let glyph = MathTypesetter.glyph(equation, size: size, display: equation.display) else {
+                text.addAttribute(.font, value: NSFont.monospacedSystemFont(ofSize: size, weight: .regular), range: range)
+                continue
+            }
             let image = NSImage(size: glyph.image.size, flipped: false) { bounds in
                 guard let context = NSGraphicsContext.current?.cgContext else { return false }
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -644,6 +649,14 @@ private struct Block: View {
     @Environment(\.markdownEquations) private var equations
 
     var body: some View {
+        if rich, let widget = InlineWidget(markup) {
+            InlineWidgetView(widget: widget).id(widget)
+        } else {
+            standardBlock
+        }
+    }
+
+    @ViewBuilder private var standardBlock: some View {
         switch markup {
         case let heading as Heading:
             // More room above than below, so a heading belongs to the text it introduces.
@@ -673,13 +686,7 @@ private struct Block: View {
         case let code as CodeBlock:
             CodeBlockView(code: code.code, language: code.language)
         case let quote as BlockQuote:
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 1.5).fill(Paper.borderStrong).frame(width: 3)
-                Blocks(blocks: Array(quote.children), spacing: type.itemSpacing + 2)
-                    .foregroundStyle(Paper.inkSecondary)
-                    .padding(.vertical, 1)
-            }
-            .fixedSize(horizontal: false, vertical: true)
+            quoteBlock(quote)
         case let table as Markdown.Table:
             TableView(table: table)
         case is ThematicBreak:
@@ -688,6 +695,29 @@ private struct Block: View {
             // HTML and anything newer than this renderer: show the source rather than drop it.
             Prose(text: AttributedString(markup.format()))
         }
+    }
+
+    private func quoteBlock(_ quote: BlockQuote) -> some View {
+        let alert = MarkdownAlert(quote)
+        return VStack(alignment: .leading, spacing: type.itemSpacing + 2) {
+            if let alert {
+                Text(alert.kind.title)
+                    .font(Paper.Typography.captionMedium)
+                    .foregroundStyle(Paper.inkSecondary)
+                    .accessibilityAddTraits(.isHeader)
+                if !alert.firstParagraph.characters.isEmpty { paragraphText(alert.firstParagraph) }
+            }
+            Blocks(
+                blocks: Array(quote.children.dropFirst(alert == nil ? 0 : 1)),
+                spacing: type.itemSpacing + 2, rich: rich)
+                .foregroundStyle(Paper.inkSecondary)
+        }
+        .padding(.leading, 12)
+        .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            RoundedRectangle(cornerRadius: 1.5).fill(Paper.borderStrong).frame(width: 3)
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -719,26 +749,59 @@ private struct Block: View {
     }
 }
 
-private struct StandaloneWebCard: View {
-    let url: URL
+struct MarkdownAlert {
+    enum Kind: String {
+        case note = "NOTE"
+        case tip = "TIP"
+        case important = "IMPORTANT"
+        case warning = "WARNING"
+        case caution = "CAUTION"
+
+        var title: String { rawValue.capitalized }
+    }
+
+    let kind: Kind
+    let firstParagraph: AttributedString
+
+    init?(_ quote: BlockQuote) {
+        guard let paragraph = quote.child(at: 0) as? Paragraph,
+              paragraph.child(at: 0) is Markdown.Text else { return nil }
+        let text = inline(paragraph)
+        let lineEnd = text.characters.firstIndex(of: "\n") ?? text.endIndex
+        let marker = String(text.characters[..<lineEnd]).trimmingCharacters(in: .whitespaces)
+        guard let match = marker.wholeMatch(of: #/\[!([A-Z]+)\]/#),
+              let kind = Kind(rawValue: String(match.1)) else { return nil }
+        self.kind = kind
+        firstParagraph = lineEnd == text.endIndex ? AttributedString()
+            : AttributedString(text[text.characters.index(after: lineEnd)...])
+    }
+}
+
+struct StandaloneWebCard: View {
+    enum Content: Equatable {
+        case image(InlineAsset)
+        case link(URL)
+    }
+
+    let content: Content
     let title: String
-    let isImage: Bool
 
     init?(_ paragraph: Paragraph) {
         guard paragraph.childCount == 1, let child = paragraph.child(at: 0) else { return nil }
-        let image = child as? Markdown.Image
-        let link = child as? Markdown.Link
-        guard let preview = SafePreviewURL(image?.source ?? link?.destination) else { return nil }
-        url = preview.value
+        if let image = child as? Markdown.Image, let asset = InlineAsset(image.source) {
+            content = .image(asset)
+        } else if let link = child as? Markdown.Link, let url = SafePreviewURL(link.destination)?.value {
+            content = .link(url)
+        } else {
+            return nil
+        }
         title = String(inline(child).characters)
-        isImage = image != nil
     }
 
     var body: some View {
-        if isImage {
-            WebImageCard(url: url, title: title)
-        } else {
-            WebLinkCard(url: url, title: title)
+        switch content {
+        case .image(let asset): InlineImageView(asset: asset, caption: title)
+        case .link(let url): WebLinkCard(url: url, title: title)
         }
     }
 }
@@ -1049,6 +1112,50 @@ enum MarkdownTableLayout {
     }
 }
 
+private struct WrappedTableLayout: Layout {
+    let columnCount: Int
+
+    struct Cache {
+        var widths: [CGFloat]
+        var heights: [CGFloat]
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        let columns = max(1, columnCount)
+        var widths = Array(repeating: CGFloat(0), count: columns)
+        for (index, cell) in subviews.enumerated() {
+            let column = index % columns
+            widths[column] = max(widths[column], min(224, cell.sizeThatFits(.unspecified).width))
+        }
+        var heights = Array(repeating: CGFloat(0), count: (subviews.count + columns - 1) / columns)
+        for (index, cell) in subviews.enumerated() {
+            let row = index / columns
+            let size = cell.sizeThatFits(ProposedViewSize(width: widths[index % columns], height: nil))
+            heights[row] = max(heights[row], size.height)
+        }
+        return Cache(widths: widths, heights: heights)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        CGSize(width: cache.widths.reduce(0, +), height: cache.heights.reduce(0, +))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        var y = bounds.minY
+        for (row, height) in cache.heights.enumerated() {
+            var x = bounds.minX
+            for (column, width) in cache.widths.enumerated() {
+                let index = row * cache.widths.count + column
+                guard index < subviews.count else { break }
+                subviews[index].place(at: CGPoint(x: x, y: y), anchor: .topLeading,
+                                      proposal: ProposedViewSize(width: width, height: height))
+                x += width
+            }
+            y += height
+        }
+    }
+}
+
 private struct TableExpandButton: View {
     let expand: () -> Void
 
@@ -1073,19 +1180,28 @@ private struct TableView: View {
     @StateObject private var expanded = Flag()
 
     var body: some View {
-        HStack(alignment: .top, spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-                TableGrid(table: table).fixedSize()
-                scrollableGrid
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Spacer(minLength: 32)
+                TableExpandButton { expanded.on = true }
             }
-            TableExpandButton { expanded.on = true }
+            .padding(.horizontal, 4)
+            .background(Paper.recessed)
+            Rectangle().fill(Paper.borderSubtle).frame(height: 0.5)
+            scrollableGrid
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Paper.radiusSM))
+        .overlay {
+            RoundedRectangle(cornerRadius: Paper.radiusSM)
+                .strokeBorder(Paper.borderSubtle, lineWidth: 0.5)
+                .allowsHitTesting(false)
         }
         .sheet(isPresented: $expanded.on) { TableReader(table: table) }
     }
 
     private var scrollableGrid: some View {
         ScrollView(.horizontal) {
-            TableGrid(table: table).fixedSize()
+            TableGrid(table: table)
         }
         .onScrollGeometryChange(for: Edge.Set.self) { geometry in
             var hidden: Edge.Set = []
@@ -1136,7 +1252,7 @@ private struct TableReader: View {
             .frame(height: 40)
             Rectangle().fill(Paper.hairline).frame(height: 0.5)
             ScrollView([.horizontal, .vertical]) {
-                TableGrid(table: table, pinned: true).fixedSize()
+                TableGrid(table: table, pinned: true)
             }
             .padding(14)
         }
@@ -1147,7 +1263,7 @@ private struct TableReader: View {
 }
 
 /// A hairline grid with the column alignments from the Markdown source.
-private struct TableGrid: View {
+struct TableGrid: View {
     let table: Markdown.Table
     var pinned = false
     @Environment(\.replyType) private var type
@@ -1155,17 +1271,13 @@ private struct TableGrid: View {
 
     var body: some View {
         let rows = Array(table.body.children)
-        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow { cells(Array(table.head.children), header: true, divider: !rows.isEmpty) }
+        WrappedTableLayout(columnCount: table.head.childCount) {
+            cells(Array(table.head.children), header: true, divider: !rows.isEmpty)
             ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                GridRow { cells(Array(row.children), header: false, divider: index < rows.count - 1) }
+                cells(Array(row.children), header: false, divider: index < rows.count - 1)
             }
         }
         .font(type.table)
-        .clipShape(RoundedRectangle(cornerRadius: Paper.radiusSM, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Paper.radiusSM, style: .continuous)
-                .strokeBorder(Paper.borderSubtle, lineWidth: 0.5))
     }
 
     @ViewBuilder
@@ -1184,12 +1296,13 @@ private struct TableGrid: View {
                 .fontWeight(header ? .semibold : .regular)
                 .foregroundStyle(header ? Paper.inkSecondary : Paper.inkPrimary)
                 .multilineTextAlignment(alignment.text)
+                .lineSpacing(3)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 200, alignment: alignment.frame)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                // Fill the column, so dividers and the header tint line up on every row.
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                // Fill the measured row and column so the dividers line up.
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
                 .background(header ? Paper.recessed : pinColumn ? Paper.canvas : .clear)
                 .overlay(alignment: .trailing) {
@@ -1198,7 +1311,6 @@ private struct TableGrid: View {
                 .overlay(alignment: .bottom) {
                     if divider { Rectangle().fill(Paper.borderSubtle).frame(height: 0.5) }
                 }
-                .gridColumnAlignment(alignment.horizontal)
                 .visualEffect { content, geometry in
                     content.offset(MarkdownTableLayout.pinOffset(
                         origin: geometry.frame(in: .scrollView).origin,
@@ -1208,12 +1320,12 @@ private struct TableGrid: View {
         }
     }
 
-    private func alignment(_ column: Int) -> (text: TextAlignment, frame: Alignment, horizontal: HorizontalAlignment) {
+    private func alignment(_ column: Int) -> (text: TextAlignment, frame: Alignment) {
         let columns = table.columnAlignments
         switch column < columns.count ? columns[column] : nil {
-        case .center: return (.center, .center, .center)
-        case .right: return (.trailing, .trailing, .trailing)
-        default: return (.leading, .leading, .leading)
+        case .center: return (.center, .center)
+        case .right: return (.trailing, .trailing)
+        default: return (.leading, .leading)
         }
     }
 }
@@ -1297,7 +1409,7 @@ private func inline(
         case is LineBreak:
             out += AttributedString("\n")
         case let image as Markdown.Image:
-            // No images in a bubble: their alt text stands in.
+            // Keep the caption available when composing a selectable text run.
             out += inline(image, intent: intent, code: codeFont)
         default:
             out += AttributedString(child.format())

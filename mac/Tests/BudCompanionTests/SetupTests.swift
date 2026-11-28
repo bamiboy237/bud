@@ -69,20 +69,49 @@ struct SetupTests {
     }
 
     @Test
-    func aReminderShowsAsANoticeWithoutARun() throws {
+    func aReminderJoinsTheLiveTranscriptWithoutARun() throws {
         let companion = Companion()
         companion.apply(snapshot: ["last_seq": 1])
         let reminder = try #require(BudEvent(json:
             #"{"seq":2,"type":"background.finished","data":{"id":1,"kind":"reminder","title":"stretch","status":"done","text":"Reminder: stretch"}}"#))
         companion.handle(reminder)
-        #expect(companion.notices.map(\.text) == ["Reminder: stretch"])
-        #expect(companion.notices.first?.report == nil)
+        #expect(companion.shown == "Reminder: stretch")
+        #expect(companion.finishedReports.isEmpty)
+        #expect(!companion.running)
         #expect(companion.bubbleOpen)
 
         let command = try #require(BudEvent(json:
             #"{"seq":3,"type":"background.finished","data":{"id":2,"kind":"command","title":"Build","status":"done","text":"Finished “Build”.","report_path":"/tmp/background/2.log"}}"#))
         companion.handle(command)
-        #expect(companion.notices.last?.report == URL(fileURLWithPath: "/tmp/background/2.log"))
+        #expect(companion.turns.map(\.text) == ["Reminder: stretch"])
+        #expect(companion.shown == "Finished “Build”.")
+        let report = try #require(companion.finishedReports.first)
+        #expect(WorkspacePath.fromLink(report.id) == "background/2.log")
+    }
+
+    @Test
+    func silentFollowUpKeepsTheReplyAndVisibleFollowUpArchivesIt() throws {
+        let companion = Companion()
+        companion.apply(snapshot: [
+            "transcript": [["role": "assistant", "text": "Previous answer", "seq": 1]],
+        ])
+        companion.bubbleOpen = false
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":2,"type":"run.started","data":{"trigger":"follow_up","run_id":"silent"}}"#)))
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":3,"type":"run.completed","data":{"run_id":"silent","silent_completion":true}}"#)))
+        #expect(companion.reply == "Previous answer")
+        #expect(companion.turns.isEmpty)
+        #expect(companion.status == .idle)
+        #expect(!companion.bubbleOpen)
+
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":4,"type":"run.started","data":{"trigger":"follow_up","run_id":"visible"}}"#)))
+        companion.handle(try #require(BudEvent(json:
+            #"{"seq":5,"type":"run.completed","data":{"run_id":"visible","messages":[{"kind":"response","parts":[{"part_kind":"text","content":"A new result"}]}]}}"#)))
+        #expect(companion.turns.map(\.text) == ["Previous answer"])
+        #expect(companion.reply == "A new result")
+        #expect(companion.bubbleOpen)
     }
 
     @Test

@@ -23,6 +23,27 @@ struct TurnProvenanceTests {
     """
 
     @Test
+    func approvalAndExecutionShowSeparateReceiptsIncludingExpired() throws {
+        let companion = Companion()
+        companion.apply(snapshot: ["pending_approvals": [["approval_id": "send", "tool": "send_email"]]])
+        try handle(#"{"seq":1,"type":"approval.granted","data":{"approval_id":"send"}}"#, with: companion)
+        #expect(companion.receipt?.text == "Approved")
+        try handle(#"""
+        {"seq":2,"type":"run.completed","data":{
+          "messages":[{"kind":"response","parts":[{"part_kind":"text","content":"Done."}]}],
+          "approval_receipts":[{"approval_id":"send","decision":"approved","label":"Send email","status":"confirmed","decided_at":""}]
+        }}
+        """#, with: companion)
+        #expect(companion.receipt?.text == "Confirmed")
+
+        try handle(#"{"seq":3,"type":"approval.expired","data":{"approval_id":"send-later"}}"#, with: companion)
+        #expect(companion.receipt?.text == "Expired")
+        let expired: [String: Any] = ["approval_id": "send-later", "label": "Send email",
+                                      "status": "denied", "decision": "expired", "decided_at": ""]
+        #expect(TurnProvenance(["approval_receipts": [expired]]).approvalReceipts.first?.summary == "Expired")
+    }
+
+    @Test
     func conversationSnapshotRestoresWorkAndCitations() throws {
         var turn = try #require(JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any])
         turn["role"] = "assistant"
@@ -41,7 +62,7 @@ struct TurnProvenanceTests {
         #expect(provenance.webSources.last?.link?.absoluteString == "https://example.org/agenda")
         #expect(provenance.approvalReceipts.map(\.id) == ["a1", "a2", "a3"])
         #expect(provenance.approvalReceipts.map(\.status) == [.confirmed, .denied, .unknown])
-        #expect(provenance.approvalReceipts.first?.summary.hasPrefix("Approved ") == true)
+        #expect(provenance.approvalReceipts.first?.summary == "Confirmed")
         #expect(provenance.approvalReceipts.last?.summary == "Outcome unknown")
         #expect(provenance.memoryUsed.first?.scope == "global")
         #expect(provenance.memoryUsed.first?.source == "owner")

@@ -20,7 +20,7 @@ struct TurnProvenance: Equatable {
     }
 
     struct ApprovalReceipt: Decodable, Equatable, Identifiable {
-        enum Status: String, Decodable { case confirmed, denied, unknown }
+        enum Status: String, Decodable { case confirmed, denied, expired, unknown }
 
         let approvalId: String
         let label: String
@@ -30,13 +30,11 @@ struct TurnProvenance: Equatable {
         var id: String { approvalId }
 
         var summary: String {
+            if decision == "expired" { return "Expired" }
             switch status {
-            case .confirmed:
-                if let time = parseBudTimestamp(decidedAt) {
-                    return "Approved \(time.formatted(date: .omitted, time: .shortened))"
-                }
-                return "Approved"
+            case .confirmed: return "Confirmed"
             case .denied: return "Denied"
+            case .expired: return "Expired"
             case .unknown: return "Outcome unknown"
             }
         }

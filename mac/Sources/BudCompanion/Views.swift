@@ -600,7 +600,7 @@ struct RunFailureView: View {
             if showTitle, showDetails.on, let detail = failure.detail {
                 Text(detail)
                     .font(Paper.Typography.ledgerMeta)
-                    .foregroundStyle(Paper.inkMuted)
+                    .foregroundStyle(Paper.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .transition(.opacity)
@@ -631,11 +631,9 @@ struct RunFailureView: View {
                 showDetails.on.toggle()
             }
         } label: {
-            Image(systemName: "info.circle")
+            Label(title, systemImage: showDetails.on ? "chevron.down" : "chevron.right")
         }
-        .buttonStyle(IconButton(active: showDetails.on))
-        .help(title)
-        .accessibilityLabel(title)
+        .buttonStyle(CardButton(kind: .secondary))
         .accessibilityValue(showDetails.on ? "Expanded" : "Collapsed")
     }
 }

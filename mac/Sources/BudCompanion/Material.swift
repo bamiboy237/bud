@@ -372,3 +372,30 @@ private struct PaperSurface<S: Shape>: ViewModifier {
             .shadow(color: .black.opacity((scheme == .dark ? 0.30 : 0.08) * lift), radius: 8 * lift, y: 3 * lift)
     }
 }
+
+extension Paper {
+    static func widgetTheme(scheme: ColorScheme, contrast: ColorSchemeContrast, revision: Int) -> WidgetTheme {
+        let dark = scheme == .dark
+        let highContrast = contrast == .increased
+        let appearance: NSAppearance.Name = if dark {
+            highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
+        } else {
+            highContrast ? .accessibilityHighContrastAqua : .aqua
+        }
+        let tokens: [String: Color] = [
+            "background": canvas, "card": elevated, "border": borderSubtle, "card-border": borderStrong,
+            "foreground": inkPrimary, "muted-foreground": inkSecondary, "accent": accent,
+            "success": approveInk, "warning": dynamic(light: 0x805014, dark: 0xE8B56A), "error": errorInk,
+        ]
+        var variables: [String: String] = [:]
+        NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
+            variables = tokens.mapValues { token in
+                guard let color = NSColor(token).usingColorSpace(.sRGB) else { return dark ? "#ffffff" : "#000000" }
+                return "rgba(\(Int((color.redComponent * 255).rounded())),"
+                    + "\(Int((color.greenComponent * 255).rounded())),"
+                    + "\(Int((color.blueComponent * 255).rounded())),\(color.alphaComponent))"
+            }
+        }
+        return WidgetTheme(variables: variables, dark: dark, revision: revision)
+    }
+}
