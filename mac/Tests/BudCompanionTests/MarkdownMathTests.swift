@@ -64,6 +64,32 @@ struct MarkdownMathTests {
 
     @MainActor
     @Test
+    func multilineMathSurvivesTheParserAndUnsupportedMacrosRemainReadable() throws {
+        let math = parse(#"""
+        $x$ and \(y\)
+
+        $$
+        \begin{aligned}a&=b\\c&=d\end{aligned}
+        $$
+
+        \[
+        \begin{cases}x & x>0\\0 & x\le 0\end{cases}
+        \]
+        """#)
+        #expect(math.equations.count == 4)
+        #expect(math.equations.values.filter(\.display).count == 2)
+        let fallback = MarkdownView(#"""
+        \[
+        \budunsupported{a} \\
+        \budunsupported{b}
+        \]
+        """#)
+        let rendered = try #require(ImageRenderer(content: fallback.frame(width: 320)).cgImage)
+        #expect(rendered.height > 40)
+    }
+
+    @MainActor
+    @Test
     func nativeMathRendersInTheReplyAndInvalidMathFallsBack() throws {
         let formula = MarkdownEquation(source: #"$t_{0.975,21}$"#, latex: "t_{0.975,21}", display: false)
         let glyph = try #require(MathTypesetter.glyph(formula, size: 14))

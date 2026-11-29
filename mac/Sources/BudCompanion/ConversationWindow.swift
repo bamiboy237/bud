@@ -125,9 +125,11 @@ struct ConversationScrollFollow: Equatable {
     private(set) var isFollowingBottom = true
     private(set) var userScrolling = false
     private var nearBottom = true
+    private var resumeOnSettling = false
 
     var followsLayout: Bool { isFollowingBottom && !userScrolling && !initialScrollPending }
     var showsJumpButton: Bool { !isFollowingBottom && !nearBottom }
+    var shouldAlignAfterScroll: Bool { followsLayout && nearBottom }
 
     mutating func takeInitialScroll() -> Bool {
         guard initialScrollPending else { return false }
@@ -143,24 +145,31 @@ struct ConversationScrollFollow: Equatable {
     mutating func geometryChanged(from old: ChatScrollGeometry, to new: ChatScrollGeometry) {
         nearBottom = new.nearBottom
         // Showing an earlier message can start moving while still inside the bottom threshold.
-        if nearBottom, !old.nearBottom || userScrolling || !new.overflows {
+        if nearBottom, userScrolling || (resumeOnSettling && !old.nearBottom) || !new.overflows {
             isFollowingBottom = true
+            resumeOnSettling = false
         } else if userScrolling, old.offset != new.offset {
             isFollowingBottom = false
         }
     }
 
-    mutating func userEndedScrolling() { userScrolling = false }
+    mutating func userEndedScrolling() {
+        userScrolling = false
+        resumeOnSettling = !nearBottom
+        if nearBottom { isFollowingBottom = true }
+    }
 
     mutating func revealEarlierMessage() {
         initialScrollPending = false
         isFollowingBottom = false
+        resumeOnSettling = false
     }
 
     mutating func jumpToLatest() {
         initialScrollPending = false
         isFollowingBottom = true
         userScrolling = false
+        resumeOnSettling = false
     }
 }
 
@@ -301,6 +310,10 @@ private final class DraftPreviewSelection: ObservableObject {
     @Published var id: String?
 }
 
+private final class SuggestionHover: ObservableObject {
+    @Published var suggestion: WelcomeSuggestion?
+}
+
 private struct ConversationView: View {
     private static let logo: NSImage? = {
         if let icon = PetSprite.named("dog")?.icon(height: 22) {
@@ -327,6 +340,7 @@ private struct ConversationView: View {
     @StateObject private var shortcuts = Flag()
     @StateObject private var textZoom = TextZoom()
     @StateObject private var draftPreviewSelection = DraftPreviewSelection()
+    @StateObject private var suggestionHover = SuggestionHover()
     @StateObject private var stopAllRequested = Flag()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openSettings) private var openSettings
@@ -377,7 +391,8 @@ private struct ConversationView: View {
                             let id = ChatMessageID.turn(turn.id)
                             TurnView(
                                 turn: turn, companion: companion, focused: companion.focus == .turn(turn.id),
-                                query: query, activeRange: active?.message == id ? active?.range : nil
+                                query: query, activeRange: active?.message == id ? active?.range : nil,
+                                onWorkDisclosure: { scroll.follow.revealEarlierMessage() }
                             )
                                 .padding(.top, index == 0 ? 0 : turn.fromOwner ? Rhythm.exchange - Rhythm.actions : Rhythm.answer)
                                 .id(turn.id.uuidString)
@@ -395,20 +410,26 @@ private struct ConversationView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .overlay {
-                    if companion.link == .connected, !companion.running, companion.turns.isEmpty,
-                       companion.shown.isEmpty, companion.runFailure == nil {
-                        welcome
+                    if companion.showsWelcome { welcome }
+                }
+                .overlay(alignment: .bottom) {
+                    if let suggestion = suggestionHover.suggestion,
+                       companion.welcomeSuggestions.contains(suggestion) {
+                        suggestionPreview(suggestion)
+                            .transition(.opacity)
                     }
                 }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: suggestionHover.suggestion)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .scrollPosition($scroll.position, anchor: .top)
                 .onScrollPhaseChange { _, phase in scroll.phaseChanged(phase) }
                 .onScrollGeometryChange(for: ChatScrollGeometry.self, of: ChatScrollGeometry.init) { old, new in
                     var follow = scroll.follow
+                    let wasFollowing = follow.followsLayout
                     follow.geometryChanged(from: old, to: new)
                     if follow != scroll.follow { scroll.follow = follow }
                     if follow.followsLayout, new.overflows, new.distanceFromBottom > 1,
-                       old.content != new.content || old.viewport != new.viewport {
+                       !wasFollowing || old.content != new.content || old.viewport != new.viewport {
                         proxy.scrollTo("end", anchor: .bottom)
                     }
                 }
@@ -452,6 +473,18 @@ private struct ConversationView: View {
                         proxy.scrollTo("end", anchor: .bottom)
                     }
                 }
+                .onChange(of: companion.sendScrollRevision) { _, _ in
+                    scroll.follow.jumpToLatest()
+                    proxy.scrollTo("end", anchor: .bottom)
+                    DispatchQueue.main.async {
+                        if scroll.follow.followsLayout { proxy.scrollTo("end", anchor: .bottom) }
+                    }
+                }
+                .onChange(of: scroll.follow.userScrolling) { wasScrolling, isScrolling in
+                    if wasScrolling, !isScrolling, scroll.follow.shouldAlignAfterScroll {
+                        proxy.scrollTo("end", anchor: .bottom)
+                    }
+                }
                 .onChange(of: find.navigation) { _, _ in
                     if let active { revealFindMatch(active, proxy: proxy) }
                 }
@@ -473,6 +506,7 @@ private struct ConversationView: View {
             if !queueEdits.recoveries.isEmpty { recoverQueuedEdits }
             if companion.link != .connected { offlineStrip }
             field
+            if !companion.welcomeSuggestions.isEmpty { welcomeTips }
         }
         .contentShape(Rectangle())
         .dropAttachments(into: companion, isTargeted: $droppingAttachments.on)
@@ -509,13 +543,22 @@ private struct ConversationView: View {
             case .browser(let selection):
                 BrowserInspector(selection: selection, close: companion.closeInspector)
                     .id(selection.id)
+            case .browserFrame(let selection):
+                SavedBrowserFrameInspector(
+                    selection: selection, companion: companion, close: companion.closeInspector
+                )
+                .id(selection.id)
             case .delivery(let selection):
                 DesktopDeliveryInspector(selection: selection, close: companion.closeInspector)
                     .id(selection.id)
             case .report(let file):
-                ReportInspector(file: file, close: closeInspector)
+                ReportInspector(file: file, companion: companion, close: closeInspector)
                     .id(file)
                     .inspectorColumnWidth(min: 300, ideal: 420, max: 700)
+            case .widget(let widget):
+                InlineWidgetInspector(widget: widget, close: closeInspector)
+                    .id(widget)
+                    .inspectorColumnWidth(min: 300, ideal: 540, max: 900)
             case .source(let panel, let request):
                 SourcePanelView(panel: panel, companion: companion)
                     .id(request)
@@ -529,6 +572,7 @@ private struct ConversationView: View {
                 }
             }
         }
+        .environment(\.inlineRichContext, companion.inlineRichContext)
         .environment(\.openURL, OpenURLAction { url in
             companion.openSource(url) ? .handled : .systemAction
         })
@@ -548,6 +592,11 @@ private struct ConversationView: View {
         }
         .onChange(of: companion.replyingTo) { _, quote in
             if quote != nil { typing = true }
+        }
+        .onChange(of: companion.welcomeSuggestions) { _, suggestions in
+            if let hovered = suggestionHover.suggestion, !suggestions.contains(hovered) {
+                suggestionHover.suggestion = nil
+            }
         }
         .onChange(of: companion.pendingMessages.map(\.id)) { _, ids in
             guard !queueEdits.saving, let draft = queueEdits.draft, !ids.contains(draft.id) else { return }
@@ -585,6 +634,74 @@ private struct ConversationView: View {
                 connectToServer
             }
         }
+    }
+
+    private var welcomeTips: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            ForEach(companion.welcomeSuggestions) { suggestion in
+                let hovered = suggestionHover.suggestion == suggestion
+                Button {
+                    companion.useSuggestion(suggestion)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: suggestion.symbol)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(width: 16)
+                            .accessibilityHidden(true)
+                        Text(suggestion.title)
+                            .font(Paper.Typography.callout)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 26)
+                    .frame(height: 26)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(hovered ? Paper.inkPrimary : Paper.inkSecondary)
+                .background(hovered ? Paper.fillHover : .clear,
+                            in: RoundedRectangle(cornerRadius: Paper.radiusSM))
+                .pointerStyle(.link)
+                .accessibilityHint(suggestion.prompt)
+                .accessibilityAction(named: Text("Dismiss suggestion")) {
+                    companion.dismissSuggestion(suggestion)
+                }
+                .overlay(alignment: .trailing) {
+                    if hovered {
+                        Button { companion.dismissSuggestion(suggestion) } label: {
+                            Image(systemName: "xmark").font(.system(size: 8, weight: .medium))
+                        }
+                        .buttonStyle(IconButton(size: 24))
+                        .accessibilityLabel("Dismiss suggestion")
+                    }
+                }
+                .onHover { inside in
+                    if inside {
+                        suggestionHover.suggestion = suggestion
+                    } else if suggestionHover.suggestion == suggestion {
+                        suggestionHover.suggestion = nil
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: column)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 14)
+    }
+
+    private func suggestionPreview(_ suggestion: WelcomeSuggestion) -> some View {
+        Text(suggestion.prompt)
+            .font(Paper.Typography.callout)
+            .foregroundStyle(Paper.inkPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(12)
+            .surface(RoundedRectangle(cornerRadius: Paper.radiusMD), fill: Paper.overlay)
+            .frame(maxWidth: 380)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 4)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private var connectToServer: some View {
@@ -788,7 +905,12 @@ private struct ConversationView: View {
             textZoom.reset()
         } else if modifiers == .command, key == "f" {
             if find.open {
-                closeFind()
+                finding = true
+                let eventWindow = event.window
+                DispatchQueue.main.async {
+                    guard find.open, finding, eventWindow?.isKeyWindow == true else { return }
+                    (eventWindow?.firstResponder as? NSTextView)?.selectAll(nil)
+                }
             } else {
                 find.open = true
             }
@@ -832,40 +954,17 @@ private struct ConversationView: View {
         }
     }
 
-    private func reportSummary(_ text: String) -> String {
-        // A notice can end partway through a link destination after truncation.
-        let markdown = text.replacingOccurrences(
-            of: #"!?\[([^\]\r\n]*)\]\([^)\r\n]*$"#, with: "$1", options: .regularExpression)
-        let plain = MarkdownView.selectableText(markdown)
-            .replacingOccurrences(of: "\u{2014}", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-        return plain.isEmpty ? "Report ready" : plain
-    }
-
     /// The reply in progress, or the last one, with what bud is doing and anything it needs.
     @ViewBuilder private func latest(query: String, active: ChatFindMatch?) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            if companion.running, let start = companion.runStart {
+            if companion.running, companion.chromePause == nil, let start = companion.runStart {
                 Working(since: start, steps: companion.steps)
-            } else if let work = companion.lastWork, !companion.shown.isEmpty || companion.runFailure != nil {
-                WorkLine(work: work)
+            } else if let work = companion.lastWork,
+                      !companion.shown.isEmpty || companion.runFailure != nil || !work.provenance.isEmpty {
+                WorkLine(work: work, companion: companion)
+                    .id(companion.replySeq)
             }
-            ForEach(companion.notices.filter { $0.report != nil }) { notice in
-                if let report = notice.report {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(reportSummary(notice.text))
-                            .font(Paper.Typography.callout)
-                            .foregroundStyle(Paper.inkSecondary)
-                            .lineLimit(2)
-                        Button("Open report") { companion.openReport(report) }
-                            .buttonStyle(.link)
-                            .pointerStyle(.link)
-                            .font(Paper.Typography.callout)
-                            .accessibilityLabel("Open report \(report.lastPathComponent)")
-                    }
-                }
-            }
+            ChromePauseNotice(companion: companion)
             if companion.unsentSpeech != nil {
                 UnsentSpeech(companion: companion).frame(maxWidth: 420)
             }
@@ -888,6 +987,7 @@ private struct ConversationView: View {
                     .messageHighlight(focused: companion.focus == .latest, found: active?.message == .latest)
                     .id(ChatMessageID.latest)
             }
+            BackgroundJobsPill(companion: companion)
             ForEach(companion.pendingMessages) { item in
                 let id = ChatMessageID.queued(item.id)
                 queuedMessage(item, query: query, activeRange: active?.message == id ? active?.range : nil)
@@ -1156,14 +1256,14 @@ private struct ConversationView: View {
             composerShape,
             lift: 1,
             fill: Paper.elevated,
-            border: dropTargeted ? Paper.inkPrimary : typing ? Paper.borderStrong : Paper.borderSubtle,
+            border: dropTargeted ? Paper.inkPrimary : typing ? Paper.borderFocus : Paper.borderSubtle,
             borderWidth: dropTargeted || typing ? 1 : 0.5
         )
         .animation(.easeOut(duration: 0.15), value: typing)
         .animation(.easeOut(duration: 0.15), value: companion.replyingTo)
         .frame(maxWidth: column)
         .padding(.horizontal, 24)
-        .padding(.bottom, 18)
+        .padding(.bottom, companion.welcomeSuggestions.isEmpty ? 18 : 5)
         .padding(.top, 6)
     }
 
@@ -1323,7 +1423,7 @@ private struct ComposerVoiceControl: View {
                 .buttonStyle(IconButton(size: 26, active: recording))
                 .background(recording ? Paper.fillHover : .clear, in: Capsule())
                 .help(recording
-                    ? "Click to stop and send (Esc cancels)"
+                    ? "Stop dictation"
                     : "Dictate a message (or hold \(voice.keyName))")
                 .accessibilityLabel(recording ? "Stop dictation" : "Voice input")
             }
@@ -1625,6 +1725,7 @@ private struct TurnView: View {
     var query = ""
     var activeRange: NSRange? = nil
     var selectable = true
+    var onWorkDisclosure: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.replyType) private var type
 
@@ -1672,7 +1773,9 @@ private struct TurnView: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                if let work = turn.work { WorkLine(work: work) }
+                if let work = turn.work {
+                    WorkLine(work: work, companion: companion, onToggle: onWorkDisclosure)
+                }
                 if let card = turn.routine {
                     RoutineMessageCard(card: card) {
                         companion.openRoutines(card.id, occurrence: card.occurrenceID)
@@ -1913,15 +2016,23 @@ private struct Working: View {
 /// A finished run folded to one muted line, "Worked for 34s · 4 steps ›", that opens the steps.
 private struct WorkLine: View {
     let work: Work
+    let companion: Companion
+    var onToggle: (() -> Void)? = nil
     @StateObject private var open = Flag()
     @StateObject private var hovered = Flag()
+    @StateObject private var sourcesOpen = Flag()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if work.steps.isEmpty {
+            if work.steps.isEmpty && work.provenance.isEmpty {
                 summary
             } else {
-                Button { open.on.toggle() } label: {
+                Button {
+                    onToggle?()
+                    open.on.toggle()
+                } label: {
                     HStack(spacing: 5) {
                         summary
                         Image(systemName: "chevron.right")
@@ -1940,23 +2051,116 @@ private struct WorkLine: View {
                 .pointerStyle(.link)
                 .onHover { hovered.on = $0 }
                 .padding(.leading, -5)
-                .accessibilityHint(open.on ? "Hide bud's steps" : "Show bud's steps")
+                .accessibilityHint(open.on ? "Hide work details" : "Show work details")
                 if open.on {
-                    StepList(steps: work.steps, live: false, limit: nil)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    details.transition(.opacity)
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .animation(.spring(duration: 0.25, bounce: 0), value: open.on)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: open.on)
     }
 
     private var summary: some View {
         let count = work.steps.count
         let steps = count == 0 ? "" : " · \(count) \(count == 1 ? "step" : "steps")"
-        return Text("Worked for \(elapsed(work.seconds))\(steps)")
+        let timing = work.seconds.map { "Worked for \(elapsed($0))" } ?? "Worked"
+        return Text(timing + steps)
             .font(Fonts.sans(size: 11.5, tabularDigits: true))
             .foregroundStyle(hovered.on ? Paper.inkPrimary : Paper.inkSecondary)
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !work.steps.isEmpty { StepList(steps: work.steps, live: false, limit: nil) }
+            ForEach(work.provenance.browserFrames) { frame in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Checked \(frame.domain)")
+                    if !frame.title.isEmpty, frame.title != frame.domain, frame.title != frame.url {
+                        Text(frame.title).foregroundStyle(Paper.inkMuted).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Button("View frame") { companion.openBrowserFrame(frame) }
+                        .buttonStyle(.plain)
+                        .pointerStyle(.link)
+                        .fixedSize()
+                }
+            }
+            if !work.provenance.webSources.isEmpty { sources }
+            ForEach(work.provenance.approvalReceipts) { receipt in
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(receipt.label).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Text(receipt.summary).foregroundStyle(Paper.inkSecondary).fixedSize()
+                }
+                .accessibilityElement(children: .combine)
+            }
+            ForEach(work.provenance.memoryUsed) { memory in
+                let forgotten = companion.forgottenPreferences.contains(memory.id)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if forgotten {
+                        Text("Preference forgotten").italic()
+                    } else {
+                        Text("Used memory: “\(memory.text)”")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                        Button("Forget") { Task { await companion.forgetPreference(memory.id) } }
+                            .buttonStyle(.plain)
+                            .pointerStyle(.link)
+                            .disabled(companion.forgettingPreferences.contains(memory.id))
+                            .fixedSize()
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: forgotten)
+            }
+        }
+        .font(Paper.Typography.caption)
+        .foregroundStyle(Paper.inkSecondary)
+        .padding(.leading, 12)
+        .overlay(alignment: .leading) {
+            Rectangle().fill(Paper.hairline).frame(width: 1 / displayScale)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var sources: some View {
+        let pages = work.provenance.webSources
+        let read = pages.count { $0.status == .read }
+        let label = read > 0 ? "Read \(read) of \(pages.count) pages"
+            : "\(pages.count) web \(pages.count == 1 ? "page" : "pages")"
+        return VStack(alignment: .leading, spacing: 5) {
+            Button { sourcesOpen.on.toggle() } label: {
+                HStack(spacing: 5) {
+                    Text(label)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .medium))
+                        .rotationEffect(.degrees(sourcesOpen.on ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .pointerStyle(.link)
+            .accessibilityHint(sourcesOpen.on ? "Hide web pages" : "Show web pages")
+            if sourcesOpen.on {
+                ForEach(pages) { page in
+                    let title = page.title.isEmpty ? page.domain : "\(page.title) · \(page.domain)"
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if let url = page.link {
+                            SwiftUI.Link(title, destination: url)
+                                .buttonStyle(.plain)
+                                .pointerStyle(.link)
+                                .help(page.excerpt.isEmpty ? page.url : page.excerpt)
+                        } else {
+                            Text(title)
+                        }
+                        Spacer(minLength: 0)
+                        Text(page.status == .read ? "Read" : "Found").foregroundStyle(Paper.inkSecondary)
+                    }
+                }
+                .padding(.leading, 10)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: sourcesOpen.on)
     }
 }
 
@@ -2004,25 +2208,38 @@ private struct ReportInspector: View {
         }
 
         @Published var state: State = .loading
+        @Published var history: [URL] = []
     }
 
     let file: URL
+    let companion: Companion
     let close: () -> Void
     @StateObject private var report = Report()
+
+    private var current: URL { report.history.last ?? file }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 4) {
-                Text("Report")
+                if !report.history.isEmpty {
+                    Button { report.history.removeLast() } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(IconButton(size: 26))
+                        .help("Previous report")
+                        .accessibilityLabel("Back")
+                }
+                Text(current.lastPathComponent)
                     .font(Paper.Typography.label)
+                    .lineLimit(1)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button { NSWorkspace.shared.open(file) } label: {
-                    Image(systemName: "arrow.up.forward.square")
+                if current.isFileURL {
+                    Button { NSWorkspace.shared.open(current) } label: {
+                        Image(systemName: "arrow.up.forward.square")
+                    }
+                    .buttonStyle(IconButton(size: 28))
+                    .help("Open in default app")
+                    .accessibilityLabel("Open in default app")
                 }
-                .buttonStyle(IconButton(size: 28))
-                .help("Open in default app")
-                .accessibilityLabel("Open in default app")
                 Button(action: close) { Image(systemName: "xmark") }
                     .buttonStyle(IconButton(size: 26))
                     .help("Close report")
@@ -2038,9 +2255,11 @@ private struct ReportInspector: View {
             case .ready(let contents):
                 ScrollView {
                     MarkdownView(contents, rich: true)
+                        .environment(\.inlineWorkspaceDocument, WorkspacePath.fromLink(current))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)
                 }
+                .id(current)
             case .unreadable:
                 Text("This report could not be read.")
                     .font(Paper.Typography.callout)
@@ -2050,17 +2269,35 @@ private struct ReportInspector: View {
         }
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(Paper.canvas)
-        .task(id: file) { [file] in
-            let contents = await Task.detached {
-                try? String(contentsOf: file, encoding: .utf8)
-            }.value
-            guard !Task.isCancelled else { return }
+        .environment(\.openURL, OpenURLAction { link in
+            if companion.openSource(link) { return .handled }
+            let root = companion.reportWorkspaceRoot
+                ?? (file.isFileURL ? file.deletingLastPathComponent() : ReportLink.localWorkspaceRoot())
+            if let next = ReportLink.resolve(link, from: current, localRoot: root) {
+                if next != current { report.history.append(next) }
+                return .handled
+            }
+            return SafePreviewURL(link.absoluteString) != nil ? .systemAction : .discarded
+        })
+        .task(id: current) {
+            let selected = current
+            report.state = .loading
+            let contents: String?
+            if selected.isFileURL {
+                contents = await Task.detached {
+                    try? String(contentsOf: selected, encoding: .utf8)
+                }.value
+            } else if let path = WorkspacePath.fromLink(selected) {
+                contents = await companion.workspaceSource(path)
+            } else {
+                contents = nil
+            }
+            guard !Task.isCancelled, selected == current else { return }
             report.state = contents.map { .ready($0) } ?? .unreadable
         }
     }
 }
 
-/// A cited message or workspace file beside the chat.
 private struct SourcePanelView: View {
     let panel: SourcePanel
     let companion: Companion
@@ -2081,14 +2318,7 @@ private struct SourcePanelView: View {
         guard case .workspace(let path) = panel.target, panel.document != nil,
               !path.hasPrefix("/"), !path.split(separator: "/").contains("..")
         else { return nil }
-        let settings = BudSettings.load()
-        guard !settings.savedRemote, let origin = URL(string: settings.url),
-              origin.scheme == "http", BudConnection.safeOrigin(origin)
-        else { return nil }
-        let home = settings.home.isEmpty
-            ? FileManager.default.homeDirectoryForCurrentUser.appending(path: ".bud")
-            : BudConnection.resolvedHomeURL(home: settings.home)
-        let workspace = home.appending(path: "workspace").resolvingSymlinksInPath()
+        guard let workspace = ReportLink.localWorkspaceRoot()?.resolvingSymlinksInPath() else { return nil }
         let file = workspace.appending(path: path).resolvingSymlinksInPath()
         guard file.pathComponents.count > workspace.pathComponents.count,
               file.pathComponents.starts(with: workspace.pathComponents),
@@ -2142,9 +2372,10 @@ private struct SourcePanelView: View {
             } else if panel.loading {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(24)
                 Spacer()
-            } else if let document = panel.document {
+            } else if let document = panel.document, case .workspace(let path) = panel.target {
                 ScrollView {
-                    MarkdownView(document)
+                    MarkdownView(document, rich: true)
+                        .environment(\.inlineWorkspaceDocument, path)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(16)

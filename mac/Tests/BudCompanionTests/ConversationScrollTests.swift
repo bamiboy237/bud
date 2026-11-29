@@ -77,6 +77,18 @@ struct ConversationScrollTests {
     }
 
     @Test
+    func disclosureGrowthDoesNotResumeFollowingWhenItSettlesNearTheBottom() {
+        var follow = ConversationScrollFollow()
+        follow.jumpToLatest()
+        follow.revealEarlierMessage()
+        follow.geometryChanged(from: geometry(15), to: geometry(120))
+        follow.geometryChanged(from: geometry(120), to: geometry(15))
+        #expect(!follow.followsLayout)
+        follow.jumpToLatest()
+        #expect(follow.followsLayout)
+    }
+
+    @Test
     func escapeDismissesTheForegroundControlBeforeAnInspectorOrComposer() {
         let cases: [(Bool, Bool, Bool, Bool, ConversationEscapeTarget)] = [
             (true, true, true, true, .shortcuts),

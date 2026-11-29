@@ -466,7 +466,7 @@ async def test_recovery_refuses_changed_configuration_before_tool_dispatch(tmp_p
         assert not bud.claims.exists()
 
 
-async def test_stop_cancels_inflight_model_without_executing_tools(tmp_path):
+async def test_stop_cancels_inflight_model_without_executing_tools(tmp_path, monkeypatch):
     requested = asyncio.Event()
 
     async with running_bud(tmp_path, responses(reply())) as bud:
@@ -476,14 +476,15 @@ async def test_stop_cancels_inflight_model_without_executing_tools(tmp_path):
             await asyncio.Event().wait()
             yield "unreachable"
 
-        with bud.runner.agent.override(model=FunctionModel(stream_function=stalled)):
-            bud.log.append("owner", "session.created")
-            bud.runner.start("owner", "Create note.txt", "message-1")
-            await asyncio.wait_for(requested.wait(), 5)
-            await bud.runner.stop_session("owner")
-            async with asyncio.timeout(5):
-                while bud.runner.tasks:
-                    await asyncio.sleep(0)
+        model = FunctionModel(stream_function=stalled)
+        monkeypatch.setattr(bud.runner.gateway, "build_model", lambda _: model)
+        bud.log.append("owner", "session.created")
+        bud.runner.start("owner", "Create note.txt", "message-1")
+        await asyncio.wait_for(requested.wait(), 5)
+        await bud.runner.stop_session("owner")
+        async with asyncio.timeout(5):
+            while bud.runner.tasks:
+                await asyncio.sleep(0)
         assert bud.runner.snapshot("owner").recent_runs[-1].status == "cancelled"
         assert not (bud.root / "note.txt").exists()
 

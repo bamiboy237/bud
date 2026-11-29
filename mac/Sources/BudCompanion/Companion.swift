@@ -42,7 +42,9 @@ enum InspectorSelection {
     case attachment(AttachmentSelection)
     case routine(RoutineSelection)
     case browser(BrowserSelection)
+    case browserFrame(BrowserFrameSelection)
     case report(URL)
+    case widget(InlineWidget)
     case delivery(DesktopDeliverySelection)
     case source(SourcePanel, request: UUID)
 
@@ -50,7 +52,9 @@ enum InspectorSelection {
         case attachment(session: String, file: String)
         case routine(session: String, routine: String?, occurrence: String?)
         case browser
+        case browserFrame(String)
         case report(URL)
+        case widget(InlineWidget)
         case delivery(session: String, job: String)
         case source(SourceTarget)
     }
@@ -63,8 +67,12 @@ enum InspectorSelection {
             .routine(session: selection.session, routine: selection.routineID, occurrence: selection.occurrenceID)
         case .browser:
             .browser
+        case .browserFrame(let selection):
+            .browserFrame(selection.id)
         case .report(let file):
             .report(file)
+        case .widget(let widget):
+            .widget(widget)
         case .delivery(let selection):
             .delivery(session: selection.session, job: selection.jobID)
         case .source(let panel, _):
@@ -81,6 +89,7 @@ struct HeldMessage: Identifiable {
     let base: URL
     let scope: String
     var attachments: [DraftAttachment] = []
+    var supersedesMessageID: String? = nil
 }
 
 struct PendingMessage: Identifiable, Equatable {
@@ -93,6 +102,7 @@ private struct TurnDraft {
     let quote: String?
     let attachments: [DraftAttachment]
     let seq: Int
+    let messageID: String?
 }
 
 private struct StopRequest {
@@ -113,6 +123,8 @@ struct RunningTask: Identifiable, Equatable, Sendable {
     let title: String
     var status: String
     var finishedAt: Date? = nil
+    var sessionID: String? = nil
+    var progress: String? = nil
 
     var move: PetMove {
         if status == "completed" || status == "done" {
@@ -160,7 +172,7 @@ struct Turn: Identifiable, Equatable {
     let id = UUID()
     let fromOwner: Bool
     let text: String
-    /// What bud did for this reply, when it happened while the app was watching.
+    /// What bud did for this reply.
     var work: Work?
     /// The stored event this turn came from, so a source link can find it.
     var seq: Int?
@@ -169,12 +181,19 @@ struct Turn: Identifiable, Equatable {
     var attachments: [ChatAttachment] = []
     var routine: RoutineCard?
     var desktopJobID: String?
+    var messageID: String?
 }
 
 /// A run's work, for the folded line above its reply: "Worked for 34s · 4 steps".
 struct Work: Equatable {
     var steps: [Step]
-    var seconds: Int
+    var seconds: Int?
+    var provenance = TurnProvenance()
+
+    static func recorded(_ payload: [String: Any]) -> Work? {
+        let provenance = TurnProvenance(payload)
+        return provenance.isEmpty ? nil : Work(steps: [], seconds: nil, provenance: provenance)
+    }
 }
 
 /// Safe, structured summary of a failed run built from the server's `reason`, `kind`, and `next`.
@@ -344,8 +363,9 @@ final class Companion {
     }
     /// Counts new things needing you, so the pet can signal each arrival once.
     private(set) var arrivals = 0
-    /// The line that stands in for a card once it's decided: "Sent", "Answered “Thursday”".
+    /// The line that stands in for a card once it is decided.
     private(set) var receipt: Receipt?
+    private var resolvedApprovalReceipts: Set<String> = []
     /// Which pet to show; a missing pet falls back to the paw.
     let petID = UserDefaults.standard.string(forKey: "pet") ?? "dog"
     /// The reply as received so far. The bubble shows `shown`, which follows it at a reading
@@ -359,6 +379,9 @@ final class Companion {
     /// Structured failure details when the latest run failed (live or restored from snapshot).
     private(set) var runFailure: RunFailure?
     private var turnDraft: TurnDraft?
+    private var editedTurn: TurnDraft?
+    private var followUpRunID: String?
+    private(set) var sendScrollRevision = 0
     private var turnExternalSteps: [String] = []
     @ObservationIgnored private var externalToolCalls: [String: [String]] = [:]
     @ObservationIgnored private var sentAttachments: [String: [DraftAttachment]] = [:]
@@ -368,7 +391,7 @@ final class Companion {
     }
 
     var failedTurnExternalSteps: [String] { runFailure == nil ? [] : turnExternalSteps }
-    @ObservationIgnored private var replySeq: Int?
+    private(set) var replySeq: Int?
     /// The main conversation so far, finished turns only: the reply being written is `shown`.
     private(set) var turns: [Turn] = []
     /// Where a source link pointed in this conversation; the window scrolls there.
@@ -376,6 +399,11 @@ final class Companion {
     private(set) var focusRequest = 0
     private(set) var routineRevision = 0
     private(set) var inspector: InspectorSelection?
+    private(set) var forgottenPreferences: Set<String> = []
+    private(set) var forgettingPreferences: Set<String> = []
+    private(set) var chromePause: ChromePause?
+    private(set) var browserPrivate = false
+    private(set) var returningChrome = false
     var draftAttachments: [DraftAttachment] = [] {
         didSet { if draftAttachments.isEmpty { clearAttachmentDropSummary() } }
     }
@@ -410,7 +438,7 @@ final class Companion {
     private(set) var updatingSetups: Set<String> = []
     private(set) var openedSetups: Set<String> = []
     private(set) var setupProblems: [String: String] = [:]
-    var needsAttention: Bool { !approvals.isEmpty || !setups.isEmpty || stalledCount > 0 }
+    var needsAttention: Bool { chromePause != nil || !approvals.isEmpty || !setups.isEmpty || stalledCount > 0 }
     /// How many things wait on you: decisions, setups, and stalled jobs. The pet's badge.
     var waitingCount: Int { openApprovals.count + setups.count + stalledCount }
     private var stalledCount: Int { activeTasks.filter { $0.status == "stalled" }.count }
@@ -437,6 +465,28 @@ final class Companion {
     var replyMore: ReplyMore = .init()
     var inputOpen = false
     var draft = ""
+    private var dismissedSuggestions: Set<WelcomeSuggestion> = []
+
+    var showsWelcome: Bool {
+        link == .connected && !running && turns.isEmpty && reply.isEmpty
+            && pendingMessages.isEmpty && lastWork == nil && runFailure == nil
+    }
+
+    var welcomeSuggestions: [WelcomeSuggestion] {
+        guard showsWelcome, !needsOnboarding, draft.isEmpty, inputPurpose == .ask,
+              draftAttachments.isEmpty, replyingTo == nil, question.isEmpty else { return [] }
+        return WelcomeSuggestion.allCases.filter { !dismissedSuggestions.contains($0) }
+    }
+
+    func dismissSuggestion(_ suggestion: WelcomeSuggestion) {
+        dismissedSuggestions.insert(suggestion)
+    }
+
+    func useSuggestion(_ suggestion: WelcomeSuggestion) {
+        guard welcomeSuggestions.contains(suggestion) else { return }
+        draft = suggestion.prompt
+        requestComposerFocus()
+    }
     @ObservationIgnored private var savedDrafts: [InputPurpose: String] = [:]
     private(set) var heldMessages: [HeldMessage] = []
     private(set) var pendingMessages: [PendingMessage] = []
@@ -448,6 +498,14 @@ final class Companion {
     private(set) var activeTasks: [RunningTask] = [] {
         didSet { showStatus() }
     }
+    private(set) var backgroundItems: [BackgroundItem] = []
+    private(set) var finishedReports: [BackgroundReport] = []
+    private(set) var reportWorkspaceRoot: URL?
+    private var previousReportScope: String?
+    private var previousReportBase: URL?
+    private var readReportURLs: Set<String> = []
+    private(set) var backgroundActions: Set<String> = []
+    @ObservationIgnored private var snapshotRefresh: Task<Void, Never>?
     var visiblePups: [RunningTask] { Array(activeTasks.prefix(4)) }
     var requiresSnapshotRefresh: Bool {
         !openApprovals.isEmpty || activeTasks.contains { $0.status == "stalled" }
@@ -468,6 +526,7 @@ final class Companion {
     @ObservationIgnored private var connection: BudConnection?
     @ObservationIgnored private var session = ""
     @ObservationIgnored private var follower: Task<Void, Never>?
+    @ObservationIgnored private var chromeMonitor: Task<Void, Never>?
     @ObservationIgnored private var handshake: Task<Void, Never>?
     /// Bumped by each start(), so a slower earlier connection can't install itself afterwards.
     private var generation: Int { connectionMachine.attempt }
@@ -549,6 +608,7 @@ final class Companion {
         steps = []
         lastSteps = []
         lastWork = nil
+        forgottenPreferences = []
         question = ""
         reply = ""
         shown = ""
@@ -606,6 +666,12 @@ final class Companion {
     private func startConnection(resetBackoff: Bool) {
         if stopping { finishStop(error: "Connection changed before bud confirmed Stop.") }
         closeInspector()
+        chromeMonitor?.cancel()
+        chromeMonitor = nil
+        forgettingPreferences = []
+        chromePause = nil
+        browserPrivate = false
+        returningChrome = false
         setupMonitor?.cancel()
         setupMonitor = nil
         fastPollRemaining = 0
@@ -616,6 +682,10 @@ final class Companion {
         openedSetups = []
         setupProblems = [:]
         activeTasks = []
+        backgroundItems = []
+        backgroundActions = []
+        snapshotRefresh?.cancel()
+        followUpRunID = nil
         connection = nil
         serverVersion = nil
         let effects = connectionMachine.reduce(.start(resetBackoff: resetBackoff))
@@ -645,13 +715,30 @@ final class Companion {
                         guard let session = primary["session_id"] as? String else {
                             throw ConnectionError.http(0, "no session returned")
                         }
-                        let snapshot = try await connection.send("GET", "sessions/\(session)")
+                        let snapshot: [String: Any]
+                        do {
+                            snapshot = try await connection.send("GET", "sessions/\(session)/conversation")
+                        } catch ConnectionError.http(404, _) {
+                            snapshot = try await connection.send("GET", "sessions/\(session)")
+                        }
                         let nextEffects = connectionMachine.reduce(.handshakeSucceeded(attempt: mine))
                         guard !nextEffects.isEmpty else { return }
                         self.connection = connection
                         self.serverVersion = runtimeVersion
                         self.needsOnboarding = needsSetup
+                        if self.session != session || previousReportScope != connection.scope
+                            || previousReportBase != connection.base {
+                            finishedReports = []
+                            reportWorkspaceRoot = nil
+                            resolvedApprovalReceipts = []
+                            editedTurn = nil
+                        }
+                        previousReportScope = connection.scope
+                        previousReportBase = connection.base
                         self.session = session
+                        if let key = reportReadKey {
+                            readReportURLs = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+                        }
                         seenSeq = 0
                         apply(snapshot: snapshot)
                         let startSeq = snapshot["last_seq"] as? Int ?? 0
@@ -746,18 +833,25 @@ final class Companion {
         turns = transcript.compactMap { turn in
             let attachments = ChatAttachment.decode(turn["attachments"])
             let routine = RoutineCard(turn["routine"])
+            let owner = turn["role"] as? String == "user"
+            let work = owner ? nil : Work.recorded(turn)
             guard let text = turn["text"] as? String,
-                  !text.isEmpty || !attachments.isEmpty || routine != nil
+                  !text.isEmpty || !attachments.isEmpty || routine != nil || work != nil
             else { return nil }
             return Turn(
-                fromOwner: turn["role"] as? String == "user", text: text, seq: turn["seq"] as? Int,
-                sources: Citations.sources(turn["sources"]),
+                fromOwner: owner, text: text, work: work, seq: turn["seq"] as? Int,
+                sources: Citations.turnSources(turn),
                 attachments: attachments, routine: routine,
-                desktopJobID: turn["desktop_job_id"] as? String)
+                desktopJobID: turn["desktop_job_id"] as? String, messageID: turn["message_id"] as? String)
         }
         question = turns.last(where: \.fromOwner)?.text ?? ""
         if let turnDraft, turns.last(where: \.fromOwner)?.seq != turnDraft.seq {
             clearTurnDraft()
+        }
+        if runFailure != nil, turnDraft == nil, let owner = turns.last(where: \.fromOwner),
+           let seq = owner.seq, let id = owner.messageID, owner.attachments.isEmpty {
+            let prompt = Self.unquoted(owner.text)
+            turnDraft = TurnDraft(text: prompt.text, quote: prompt.quote, attachments: [], seq: seq, messageID: id)
         }
         if !hasActiveRun {
             if runFailure == nil { clearTurnDraft() }
@@ -765,9 +859,11 @@ final class Companion {
         }
         // Only a reply to the latest message: after a newer message, an older reply misleads.
         // It becomes the reply, not a turn: the latest reply is always `reply`, so it's drawn once.
+        lastWork = nil
         if runFailure == nil, let last = turns.last, !last.fromOwner, last.routine == nil, last.desktopJobID == nil {
             replySeq = last.seq
             replySources = last.sources
+            lastWork = last.work
             reply = last.text
             turns.removeLast()
         } else {
@@ -811,7 +907,7 @@ final class Companion {
     private func showStatus() {
         running = activity == .working
         let stalled = activeTasks.contains { $0.status == "stalled" }
-        let waiting = !openApprovals.isEmpty || !setups.isEmpty || stalled
+        let waiting = chromePause != nil || !openApprovals.isEmpty || !setups.isEmpty || stalled
         if activity != .done || waiting {
             finishGesture?.cancel()
             finishGesture = nil
@@ -844,6 +940,14 @@ final class Companion {
         for task in rawTasks {
             if let id = task["task_id"] as? Int { jobs[id] = task["title"] as? String }
         }
+        if let raw = snapshot["background_items"] as? [[String: Any]] {
+            backgroundItems = raw.compactMap(BackgroundItem.init)
+        }
+        for task in rawTasks where task["status"] as? String == "completed" {
+            if let path = task["report"] as? String, let url = reportTarget(path) {
+                recordReport(url, title: task["title"] as? String ?? "Report")
+            }
+        }
         let now = Date()
         activeTasks = rawTasks.compactMap { dict in
             guard let id = dict["task_id"] as? Int,
@@ -853,6 +957,8 @@ final class Companion {
                 if !["completed", "failed", "cancelled"].contains(status) {
                     var updated = existing
                     updated.status = status
+                    updated.sessionID = dict["session_id"] as? String ?? existing.sessionID
+                    updated.progress = dict["progress"] as? String
                     return updated
                 } else if let finishedAt = existing.finishedAt, now.timeIntervalSince(finishedAt) < 3.5 {
                     return existing
@@ -861,7 +967,9 @@ final class Companion {
             }
             if ["completed", "failed", "cancelled"].contains(status) { return nil }
             let title = dict["title"] as? String ?? "Task \(id)"
-            return RunningTask(id: id, title: title.isEmpty ? "Task \(id)" : title, status: status)
+            return RunningTask(
+                id: id, title: title.isEmpty ? "Task \(id)" : title, status: status,
+                sessionID: dict["session_id"] as? String, progress: dict["progress"] as? String)
         }
         approvals = pending.compactMap { Approval($0, jobs: jobs) }
         closeStaleInput()
@@ -883,11 +991,32 @@ final class Companion {
     private func refreshApprovals() {
         guard let connection else { return }
         let mine = generation
-        Task {
+        let session = session
+        snapshotRefresh?.cancel()
+        snapshotRefresh = Task {
             guard let snapshot = try? await connection.send("GET", "sessions/\(session)"),
-                  mine == generation
-            else { return }
+                  !Task.isCancelled, mine == generation else { return }
             setOpenApprovals(from: snapshot)
+        }
+    }
+
+    func refreshBackgroundJobs() { refreshApprovals() }
+
+    func changeBackgroundJob(_ action: BackgroundJobAction) {
+        guard let connection, backgroundActions.insert(action.key).inserted else { return }
+        let session = session
+        let mine = generation
+        Task {
+            defer { if mine == generation { backgroundActions.remove(action.key) } }
+            do {
+                try await connection.changeBackgroundJob(action, session: session)
+                guard mine == generation else { return }
+                if case .cancel(let id) = action { backgroundItems.removeAll { $0.id == id } }
+            } catch {
+                guard mine == generation else { return }
+                nudge("Could not update the background job. Try again.")
+            }
+            refreshApprovals()
         }
     }
 
@@ -905,6 +1034,7 @@ final class Companion {
         draftAttachments = turnDraft.attachments
         clearAttachmentDropSummary()
         replyingTo = turnDraft.quote
+        editedTurn = turnDraft
         runFailure = nil
         clearTurnDraft()
         activity = .idle
@@ -1068,9 +1198,113 @@ final class Companion {
         toggleInspector(.browser(BrowserSelection(connection: connection)))
     }
 
+    func openBrowserFrame(_ frame: TurnProvenance.BrowserFrame) {
+        guard let connection else {
+            nudge("Reconnect to Bud to view the frame.")
+            return
+        }
+        toggleInspector(.browserFrame(BrowserFrameSelection(frame: frame, connection: connection)))
+    }
+
+    private func monitorChrome() {
+        guard chromeMonitor == nil, let connection else { return }
+        let mine = generation
+        chromeMonitor = Task {
+            while !Task.isCancelled, mine == generation {
+                do {
+                    let status = try await connection.send("GET", "browser/view")
+                    guard !Task.isCancelled, mine == generation else { return }
+                    if !returningChrome { applyBrowserStatus(status) }
+                } catch ConnectionError.http(404, _) {
+                    return
+                } catch {
+                    // Keep a known pause until the server confirms it ended.
+                }
+                let hasSavedFrame: Bool
+                if case .browserFrame = inspector { hasSavedFrame = true } else { hasSavedFrame = false }
+                let watching = running || browserPrivate || hasSavedFrame
+                do { try await Task.sleep(for: .seconds(watching ? 1 : 5)) } catch { return }
+            }
+        }
+    }
+
+    private func applyBrowserStatus(_ status: [String: Any]) {
+        guard let isPrivate = status["private"] as? Bool else { return }
+        browserPrivate = isPrivate
+        let pause = ChromePause(status)
+        guard pause != chromePause else { return }
+        chromePause = pause
+        if pause != nil {
+            bubbleOpen = true
+        } else if !running, shown.isEmpty, !needsAttention, runFailure == nil, notices.isEmpty {
+            bubbleOpen = false
+        }
+        showStatus()
+    }
+
+    func returnChromeControl() async {
+        guard chromePause == .manual, let connection, !returningChrome else { return }
+        let mine = generation
+        returningChrome = true
+        defer { if mine == generation { returningChrome = false } }
+        do {
+            let status = try await connection.send("POST", "browser/view/resume")
+            guard mine == generation else { return }
+            applyBrowserStatus(status)
+        } catch {
+            if mine == generation { nudge("Could not give control back to Bud. Try again.") }
+        }
+    }
+
+    func forgetPreference(_ id: String) async {
+        guard let connection, !forgottenPreferences.contains(id), forgettingPreferences.insert(id).inserted
+        else { return }
+        let mine = generation
+        defer { if mine == generation { forgettingPreferences.remove(id) } }
+        do {
+            try await connection.forgetPreference(id)
+        } catch ConnectionError.http(404, _) {
+            // The preference has already been removed from this account.
+        } catch {
+            if mine == generation { nudge("Could not forget this preference. Try again.") }
+            return
+        }
+        if mine == generation { forgottenPreferences.insert(id) }
+    }
+
+    var inlineRichContext: InlineRichContext {
+        InlineRichContext(connection: connection, openWidget: openWidget)
+    }
+
+    func workspaceSource(_ path: String) async -> String? {
+        try? await connection?.workspaceSource(path)
+    }
+
+    func openWidget(_ widget: InlineWidget) {
+        if self === Self.shared { ConversationWindow.shared.show() }
+        inspector = .widget(widget)
+    }
+
     func openReport(_ file: URL) {
         if self === Self.shared { ConversationWindow.shared.show() }
+        if let index = finishedReports.firstIndex(where: { $0.id == file }) {
+            finishedReports[index].unread = false
+            if readReportURLs.insert(file.absoluteString).inserted, let key = reportReadKey {
+                UserDefaults.standard.set(readReportURLs.sorted(), forKey: key)
+            }
+        }
         inspector = .report(file)
+    }
+
+    private var reportReadKey: String? {
+        guard let connection, self === Self.shared else { return nil }
+        return "readBackgroundReports.\(connection.base.absoluteString)|\(connection.scope)|\(session)"
+    }
+
+    private func recordReport(_ file: URL, title: String) {
+        guard !finishedReports.contains(where: { $0.id == file }) else { return }
+        let unread = !readReportURLs.contains(file.absoluteString)
+        finishedReports.insert(BackgroundReport(id: file, title: title, unread: unread), at: 0)
     }
 
     @discardableResult
@@ -1308,6 +1542,13 @@ final class Companion {
         let message = retry?.payload ?? (replyingTo.map { Self.quote($0) + "\n\n" + text } ?? text)
         replyingTo = nil
         let messageID = heldID ?? retry?.id ?? UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let edited = spoken == nil ? editedTurn : nil
+        let supersedes = retry?.supersedesMessageID ?? edited?.messageID
+        if spoken == nil { editedTurn = nil }
+        if let edited {
+            replaceSupersededTurn(id: supersedes, fallbackSeq: edited.seq)
+        }
+        sendScrollRevision += 1
         if running {
             if !pendingMessages.contains(where: { $0.id == messageID }) {
                 pendingMessages.append(PendingMessage(id: messageID, text: message))
@@ -1335,7 +1576,8 @@ final class Companion {
             defer { if !files.isEmpty { uploadingAttachments = false } }
             do {
                 try await connection.postMessage(
-                    message, id: messageID, session: destination, attachments: files)
+                    message, id: messageID, session: destination, attachments: files,
+                    supersedesMessageID: supersedes)
             } catch {
                 guard !Task.isCancelled else { return }
                 sentAttachments.removeValue(forKey: messageID)
@@ -1354,12 +1596,14 @@ final class Companion {
                     draftAttachments = files
                     unsent = HeldMessage(
                         id: messageID, text: text, payload: message, session: destination,
-                        base: connection.base, scope: connection.scope, attachments: files)
+                        base: connection.base, scope: connection.scope, attachments: files,
+                        supersedesMessageID: supersedes)
                     inputOpen = true
                 } else {
                     heldMessages.append(HeldMessage(
                         id: messageID, text: text, payload: message, session: destination,
-                        base: connection.base, scope: connection.scope, attachments: files))
+                        base: connection.base, scope: connection.scope, attachments: files,
+                        supersedesMessageID: supersedes))
                 }
             }
         }
@@ -1375,11 +1619,14 @@ final class Companion {
             return
         }
         retryingHeldMessage = true
+        replaceSupersededTurn(id: held.supersedesMessageID)
+        sendScrollRevision += 1
         if !held.attachments.isEmpty { sentAttachments[held.id] = held.attachments }
         sendTask = Task {
             do {
                 try await connection.postMessage(
-                    held.payload, id: held.id, session: held.session, attachments: held.attachments)
+                    held.payload, id: held.id, session: held.session, attachments: held.attachments,
+                    supersedesMessageID: held.supersedesMessageID)
                 heldMessages.removeAll { $0.id == held.id }
             } catch {
                 sentAttachments.removeValue(forKey: held.id)
@@ -1610,7 +1857,8 @@ final class Companion {
     /// Yes or no on an action. A job's approval goes through this session too: bud finds the job.
     @discardableResult
     func decide(_ id: String, approved: Bool, after delay: Duration? = nil) -> Bool {
-        respond(to: id, path: nil, body: ApprovalDecision(approved: approved).body, after: delay)
+        guard !approved || approvals.first(where: { $0.id == id })?.hasFullPreview != false else { return false }
+        return respond(to: id, path: nil, body: ApprovalDecision(approved: approved).body, after: delay)
     }
 
     /// Yes now, and yes to this tool from now on: bud records the standing grant, then applies.
@@ -1638,8 +1886,8 @@ final class Companion {
         approvalDeck.setAnimating(animating)
     }
 
-    func approveBatch(_ approvals: [Approval]) {
-        let ids = approvals.filter { !$0.isQuestion }.map(\.id)
+    func approveBatch(_ reviewed: [Approval]) {
+        let ids = ApprovalBatch.reviewedIDs(reviewed, pending: approvals)
         guard let connection, let attempt = approvalDeck.beginBatch(ids: ids) else { return }
         let route = "sessions/\(session)/approvals/"
         let mine = generation
@@ -1703,19 +1951,15 @@ final class Companion {
         inputOpen = !draft.isEmpty
     }
 
-    private func showReceipt(
-        for approval: Approval, path: String?, approved: Bool?, remember: Bool, answer: String
-    ) {
+    private func showDecisionReceipt(path: String?, approved: Bool?, answer: String) {
         let receipt: Receipt
         switch (path, approved) {
         case ("answer", _):
             receipt = Receipt(text: "Answered “\(answer.prefix(60))”", symbol: "checkmark")
         case ("revise", _):
             receipt = Receipt(text: "Sent back with your changes", symbol: "arrow.uturn.backward")
-        case (_, true) where remember:
-            receipt = Receipt(text: approval.alwaysAllowDone, symbol: "checkmark")
         case (_, true):
-            receipt = Receipt(text: approval.done, symbol: "checkmark")
+            receipt = Receipt(text: "Approved", symbol: "checkmark")
         default:
             receipt = Receipt(text: "Denied. Nothing was done", symbol: "xmark")
         }
@@ -1748,7 +1992,7 @@ final class Companion {
             inputOpen = !draft.isEmpty
             inputPurpose = .ask
         }
-        let approval = approvals.first { $0.id == id }
+        let hasApproval = approvals.contains { $0.id == id }
         let answer = (body["text"] as? String)
             ?? (body["answers"] as? [QuestionAnswer]).map(QuestionAnswer.summary)
             ?? typed
@@ -1765,9 +2009,8 @@ final class Companion {
                 guard approvalDeck.completeDecision(
                     id: id, attempt: decisionAttempt, succeeded: true
                 ) else { return }
-                if let approval {
-                    showReceipt(for: approval, path: path, approved: body["approved"] as? Bool,
-                                remember: body["remember"] as? Bool == true, answer: answer)
+                if hasApproval, !resolvedApprovalReceipts.contains(id) {
+                    showDecisionReceipt(path: path, approved: body["approved"] as? Bool, answer: answer)
                 }
                 // Gone from the card at once; the snapshot confirms and brings the next one.
                 approvals.removeAll { $0.id == id }
@@ -1914,6 +2157,8 @@ final class Companion {
         case .connected:
             connectionMachine.reduce(.streamConnected(attempt: from))
             link = connectionMachine.link
+            monitorChrome()
+            refreshApprovals()
         case .lost:
             connectionMachine.reduce(
                 .streamLost(
@@ -1923,15 +2168,18 @@ final class Companion {
                 ))
             link = connectionMachine.link
         case .fatal(401):
+            chromeMonitor?.cancel()
             connectionMachine.reduce(
                 .streamFatal(attempt: from, reason: "bud rejected the owner token."))
             link = connectionMachine.link
         case .fatal(409):
+            chromeMonitor?.cancel()
             connectionMachine.reduce(
                 .streamFatal(
                     attempt: from, reason: "bud switched accounts. Reconnect from the menu."))
             link = connectionMachine.link
         case .fatal(let code):
+            chromeMonitor?.cancel()
             connectionMachine.reduce(
                 .streamFatal(attempt: from, reason: "bud closed the stream (\(code))."))
             link = connectionMachine.link
@@ -1969,6 +2217,12 @@ final class Companion {
             // A new turn, from this app or any other interface: the old reply no longer applies.
             let messageID = event.string("message_id")
             if !messageID.isEmpty { pendingMessages.removeAll { $0.id == messageID } }
+            if runFailure != nil, let failed = turnDraft,
+               let replaced = event.data["supersedes_message_id"] as? String, replaced == failed.messageID {
+                replaceSupersededTurn(id: replaced, fallbackSeq: failed.seq)
+            }
+            sendScrollRevision += 1
+            followUpRunID = nil
             // The previous reply joins the conversation, and the new message follows it.
             archiveReply()
             let said = event.string("text")
@@ -1982,10 +2236,14 @@ final class Companion {
             let attachments = sent.filter { files.contains($0.reference) }
             if event.data["steered"] as? Bool != true { clearTurnDraft() }
             if !said.isEmpty || !files.isEmpty {
-                turns.append(Turn(fromOwner: true, text: said, seq: event.seq, attachments: files))
+                turns.append(Turn(
+                    fromOwner: true, text: said, seq: event.seq, attachments: files,
+                    messageID: messageID.isEmpty ? nil : messageID))
             }
             if !prompt.text.isEmpty || !attachments.isEmpty {
-                turnDraft = TurnDraft(text: prompt.text, quote: prompt.quote, attachments: attachments, seq: event.seq)
+                turnDraft = TurnDraft(
+                    text: prompt.text, quote: prompt.quote, attachments: attachments,
+                    seq: event.seq, messageID: messageID.isEmpty ? nil : messageID)
             }
             runStart = .now
             blocks = []
@@ -2001,11 +2259,17 @@ final class Companion {
             bubbleOpen = true
         case "run.queued":
             runID = event.data["run_id"] as? String
-            if ["job", "setup"].contains(event.string("trigger")) { clearTurnDraft() }
+            let trigger = event.string("trigger")
+            if trigger == "follow_up" { followUpRunID = runID }
+            if ["job", "setup"].contains(trigger) { clearTurnDraft() }
         case "run.started", "run.recovered":
             runID = event.data["run_id"] as? String
             runFailure = nil
-            if ["job", "setup"].contains(event.string("trigger")) {
+            let trigger = event.string("trigger")
+            if trigger == "follow_up" {
+                followUpRunID = runID
+                steps = []
+            } else if ["job", "setup"].contains(trigger) {
                 clearTurnDraft()
                 archiveReply()
                 reply = ""
@@ -2014,6 +2278,12 @@ final class Companion {
                 blocks = []
                 seenRequests = []
                 steps = []
+                lastSteps = []
+                stepsExpanded = false
+            } else if trigger == "approval", replySeq != nil, followUpRunID == nil {
+                archiveReply()
+                reply = ""
+                showWhole()
                 lastSteps = []
                 stepsExpanded = false
             }
@@ -2064,15 +2334,20 @@ final class Companion {
             runID = nil
             runFailure = nil
             clearTurnDraft()
-            finish(event)
-            closeSteps()
-            playFinishGesture()
+            if event.data["silent_completion"] as? Bool == true {
+                steps = []
+                runStart = nil
+                if activity == .working { activity = .idle }
+            } else {
+                closeSteps(provenance: finish(event))
+                playFinishGesture()
+            }
+            followUpRunID = nil
             refreshApprovals()
         case "run.waiting":
             // The run is parked on the owner; the open approvals make the pet say so.
             runFailure = nil
-            finish(event)
-            closeSteps()
+            closeSteps(provenance: finish(event))
             activity = .idle
             bubbleOpen = true
         case "approval.requested", "task.approval":
@@ -2089,17 +2364,21 @@ final class Companion {
             }
             bubbleOpen = true
             refreshApprovals()
-        case "approval.granted", "approval.denied", "approval.parked", "question.answered":
+        case "approval.granted", "approval.denied", "approval.expired", "approval.parked", "question.answered":
             // Decided somewhere else (the terminal, another device): the card still closes
             // with a receipt. A decision made here is in `deciding`, and `respond` shows it.
             let id = event.string("approval_id")
-            if event.type != "approval.parked", !deciding.contains(id),
-               let approval = approvals.first(where: { $0.id == id })
-            {
-                showReceipt(
-                    for: approval, path: event.type == "question.answered" ? "answer" : nil,
-                    approved: event.type == "approval.granted", remember: false,
-                    answer: event.string("text"))
+            let expired = event.type == "approval.expired" || event.data["expired"] as? Bool == true
+            if expired, resolvedApprovalReceipts.insert(id).inserted {
+                displayReceipt(Receipt(text: "Expired", symbol: "clock"))
+            }
+            if event.type != "approval.parked", expired || !deciding.contains(id),
+               approvals.contains(where: { $0.id == id }) {
+                if !expired {
+                    showDecisionReceipt(
+                        path: event.type == "question.answered" ? "answer" : nil,
+                        approved: event.type == "approval.granted", answer: event.string("text"))
+                }
                 approvals.removeAll { $0.id == id }
                 approvalDeck.remove(id: id)
                 openApprovals.remove(id)
@@ -2109,6 +2388,7 @@ final class Companion {
         case "run.failed":
             confirmRunFinished(id: event.data["run_id"] as? String)
             runID = nil
+            followUpRunID = nil
             if replySeq != nil { archiveReply() }
             blocks = []
             seenRequests = []
@@ -2124,6 +2404,7 @@ final class Companion {
         case "run.cancelled":
             confirmRunFinished(id: event.data["run_id"] as? String)
             runID = nil
+            followUpRunID = nil
             runFailure = nil
             clearTurnDraft()
             closeSteps()
@@ -2185,25 +2466,40 @@ final class Companion {
                     reply = ""
                     showWhole()
                 }
-                turns.append(Turn(fromOwner: false, text: text, seq: event.seq, routine: card))
+                turns.append(Turn(
+                    fromOwner: false, text: text, work: Work.recorded(event.data), seq: event.seq,
+                    sources: Citations.turnSources(event.data), routine: card))
             }
         case "routine.updated", "routine.paused", "routine.resumed", "routine.triggered",
              "routine.delivery_confirmed":
             routineRevision += 1
+        case "background.changed":
+            refreshApprovals()
         case "background.finished":
-            if let jobID = event.data["desktop_job_id"] as? String {
+            refreshApprovals()
+            let text = event.string("text")
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  event.data["silent_completion"] as? Bool != true else { break }
+            let jobID = event.data["desktop_job_id"] as? String
+            if running || jobID != nil {
                 if !running {
                     archiveReply()
                     reply = ""
                     showWhole()
                 }
                 turns.append(Turn(
-                    fromOwner: false, text: event.string("text"), seq: event.seq,
-                    desktopJobID: jobID))
-                break
+                    fromOwner: false, text: text, work: Work.recorded(event.data), seq: event.seq,
+                    sources: Citations.turnSources(event.data), desktopJobID: jobID))
+            } else {
+                archiveReply()
+                replySeq = event.seq
+                replySources = Citations.turnSources(event.data)
+                lastWork = Work.recorded(event.data)
+                reply = text
+                showWhole()
             }
-            // A reminder or a background command, posted by the server; no run follows.
-            notice(event)
+            collectReport(event)
+            bubbleOpen = true
             react(.hop)
         default:
             break
@@ -2238,20 +2534,29 @@ final class Companion {
     }
 
     /// The run is over: its steps all count as done, and they move to the summary.
-    private func closeSteps() {
-        if !steps.isEmpty {
-            lastSteps = steps.map { Step(id: $0.id, text: $0.text, done: true) }
-            steps = []
-        }
-        if let runStart {
-            lastWork = Work(steps: lastSteps, seconds: Int(Date.now.timeIntervalSince(runStart).rounded()))
+    private func closeSteps(provenance: TurnProvenance? = nil) {
+        lastSteps = steps.map { Step(id: $0.id, text: $0.text, done: true) }
+        steps = []
+        if provenance != nil || replySeq == nil {
+            let seconds = runStart.map { Int(Date.now.timeIntervalSince($0).rounded()) }
+            let details = provenance ?? TurnProvenance()
+            lastWork = seconds != nil || !lastSteps.isEmpty || !details.isEmpty
+                ? Work(steps: lastSteps, seconds: seconds, provenance: details) : nil
         }
         runStart = nil
     }
 
+    private func replaceSupersededTurn(id: String?, fallbackSeq: Int? = nil) {
+        guard id != nil || fallbackSeq != nil else { return }
+        turns.removeAll { turn in
+            turn.fromOwner && (id.map { $0 == turn.messageID } == true
+                || fallbackSeq.map { $0 == turn.seq } == true)
+        }
+    }
+
     /// The finished reply joins the conversation, carrying the work that produced it.
     private func archiveReply() {
-        if !reply.isEmpty {
+        if !reply.isEmpty || lastWork?.provenance.isEmpty == false {
             turns.append(
                 Turn(fromOwner: false, text: reply, work: lastWork, seq: replySeq, sources: replySources))
         }
@@ -2292,14 +2597,28 @@ final class Companion {
     }
 
     /// The stored run end is the authority: it replaces whatever was streamed.
-    private func finish(_ event: BudEvent) {
+    private func finish(_ event: BudEvent) -> TurnProvenance? {
         blocks = []
         seenRequests = []
+        guard event.data["silent_completion"] as? Bool != true else { return nil }
+        let provenance = TurnProvenance(event.data)
+        let confirmed = provenance.approvalReceipts.filter { $0.status == .confirmed && $0.decision == "approved" }
+        if !Set(confirmed.map(\.id)).isSubset(of: resolvedApprovalReceipts) {
+            resolvedApprovalReceipts.formUnion(confirmed.map(\.id))
+            showReceipt(text: "Confirmed")
+        }
         let full = Self.replyText(event.data)
-        guard !full.isEmpty else { return }
+        guard !full.isEmpty else { return provenance.isEmpty ? nil : provenance }
+        let earlierReply = replySeq.map { $0 != event.seq } ?? false
+        if earlierReply || followUpRunID != nil || event.string("trigger") == "follow_up"
+            || event.data["follow_up_id"] != nil {
+            if !reply.isEmpty || lastWork != nil { archiveReply() }
+            bubbleOpen = true
+        }
         replySeq = event.seq
-        replySources = Citations.sources(event.data["sources"])
+        replySources = Citations.turnSources(event.data)
         reply = full
+        return provenance
     }
 
     private func notice(_ event: BudEvent) {
@@ -2321,13 +2640,40 @@ final class Companion {
             text = "“\(title)” looks stuck. \(text)"
         }
         guard !text.isEmpty else { return }
-        let report = event.string("report_path")
-        notices.append(Notice(
-            text: String(text.prefix(160)),
-            report: ["task.completed", "background.finished"].contains(event.type) && !report.isEmpty
-                ? URL(fileURLWithPath: report) : nil))
+        let report = collectReport(event)
+        notices.append(Notice(text: String(text.prefix(160)), report: report))
         notices = Array(notices.suffix(3))
         bubbleOpen = true
+    }
+
+    private func reportTarget(_ reported: String, absolutePath: String = "") -> URL? {
+        if reported.hasPrefix("/") {
+            let absolute = URL(filePath: reported)
+            guard ["reports", "background"].contains(absolute.deletingLastPathComponent().lastPathComponent)
+            else { return nil }
+            return reportTarget(absolute.pathComponents.suffix(2).joined(separator: "/"), absolutePath: reported)
+        }
+        guard let target = WorkspacePath.url(for: reported) else { return nil }
+        if let path = WorkspacePath.fromLink(target), absolutePath.hasPrefix("/") {
+            let absolute = URL(filePath: absolutePath)
+            let parts = path.split(separator: "/").map(String.init)
+            if Array(absolute.pathComponents.suffix(parts.count)) == parts {
+                reportWorkspaceRoot = parts.reduce(absolute) { url, _ in url.deletingLastPathComponent() }
+            }
+        }
+        return target
+    }
+
+    @discardableResult
+    private func collectReport(_ event: BudEvent) -> URL? {
+        let absolute = event.string("report_path")
+        let relative = event.string("report")
+        guard ["task.completed", "background.finished"].contains(event.type),
+              let file = reportTarget(relative.isEmpty ? absolute : relative, absolutePath: absolute)
+        else { return nil }
+        let title = event.string("title")
+        recordReport(file, title: title.isEmpty ? file.lastPathComponent : title)
+        return file
     }
 
     private func playFinishGesture() {

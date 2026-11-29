@@ -526,6 +526,13 @@ class EventLog:
             self._insert(db, session_id, "session.primary", {}, key="owner:primary-session")
             return session_id
 
+    def existing_primary_session(self) -> str | None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT session_id FROM events WHERE event_key='owner:primary-session'"
+            ).fetchone()
+        return row[0] if row is not None else None
+
     def accept_message(
         self,
         session_id: str,
@@ -534,11 +541,18 @@ class EventLog:
         origin: dict | None = None,
         *,
         attachments: list[Attachment] | None = None,
+        supersedes_message_id: str | None = None,
     ) -> Event | None:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             event = self._accept_message(
-                db, session_id, text, message_id, origin, attachments=attachments
+                db,
+                session_id,
+                text,
+                message_id,
+                origin,
+                attachments=attachments,
+                supersedes_message_id=supersedes_message_id,
             )
             if event is not None:
                 self._supersede(db, session_id, message_id, origin)
@@ -615,7 +629,10 @@ class EventLog:
         *,
         source_run: str | None = None,
         attachments: list[Attachment] | None = None,
+        supersedes_message_id: str | None = None,
     ) -> Event | None:
+        if supersedes_message_id == message_id:
+            raise ValueError("A message cannot supersede itself.")
         files = [attachment.model_dump() for attachment in attachments or []]
         previous = db.execute(
             """SELECT data FROM events WHERE session_id = ?
@@ -629,6 +646,7 @@ class EventLog:
                 data["text"] != text
                 or data.get("origin") != origin
                 or data.get("attachments", []) != files
+                or data.get("supersedes_message_id") != supersedes_message_id
             ):
                 raise ValueError("Message ID already used with different content or origin")
             return None
@@ -644,6 +662,11 @@ class EventLog:
                 "origin": origin,
                 **({"source_run": source_run} if source_run else {}),
                 **({"attachments": files} if files else {}),
+                **(
+                    {"supersedes_message_id": supersedes_message_id}
+                    if supersedes_message_id
+                    else {}
+                ),
             },
         )
 
@@ -695,7 +718,8 @@ class EventLog:
     def set_queue_paused(self, session_id: str, paused: bool) -> bool:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if queue_paused(self._read(db, session_id)) == paused:
+            reason = pause_reason(self._read(db, session_id))
+            if (reason is not None) == paused and not (paused and reason == "stopped"):
                 return False
             self._insert(
                 db,
@@ -742,6 +766,29 @@ class EventLog:
                     {"message_id": item.message_id, "run_id": run["run_id"]},
                 )
             self._insert(db, session_id, "run.queued", run, key=f"{run['run_id']}:queued")
+            return True
+
+    def dispatch_follow_up(self, session_id: str, run: dict, *, key: str) -> bool:
+        """Release an idle Stop pause and queue the timer run in one transaction."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            events = self._read(db, session_id)
+            reason = pause_reason(events)
+            states = runs(events)
+            if (
+                reason not in (None, "stopped")
+                or queued_messages(events)
+                or (reason == "stopped" and parked_approvals(events))
+                or (
+                    states
+                    and states[-1].status in ("queued", "running", "stopping", "awaiting_approval")
+                )
+            ):
+                return False
+            if self._insert(db, session_id, "run.queued", run, once=True, key=key) is None:
+                return False
+            if reason == "stopped":
+                self._insert(db, session_id, "queue.resumed", {"reason": "follow_up"})
             return True
 
     def claim_steering_messages(self, session_id: str, run_id: str) -> list[dict[str, Any]]:

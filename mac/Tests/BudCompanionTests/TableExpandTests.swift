@@ -1,5 +1,6 @@
 import CoreGraphics
 import Markdown
+import SwiftUI
 import Testing
 @testable import BudCompanion
 
@@ -20,6 +21,21 @@ struct TableExpandTests {
         #expect(segments[0].nativeBlock == nil)
         #expect(segments[1].nativeBlock is Markdown.Table)
         #expect(segments[2].nativeBlock == nil)
+    }
+
+    @Test @MainActor
+    func tableAllocatesExtraHeightForEveryWrappedRow() throws {
+        func image(_ row: String) throws -> CGImage {
+            let source = "| Name | Status |\n| --- | --- |\n| \(row) | First |\n| \(row) | Second |"
+            let table = try #require(Document(parsing: source).child(at: 0) as? Markdown.Table)
+            return try #require(ImageRenderer(content: TableGrid(table: table)).cgImage)
+        }
+        let oneLine = try image("Short name")
+        let multiline = try image(String(repeating: "A wrapped row has room. ", count: 4))
+
+        #expect(multiline.width > oneLine.width)
+        #expect(multiline.width < 330)
+        #expect(multiline.height > oneLine.height + 60)
     }
 
     @Test

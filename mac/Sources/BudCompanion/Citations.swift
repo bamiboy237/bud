@@ -66,6 +66,10 @@ enum Citations {
         }
     }
 
+    static func turnSources(_ payload: [String: Any]) -> [String: Source] {
+        sources(payload["citation_sources"] ?? payload["sources"])
+    }
+
     /// The conversation message or workspace file a source link opens, or nil for any other link.
     static func target(_ url: URL) -> SourceTarget? {
         guard url.scheme == scheme, let host = url.host(), !host.isEmpty else { return nil }
@@ -74,7 +78,8 @@ enum Citations {
                 .queryItems?
                 .first(where: { $0.name == "path" })?
                 .value
-            guard let path, !path.isEmpty else { return nil }
+            let raw = path ?? String(url.path().dropFirst())
+            guard let path = WorkspacePath.relative(raw) else { return nil }
             return .workspace(path: path)
         }
         guard let seq = Int(url.lastPathComponent) else { return nil }

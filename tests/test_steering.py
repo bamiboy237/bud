@@ -96,7 +96,7 @@ async def test_mid_tool_loop_steering_delivers_into_next_step_of_same_run(tmp_pa
         assert dispatched[1].data.get("steered") is True
 
 
-async def test_mid_model_call_slow_stream_preemption_redirects_immediately(tmp_path):
+async def test_mid_model_call_slow_stream_preemption_redirects_immediately(tmp_path, monkeypatch):
     first_chunk_sent = asyncio.Event()
     never_release = asyncio.Event()
     calls = 0
@@ -116,15 +116,14 @@ async def test_mid_model_call_slow_stream_preemption_redirects_immediately(tmp_p
         yield "ok"
 
     async with running_bud(tmp_path, lambda m, i: reply()) as bud:
-        with bud.runner.agent.override(
-            model=FunctionModel(lambda m, i: reply(), stream_function=stream_fn)
-        ):
-            bud.log.append("owner", "session.created")
-            bud.runner.start("owner", "Write a very long essay", "msg-1")
-            await asyncio.wait_for(first_chunk_sent.wait(), timeout=5)
+        model = FunctionModel(lambda m, i: reply(), stream_function=stream_fn)
+        monkeypatch.setattr(bud.runner.gateway, "build_model", lambda _: model)
+        bud.log.append("owner", "session.created")
+        bud.runner.start("owner", "Write a very long essay", "msg-1")
+        await asyncio.wait_for(first_chunk_sent.wait(), timeout=5)
 
-            bud.runner.start("owner", "Make it just: ok", "steer-1")
-            await asyncio.wait_for(bud.settle(), timeout=5)
+        bud.runner.start("owner", "Make it just: ok", "steer-1")
+        await asyncio.wait_for(bud.settle(), timeout=5)
 
         snap = bud.runner.snapshot("owner")
         assert len(snap.recent_runs) == 1
@@ -138,7 +137,7 @@ async def test_mid_model_call_slow_stream_preemption_redirects_immediately(tmp_p
         ]
 
 
-async def test_end_of_turn_steer_redirects_without_finishing_run(tmp_path):
+async def test_end_of_turn_steer_redirects_without_finishing_run(tmp_path, monkeypatch):
     first_call_done = asyncio.Event()
     seen: list[list[str]] = []
 
@@ -166,10 +165,11 @@ async def test_end_of_turn_steer_redirects_without_finishing_run(tmp_path):
             yield resp.parts[0].content
 
         assert orig_after is not None
-        with bud.runner.agent.override(model=FunctionModel(respond, stream_function=slow_stream)):
-            bud.log.append("owner", "session.created")
-            bud.runner.start("owner", "First question", "msg-1")
-            await asyncio.wait_for(bud.settle(), timeout=5)
+        model = FunctionModel(respond, stream_function=slow_stream)
+        monkeypatch.setattr(bud.runner.gateway, "build_model", lambda _: model)
+        bud.log.append("owner", "session.created")
+        bud.runner.start("owner", "First question", "msg-1")
+        await asyncio.wait_for(bud.settle(), timeout=5)
 
         assert first_call_done.is_set()
         snap = bud.runner.snapshot("owner")

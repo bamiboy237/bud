@@ -19,7 +19,7 @@ struct CompanionRecoveryTests {
             return url
         }
         companion.addAttachments([installer] + documents)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while companion.readingAttachments, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

@@ -14,7 +14,7 @@ struct MarkdownMath {
     let equations: [Character: MarkdownEquation]
 
     private static let delimiters = try! NSRegularExpression(
-        pattern: #"(?<!\\)(?:\$\$(.+?)(?<!\\)\$\$|\\\[(.+?)(?<!\\)\\\]|\\\(([^\r\n]+?)(?<!\\)\\\)|(?<!\$)\$(?![\s$])((?:\\[^\r\n]|[^$\\\r\n])+?)(?<!\s)\$(?![\d$]))"#,
+        pattern: #"(?<!\\)(?:\$\$(.+?)(?<!\\)\$\$|\\\[(.+?)(?<!\\)\\\]|\\\((.+?)(?<!\\)\\\)|(?<!\$)\$(?![\s$])((?:\\[^\r\n]|[^$\\\r\n])+?)(?<!\s)\$(?![\d$]))"#,
         options: .dotMatchesLineSeparators
     )
 
@@ -135,9 +135,9 @@ enum MathTypesetter {
             labelMode: display ? .display : .text)
         // Keep shallow glyphs above the drawing area's baseline cushion.
         renderer.contentInsets.bottom = size / 4
-        let (_, image, layout) = renderer.asImage()
+        let (error, image, layout) = renderer.asImage()
         let glyph: Glyph?
-        if let image, let layout, image.size.width > 0, image.size.height > 0 {
+        if error == nil, let image, let layout, image.size.width > 0, image.size.height > 0 {
             let height = layout.ascent + layout.descent
             let descent = layout.descent + renderer.contentInsets.bottom
                 + (image.size.height - renderer.contentInsets.bottom - max(height, size / 2)) / 2
@@ -152,7 +152,9 @@ enum MathTypesetter {
 
     static func text(_ equation: MarkdownEquation, size: CGFloat, display: Bool = false) -> SwiftUI.Text {
         guard let glyph = glyph(equation, size: size, display: display) else {
-            return Text(verbatim: equation.source)
+            return Text(verbatim: display ? equation.latex : equation.source)
+                .font(Fonts.mono(size: size))
+                .foregroundColor(Paper.inkSecondary)
         }
         return Text(Image(nsImage: glyph.image).renderingMode(.template))
             .accessibilityLabel(equation.latex)

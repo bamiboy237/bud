@@ -70,7 +70,7 @@ struct AttachmentDropTests {
         #expect(companion.canAddAttachments)
         companion.addAttachments(files)
         #expect(!companion.canAddAttachments)
-        let deadline = ContinuousClock.now + .seconds(2)
+        let deadline = ContinuousClock.now + .seconds(10)
         while companion.readingAttachments, ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

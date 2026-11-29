@@ -243,12 +243,55 @@ struct BudConnection: Sendable {
         try await send(request(method, path, json: json, queryItems: queryItems))
     }
 
-    func getBytes(_ path: String, queryItems: [URLQueryItem]) async throws -> Data {
+    func getBytes(_ path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
         try await checkedData(request("GET", path, queryItems: queryItems))
     }
 
+    func forgetPreference(_ id: String) async throws {
+        guard id.wholeMatch(of: /[a-f0-9]{32}/) != nil else { throw ConnectionError.notBudServer }
+        let response = try await send("POST", "preferences/\(id)/forget")
+        guard response["ok"] as? Bool == true, response["id"] as? String == id else {
+            throw ConnectionError.notBudServer
+        }
+    }
+
+    func browserFrame(_ id: String) async throws -> Data {
+        guard id.wholeMatch(of: /[a-f0-9]{32}/) != nil else { throw ConnectionError.notBudServer }
+        return try await getBytes("browser/frames/\(id)")
+    }
+
+    func workspaceFile(_ path: String) async throws -> Data {
+        try await getBytes("workspace/file", queryItems: [URLQueryItem(name: "path", value: path)])
+    }
+
+    func workspaceSource(_ path: String) async throws -> String {
+        let source = try await send("GET", "workspace/source", queryItems: [URLQueryItem(name: "path", value: path)])
+        guard let content = source["content"] as? String else { throw ConnectionError.notBudServer }
+        return content
+    }
+
+    func changeBackgroundJob(_ action: BackgroundJobAction, session: String) async throws {
+        switch action {
+        case .cancel(let id):
+            let response = try await send("POST", "sessions/\(session)/background/\(id)/cancel")
+            guard response["ok"] as? Bool == true else { throw ConnectionError.notBudServer }
+        case .pause(let task), .stop(let task):
+            let child: String?
+            if let id = task.sessionID {
+                child = id
+            } else {
+                let result = try await send("GET", "sessions/\(session)/tasks/\(task.id)")
+                child = (result["task"] as? [String: Any])?["session_id"] as? String
+            }
+            guard let child, !child.isEmpty, child != session else { throw ConnectionError.notBudServer }
+            let route = if case .pause = action { "queue/pause" } else { "stop" }
+            _ = try await send("POST", "sessions/\(child)/\(route)")
+        }
+    }
+
     func postMessage(
-        _ text: String, id: String, session: String, attachments: [DraftAttachment]
+        _ text: String, id: String, session: String, attachments: [DraftAttachment],
+        supersedesMessageID: String? = nil
     ) async throws {
         for file in attachments {
             let reference = file.reference
@@ -260,6 +303,7 @@ struct BudConnection: Sendable {
         }
         var body: [String: Any] = ["text": text, "message_id": id, "origin": Self.origin]
         if !attachments.isEmpty { body["attachments"] = attachments.map { $0.reference.fields } }
+        if let supersedesMessageID { body["supersedes_message_id"] = supersedesMessageID }
         _ = try await send("POST", "sessions/\(session)/messages", json: body)
     }
 

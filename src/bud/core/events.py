@@ -54,6 +54,7 @@ EventType = Literal[
     "task.paused",
     "task.cancelled",
     "task.stalled",
+    "background.changed",
     "background.finished",
     "routine.created",
     "routine.updated",
