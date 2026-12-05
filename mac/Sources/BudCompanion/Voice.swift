@@ -125,7 +125,7 @@ final class Voice {
     func setUp() {
         setupTask = Task {
             guard await requestMicAccess() else {
-                state = .failed("Microphone access is off. Turn it on in System Settings, Privacy & Security, Microphone.")
+                state = .failed("Turn on microphone access in System Settings.")
                 return
             }
             await prepareAndWait(askForContacts: true)
@@ -174,7 +174,7 @@ final class Voice {
             state = .ready
         } catch {
             log.error("voice setup failed: \(error.localizedDescription, privacy: .public)")
-            state = .failed("Couldn't set up voice: \(error.localizedDescription)")
+            state = .failed("Couldn't set up voice.")
         }
     }
 
@@ -185,7 +185,7 @@ final class Voice {
         case .ready:
             // One held recording at a time: a second can't replace words not yet sent.
             guard companion.unsentSpeech == nil else {
-                companion.nudge("Send or clear the words bud is holding first.")
+                companion.nudge("Send or clear the held words first.")
                 return
             }
             begin()
@@ -195,7 +195,7 @@ final class Voice {
             } else {
                 companion.write(.ask)
             }
-            companion.nudge("Type below, or choose Set up voice… in the menu bar.")
+            companion.nudge("Voice isn't set up. Open Set up voice… in the menu bar.")
         case .failed(let reason):
             companion.nudge(reason)
         case .preparing:
@@ -207,7 +207,7 @@ final class Voice {
 
     private func begin() {
         if isDownloaded(), !micAuthorized() {
-            companion.nudge("Allow Bud in System Settings → Privacy & Security → Microphone, then try again.")
+            companion.nudge("Allow microphone access in System Settings, then try again.")
             return
         }
         do {
@@ -216,7 +216,7 @@ final class Voice {
             }
         } catch {
             log.error("mic failed: \(error.localizedDescription, privacy: .public)")
-            companion.nudge("bud couldn't use the microphone.")
+            companion.nudge("Couldn't use the microphone.")
             return
         }
         state = .listening
@@ -247,7 +247,7 @@ final class Voice {
             } catch {
                 log.error("transcription failed: \(error.localizedDescription, privacy: .public)")
                 state = .ready
-                companion.nudge("bud didn't catch that. Try again?")
+                companion.nudge("Didn't catch that. Try again.")
             }
         }
     }
@@ -269,7 +269,7 @@ final class Voice {
 
 enum RecorderError: LocalizedError {
     case noMicrophone
-    var errorDescription: String? { "No microphone is available." }
+    var errorDescription: String? { "No microphone found." }
 }
 
 /// Audio as recorded: mono samples at the microphone's own rate.

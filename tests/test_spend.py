@@ -32,8 +32,9 @@ async def test_counter_survives_restart_and_counts_each_response_once(tmp_path):
 def test_budget_failure_has_a_specific_recovery_action():
     result = failure(SpendLimitExceeded("budget spent"))
     assert result["kind"] == "budget"
-    assert "BUD_DAILY_USD" in result["next"]
-    assert "restart" in result["next"]
+    assert "spending limit" in result["reason"]
+    assert "daily limit" in result["next"]
+    assert result["reason"] != result["next"]
 
 
 async def test_counter_expires_totals_and_deduplication_together(tmp_path):

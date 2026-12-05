@@ -118,7 +118,10 @@ private struct ConversationView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            RecoveryBar(companion: companion).padding(.horizontal, 14)
+            RecoveryBar(
+                companion: companion,
+                insets: EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
+            )
             Rectangle().fill(Paper.hairline).frame(height: 0.5)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -415,7 +418,6 @@ private struct ConversationView: View {
     private var field: some View {
         let hasText = !companion.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let canSend = hasText || (companion.inputPurpose == .ask && !companion.draftAttachments.isEmpty)
-        let canCancel = companion.replyingTo != nil || companion.inputPurpose != .ask
         let dropTargeted = droppingAttachments.on && companion.canAddAttachments
         let highlighted = typing || dropTargeted
         let composerShape = RoundedRectangle(cornerRadius: Paper.radiusLG, style: .continuous)
@@ -493,15 +495,9 @@ private struct ConversationView: View {
                             .accessibilityLabel(companion.readingAttachments ? "Reading files" : "Uploading files")
                     }
                 }
-                if canCancel && companion.replyingTo == nil {
-                    Text("Esc cancel")
-                        .font(Paper.Typography.ledgerMeta)
-                        .foregroundStyle(Paper.inkMuted)
-                        .lineLimit(1)
-                }
                 Spacer(minLength: 8)
                 if companion.canStop, !canSend {
-                    RoundButton(symbol: "stop.fill", label: "Stop bud", action: companion.stop)
+                    RoundButton(symbol: "stop.fill", label: "Stop", action: companion.stop)
                 } else {
                     RoundButton(symbol: "arrow.up", label: "Send", action: { companion.send() })
                         .opacity(canSend ? 1 : 0.35)
@@ -540,7 +536,7 @@ private struct ConversationView: View {
                     .foregroundStyle(window.pinned ? Paper.accent : Paper.inkSecondary)
             }
             .buttonStyle(IconButton(size: 28))
-            .help(window.pinned ? "Stop keeping on top" : "Keep on top of other windows")
+            .help(window.pinned ? "Stop keeping on top" : "Keep on top")
             .accessibilityLabel(window.pinned ? "Unpin window" : "Keep window on top")
             Button(action: window.collapse) {
                 Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -641,7 +637,7 @@ private struct TurnView: View {
                             .background(Paper.elevated, in: RoundedRectangle(cornerRadius: Paper.radiusMD))
                     }
                     .buttonStyle(.plain)
-                    .help("Open browser delivery")
+                    .help("Open job")
                 } else if !turn.text.isEmpty {
                     Reply(text: turn.text, sources: turn.sources, companion: companion, finished: true)
                 }
@@ -787,7 +783,7 @@ private struct WorkLine: View {
                     .pointerStyle(.link)
                     .onHover { hovered.on = $0 }
                     .padding(.leading, -5)
-                    .accessibilityLabel(open.on ? "Hide bud's steps" : "Show bud's steps")
+                    .accessibilityLabel(open.on ? "Hide steps" : "Show steps")
                     if open.on {
                         StepList(steps: work.steps, live: false, limit: nil)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -845,8 +841,8 @@ private struct JumpButton: View {
         .buttonStyle(.plain)
         .pointerStyle(.link)
         .onHover { hovered.on = $0 }
-        .help("Jump to the latest")
-        .accessibilityLabel("Jump to the latest message")
+        .help("Jump to latest")
+        .accessibilityLabel("Jump to latest")
     }
 }
 

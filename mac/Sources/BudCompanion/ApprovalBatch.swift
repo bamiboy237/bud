@@ -31,8 +31,10 @@ struct ApprovalBatch {
             } catch is CancellationError {
                 result.cancelled = true
                 break
+            } catch let error as DecisionError {
+                result.failures[id] = error.description
             } catch {
-                result.failures[id] = "\(error)"
+                result.failures[id] = "Couldn't reach the server."
             }
         }
         return result

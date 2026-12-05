@@ -166,7 +166,7 @@ import Testing
         )
         store.keyDrafts["OPENAI_API_KEY"] = "test-key"
         await store.saveKey("OPENAI_API_KEY")
-        #expect(store.feedback == "Saved and applied.")
+        #expect(store.feedback == "Saved.")
         await store.refresh()
         #expect(store.feedback == nil)
         #expect(store.error == "Expired login")

@@ -96,7 +96,7 @@ struct SetupCard: View {
         let shape = RoundedRectangle(cornerRadius: Paper.radiusLG, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Connect \(setup.label)")
+                Text(setup.label)
                     .font(Paper.Typography.h3)
                     .tracking(Paper.Typography.h3Tracking)
                     .foregroundStyle(Paper.inkPrimary)
@@ -109,7 +109,7 @@ struct SetupCard: View {
                         .foregroundStyle(Paper.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("Sign in to \(setup.label) so bud can continue.")
+                    Text("Sign in to continue.")
                         .font(Paper.Typography.callout)
                         .foregroundStyle(Paper.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)

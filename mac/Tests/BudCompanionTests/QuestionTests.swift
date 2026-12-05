@@ -148,7 +148,7 @@ struct QuestionTests {
         #expect(posts.count == 1)
         #expect(post.url?.path == "/sessions/s1/approvals/question/answer")
         #expect(answers.compactMap { $0["custom"] as? String } == ["Sam Chen", "Friday"])
-        #expect(companion.decisionProblem?.contains("Try again") == true)
+        #expect(companion.decisionProblem == "That didn't go through: Couldn't reach the server.")
         #expect(companion.inputPurpose == .ask)
         #expect(companion.draft == "My next request")
         #expect(companion.draftAttachments == [file])

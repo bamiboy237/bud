@@ -1,6 +1,5 @@
 """Provider error summaries that never copy response bodies or credential URLs."""
 
-import re
 from typing import Literal
 
 import httpx
@@ -38,23 +37,22 @@ ErrorKind = Literal[
 # The recovery move for each kind. Every surface derives its sentence and its
 # button from the kind, so the two can never disagree.
 NEXT_STEP: dict[ErrorKind, str] = {
-    "auth": "Sign in to the model provider again, then resend.",
-    "permission": "Pick a model this key can use (/model), then resend.",
+    "auth": "Update your key or sign in again in Settings.",
+    "permission": "Check your key in Settings, then try again.",
     "rate_limit": "The provider is rate-limiting; resend in a minute.",
     "quota": "The provider account is out of credit; top it up or pick another model.",
     "network": "Check the internet connection, then resend.",
     "timeout": "The provider took too long; resend, or pick a faster model.",
-    "service": "The provider is having trouble; resend shortly or pick another model.",
+    "service": "The provider is having trouble. Try again shortly, or pick another model.",
     "context_full": "The conversation is too long for this model; start a new one or pick "
     "a model with a larger context.",
     "content_filter": "The provider refused this content; rephrase the request.",
-    "budget": "Wait for the next UTC day, or raise BUD_DAILY_USD and restart bud.",
-    "model_unavailable": "Configure that model's key, or pick another model (/model).",
+    "budget": "Try again tomorrow, or raise your daily limit.",
+    "model_unavailable": "Add a key or sign in with ChatGPT in Settings.",
     "account": "Reconnect the account, then resend.",
     "skill": "Check the skill, then resend.",
-    "recovery": "bud restarted with different code or settings; resend the request.",
-    "unknown": "Resend the request. If it fails again, it is a bug in bud: note the time "
-    "so it can be traced.",
+    "recovery": "Updated. Send your message again.",
+    "unknown": "Try again.",
 }
 
 
@@ -108,22 +106,17 @@ def error_summary(exc: BaseException) -> str:
     if isinstance(exc, (ChatGPTError, AccountConnectionError, SkillError, NoModelAvailable)):
         return str(exc)
     if isinstance(exc, SpendLimitExceeded):
-        return (
-            "Today's model budget (BUD_DAILY_USD) is spent. bud stops until the UTC day "
-            "rolls over, or until the limit is raised in .env and bud restarts."
-        )
+        return "Today's spending limit is reached."
     if isinstance(exc, ai.ContentFilterError):
         return "The model provider's content filter blocked this reply."
-    fields = [type(exc).__name__]
+    if error_kind(exc) == "timeout":
+        return "Request timed out."
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
-        fields.append(f"HTTP {status}")
-    if isinstance(exc, ModelAPIError):
-        if status == 401:
-            fields.append("Check the model key or sign in to the model provider again")
-        elif status == 403:
-            fields.append("Check access to the selected model")
-        code = exc.provider_error_code
-        if code and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", code):
-            fields.append(code)
-    return ": ".join(fields)
+        if isinstance(exc, ModelAPIError):
+            if status == 401:
+                return "The API key was rejected."
+            if status == 403:
+                return "This key doesn't have access to that model."
+        return f"Model provider error (HTTP {status})."
+    return "Something went wrong."

@@ -313,18 +313,15 @@ def build_setup_toolset(
 
 # Remote statuses a card reads as still waiting on the person.
 _REMOTE_WAITING = frozenset({"CONNECT_REQUESTED", "INITIATED", "INITIALIZING", "NOT_CONNECTED"})
-# Every failure sentence ends in the recovery move the person can take.
+# Short failure sentences; the card's Connect button is the recovery move.
 _REMOTE_FAILED = {
-    "FAILED": "The {label} sign-in failed. Connect {label} again to give bud access.",
-    "EXPIRED": "The {label} connection expired. Connect {label} again to give bud access.",
-    "REVOKED": "{label} access was revoked. Connect {label} again to give bud access.",
-    "DISABLED": "The {label} account is disabled. Connect {label} again to give bud access.",
-    "INACTIVE": "The {label} connection is inactive. Connect {label} again to give bud access.",
+    "FAILED": "The {label} sign-in failed.",
+    "EXPIRED": "The {label} connection expired.",
+    "REVOKED": "{label} access was revoked.",
+    "DISABLED": "The {label} account is disabled.",
+    "INACTIVE": "The {label} connection is inactive.",
 }
-_UNAVAILABLE = (
-    "The {label} connection could not be checked. Inspect it with /connections, "
-    "then connect {label} again to give bud access."
-)
+_UNAVAILABLE = "The {label} connection could not be checked."
 
 
 def _composio_entry(connections: Connections, toolkit: str, label: str) -> SetupEntry:
@@ -346,7 +343,7 @@ def _composio_entry(connections: Connections, toolkit: str, label: str) -> Setup
             if key is None or not key.get_secret_value().strip():
                 return SetupStatus(
                     state="failed",
-                    reason="Add COMPOSIO_API_KEY in Settings → Integrations, then try again.",
+                    reason="Add a Composio key in Settings → Integrations, then try again.",
                 )
             return SetupStatus(state="waiting")
         reason = (_REMOTE_FAILED.get(remote, _UNAVAILABLE)).format(label=label)

@@ -207,7 +207,7 @@ final class OnboardingStore {
                 beginPolling()
             }
         } catch {
-            if !Task.isCancelled { self.error = "\(error)" }
+            if !Task.isCancelled { self.error = Self.userMessage(for: error) }
         }
     }
 
@@ -226,10 +226,10 @@ final class OnboardingStore {
             if status.chatgpt.status == "waiting" {
                 beginPolling()
             } else if status.chatgpt.status == "connected" {
-                feedback = "Connected to ChatGPT."
+                feedback = "Connected."
             }
         } catch {
-            self.error = "\(error)"
+            self.error = Self.userMessage(for: error)
         }
     }
 
@@ -249,7 +249,7 @@ final class OnboardingStore {
             let raw = try await sendRequest("POST", "onboarding/chatgpt/cancel", nil)
             apply(raw)
         } catch {
-            self.error = "\(error)"
+            self.error = Self.userMessage(for: error)
         }
     }
 
@@ -263,10 +263,10 @@ final class OnboardingStore {
             let raw = try await sendRequest("POST", "onboarding/chatgpt/logout", nil)
             apply(raw)
             if status.chatgpt.status != "error" {
-                feedback = "Signed out of ChatGPT."
+                feedback = "Signed out."
             }
         } catch {
-            self.error = "\(error)"
+            self.error = Self.userMessage(for: error)
         }
     }
 
@@ -283,10 +283,10 @@ final class OnboardingStore {
             apply(raw)
             if status.chatgpt.status != "error" {
                 error = nil
-                feedback = "Saved and applied."
+                feedback = "Saved."
             }
         } catch {
-            self.error = "\(error)"
+            self.error = Self.userMessage(for: error)
         }
     }
 
@@ -300,10 +300,10 @@ final class OnboardingStore {
             keyDrafts[envName] = ""
             apply(raw)
             if status.chatgpt.status != "error" {
-                feedback = "Key removed."
+                feedback = "Removed."
             }
         } catch {
-            self.error = "\(error)"
+            self.error = Self.userMessage(for: error)
         }
     }
 
@@ -326,7 +326,7 @@ final class OnboardingStore {
                     guard !Task.isCancelled else { return }
                     apply(raw)
                     if status.chatgpt.status == "connected" {
-                        if feedback == nil { feedback = "Connected to ChatGPT." }
+                        if feedback == nil { feedback = "Connected." }
                         break
                     }
                     if status.chatgpt.status != "waiting" {
@@ -334,10 +334,22 @@ final class OnboardingStore {
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    if feedback == nil { self.error = "\(error)" }
+                    if feedback == nil { self.error = Self.userMessage(for: error) }
                     break
                 }
             }
+        }
+    }
+
+    private static func userMessage(for error: Error) -> String {
+        guard let connectionError = error as? ConnectionError else {
+            return "Couldn't reach the server."
+        }
+        switch connectionError {
+        case .http(let code, let detail):
+            return code < 500 && !detail.isEmpty ? detail : "Couldn't reach the server."
+        case .badURL, .noToken, .unreachable:
+            return connectionError.description
         }
     }
 
@@ -604,11 +616,6 @@ struct OnboardingView: View {
                 Button("Skip for now") { window.close() }
                     .buttonStyle(CardButton(kind: .quiet))
                 Spacer(minLength: 8)
-                if !store.status.hasModel {
-                    Text("You can set a model later")
-                        .font(Paper.Typography.caption)
-                        .foregroundStyle(Paper.inkMuted)
-                }
                 Button("Continue") {
                     withAnimation(stepAnimation) {
                         store.go(to: .integrations)
@@ -623,7 +630,7 @@ struct OnboardingView: View {
                 }
                 .buttonStyle(CardButton(kind: .quiet))
                 Spacer(minLength: 8)
-                Button("Start using bud") {
+                Button("Done") {
                     window.close()
                     ConversationWindow.shared.show()
                 }
@@ -647,11 +654,11 @@ struct ModelSetupPanel: View {
                 HStack(alignment: .center, spacing: 14) {
                     BudFaceAvatar(size: 56)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Meet bud")
+                        Text("Get started")
                             .font(Paper.Typography.h1)
                             .tracking(Paper.Typography.h1Tracking)
                             .foregroundStyle(Paper.inkPrimary)
-                        Text("Connect ChatGPT or an API key to get started. Changes apply live.")
+                        Text("Connect ChatGPT or an API key.")
                             .font(Paper.Typography.callout)
                             .foregroundStyle(Paper.inkSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -664,10 +671,6 @@ struct ModelSetupPanel: View {
                         .font(Paper.Typography.h2)
                         .tracking(Paper.Typography.h2Tracking)
                         .foregroundStyle(Paper.inkPrimary)
-                    Text("Use your ChatGPT subscription or paste an API key. Changes apply live without restarting bud.")
-                        .font(Paper.Typography.callout)
-                        .foregroundStyle(Paper.inkSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -679,73 +682,70 @@ struct ModelSetupPanel: View {
         }
     }
 
+    @ViewBuilder
     private var chatGPTCard: some View {
         let cg = store.status.chatgpt
+        let modelPrefix = "openai-chatgpt:"
         let shape = RoundedRectangle(cornerRadius: Paper.radiusLG, style: .continuous)
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("ChatGPT Subscription")
-                        .font(Paper.Typography.h3)
-                        .tracking(Paper.Typography.h3Tracking)
-                        .foregroundStyle(Paper.inkPrimary)
-                    if let selected = cg.selectedModel, cg.connected {
-                        Text("Active model: openai-chatgpt:\(selected)")
-                            .font(Paper.Typography.ledgerMeta)
-                            .foregroundStyle(Paper.inkMuted)
-                    } else {
-                        Text("Use your ChatGPT Plus or Pro plan via browser sign-in.")
-                            .font(Paper.Typography.callout)
-                            .foregroundStyle(Paper.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                Spacer(minLength: 8)
-                SetupPill(
-                    text: cg.status == "waiting"
-                        ? "Waiting..."
-                        : (cg.connected ? "Connected" : "Recommended"),
-                    active: cg.connected,
-                    accent: !cg.connected && cg.status != "waiting"
-                )
-            }
-
-            HStack(spacing: 8) {
+        if cg.status == "waiting" || cg.connected {
+            VStack(alignment: .leading, spacing: 12) {
                 if cg.status == "waiting" {
-                    Button("Open sign-in page") { store.openPendingChatGPTURL() }
-                        .buttonStyle(CardButton(kind: .secondary))
-                        .disabled(cg.url == nil)
-                    Button("Cancel") { Task { await store.cancelChatGPTLogin() } }
-                        .buttonStyle(CardButton(kind: .quiet))
-                        .disabled(store.busyChatGPT)
-                    Spacer(minLength: 8)
-                    ProgressView().controlSize(.small)
-                    Text("Waiting for browser sign-in...")
+                    Text("Waiting for sign-in…")
                         .font(Paper.Typography.caption)
                         .foregroundStyle(Paper.inkMuted)
-                } else if cg.connected {
-                    Button("Sign out") { Task { await store.logoutChatGPT() } }
-                        .buttonStyle(CardButton(kind: .secondary))
-                        .disabled(store.busyChatGPT)
-                    Spacer(minLength: 8)
-                    if store.busyChatGPT {
-                        ProgressView().controlSize(.small)
-                    }
                 } else {
-                    Button("Sign in with ChatGPT") { Task { await store.startChatGPTLogin() } }
-                        .buttonStyle(CardButton(kind: .primary))
-                        .disabled(store.busyChatGPT)
-                    Spacer(minLength: 8)
-                    if store.busyChatGPT {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("ChatGPT")
+                            .font(Paper.Typography.h3)
+                            .tracking(Paper.Typography.h3Tracking)
+                            .foregroundStyle(Paper.inkPrimary)
+                        Spacer(minLength: 8)
+                        SetupPill(text: "Connected", active: true)
+                    }
+                    if let model = cg.selectedModel {
+                        let name = model.hasPrefix(modelPrefix) ? String(model.dropFirst(modelPrefix.count)) : model
+                        Text(name)
+                            .font(Paper.Typography.ledgerMeta)
+                            .foregroundStyle(Paper.inkMuted)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    if cg.status == "waiting" {
+                        Button("Open sign-in page") { store.openPendingChatGPTURL() }
+                            .buttonStyle(CardButton(kind: .secondary))
+                            .disabled(cg.url == nil)
+                        Button("Cancel") { Task { await store.cancelChatGPTLogin() } }
+                            .buttonStyle(CardButton(kind: .quiet))
+                            .disabled(store.busyChatGPT)
+                        Spacer(minLength: 8)
                         ProgressView().controlSize(.small)
+                    } else {
+                        Button("Sign out") { Task { await store.logoutChatGPT() } }
+                            .buttonStyle(CardButton(kind: .secondary))
+                            .disabled(store.busyChatGPT)
+                        Spacer(minLength: 8)
+                        if store.busyChatGPT {
+                            ProgressView().controlSize(.small)
+                        }
                     }
                 }
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .surface(shape, lift: 1, fill: Paper.elevated, border: Paper.borderStrong, borderWidth: 0.5)
+            .animation(.easeOut(duration: 0.18), value: cg.status)
+        } else {
+            HStack(spacing: 10) {
+                Button("Sign in with ChatGPT") { Task { await store.startChatGPTLogin() } }
+                    .buttonStyle(CardButton(kind: .primary))
+                    .disabled(store.busyChatGPT)
+                if store.busyChatGPT {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .surface(shape, lift: 1, fill: Paper.elevated, border: Paper.borderStrong, borderWidth: 0.5)
-        .animation(.easeOut(duration: 0.18), value: cg.status)
     }
 
     private var apiKeysCard: some View {
@@ -769,16 +769,12 @@ struct ModelSetupPanel: View {
                         .rotationEffect(.degrees(store.apiKeysExpanded ? 90 : 0))
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.apiKeysExpanded)
                         .frame(width: 12)
-                    Text("Or use an API key")
+                    Text("Use an API key")
                         .font(Paper.Typography.label)
                         .foregroundStyle(Paper.inkPrimary)
                     Spacer(minLength: 8)
                     if configuredCount > 0 {
-                        SetupPill(text: "\(configuredCount) configured", active: true)
-                    } else {
-                        Text("OpenAI, DeepSeek, Mistral, Meta")
-                            .font(Paper.Typography.caption)
-                            .foregroundStyle(Paper.inkMuted)
+                        SetupPill(text: "\(configuredCount) set", active: true)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -798,7 +794,7 @@ struct ModelSetupPanel: View {
                         KeyRowView(key: key, store: store)
                     }
                     if items.isEmpty {
-                        Text(store.loading ? "Loading providers..." : "No API key providers listed yet.")
+                        Text(store.loading ? "Loading providers…" : "No providers available.")
                             .font(Paper.Typography.callout)
                             .foregroundStyle(Paper.inkMuted)
                             .padding(14)
@@ -823,10 +819,6 @@ struct IntegrationKeysPanel: View {
                     .font(Paper.Typography.h2)
                     .tracking(Paper.Typography.h2Tracking)
                     .foregroundStyle(Paper.inkPrimary)
-                Text("Both keys are optional. Saving takes effect immediately without restarting bud.")
-                    .font(Paper.Typography.callout)
-                    .foregroundStyle(Paper.inkSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(spacing: 0) {
@@ -838,7 +830,7 @@ struct IntegrationKeysPanel: View {
                     KeyRowView(key: key, store: store)
                 }
                 if items.isEmpty {
-                    Text(store.loading ? "Loading integrations..." : "No integration keys listed yet.")
+                    Text(store.loading ? "Loading integrations…" : "None available.")
                         .font(Paper.Typography.callout)
                         .foregroundStyle(Paper.inkMuted)
                         .padding(14)
@@ -846,16 +838,6 @@ struct IntegrationKeysPanel: View {
             }
             .clipShape(shape)
             .surface(shape, lift: 1, fill: Paper.elevated, border: Paper.borderStrong, borderWidth: 0.5)
-
-            Text("After adding Composio, ask bud to check Gmail or Calendar and it will open a sign-in card right in chat.")
-                .font(Paper.Typography.callout)
-                .foregroundStyle(Paper.inkSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Text("Saved to \(store.status.configPath)")
-                .font(Paper.Typography.ledgerMeta)
-                .foregroundStyle(Paper.inkMuted)
-                .textSelection(.enabled)
         }
     }
 }
@@ -900,7 +882,7 @@ private struct KeyRowView: View {
             HStack(spacing: 8) {
                 PaperFieldBox(focused: focused) {
                     SecureField(
-                        key.configured ? "Paste new \(key.envName) to replace" : key.envName,
+                        key.configured ? "Paste new key" : "API key",
                         text: draftBinding
                     )
                     .focused($focused)
@@ -934,27 +916,14 @@ private struct KeyRowView: View {
 private struct SetupPill: View {
     let text: String
     let active: Bool
-    var accent: Bool = false
-
-    private var ink: Color {
-        if active { return Paper.approveInk }
-        if accent { return Paper.accent }
-        return Paper.inkMuted
-    }
-
-    private var fill: Color {
-        if active { return Paper.approveFill }
-        if accent { return Paper.accentFill }
-        return Paper.fillSubtle
-    }
 
     var body: some View {
         Text(text)
             .font(Paper.Typography.ledgerMeta)
-            .foregroundStyle(ink)
+            .foregroundStyle(active ? Paper.approveInk : Paper.inkMuted)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(Capsule(style: .continuous).fill(fill))
+            .background(Capsule(style: .continuous).fill(active ? Paper.approveFill : Paper.fillSubtle))
     }
 }
 

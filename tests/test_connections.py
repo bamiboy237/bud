@@ -262,7 +262,7 @@ def test_a_rejected_key_is_not_hidden_behind_a_pending_sign_in(connections, monk
         "client",
         lambda: type("C", (), {"connected_accounts": type("A", (), {"get": staticmethod(get)})}),
     )
-    with pytest.raises(ConnectionError, match="API key"):
+    with pytest.raises(ConnectionError, match="Composio key isn't valid"):
         found.refresh()
 
 

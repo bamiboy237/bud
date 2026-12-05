@@ -178,7 +178,7 @@ struct QuestionCards: View {
                         .buttonStyle(CardButton(kind: .quiet))
                 }
                 Spacer(minLength: 8)
-                Button(answers.isLast ? "Submit" : "Next", action: flow.advance)
+                Button(answers.isLast ? "Send" : "Next", action: flow.advance)
                     .buttonStyle(CardButton(kind: .primary))
                     .disabled(!answers.canAdvance)
                     .opacity(answers.canAdvance ? 1 : 0.45)
@@ -239,11 +239,6 @@ private struct WindowQuestionPage<CustomAnswer: View>: View {
                     .font(Fonts.sans(size: 14.5, weight: Fonts.OpticalWeight.semibold))
                     .foregroundStyle(Paper.inkPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !question.options.isEmpty {
-                    Text(question.multiSelect ? "Select one or more answers" : "Select one answer")
-                        .font(Paper.Typography.caption)
-                        .foregroundStyle(Paper.inkMuted)
-                }
             }
 
             ScrollView {

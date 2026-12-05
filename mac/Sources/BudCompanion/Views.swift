@@ -89,7 +89,7 @@ struct PetView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(.ultraThinMaterial, in: Capsule())
-                        .help("\(overflow) more background job\(overflow == 1 ? "" : "s") running")
+                        .help("\(overflow) more running")
                         .transition(.opacity)
                 }
             }
@@ -166,7 +166,7 @@ private struct PetButton: View {
                 })
         .accessibilityLabel("bud")
         .accessibilityValue(statusText)
-        .accessibilityHint("Ask bud something")
+        .accessibilityHint("Ask something")
         .help(statusText)
         .contextMenu {
             Button(companion.bubbleOpen ? "Hide reply" : "Show reply") {
@@ -368,7 +368,7 @@ private struct StopButton: View {
         .buttonStyle(PressScale())
         .pointerStyle(.link)
         .help("Stop")
-        .accessibilityLabel("Stop bud")
+        .accessibilityLabel("Stop")
     }
 }
 
@@ -454,6 +454,8 @@ struct UnsentMessage: View {
 
 struct RecoveryBar: View {
     let companion: Companion
+    var showPausedHeading = true
+    var insets = EdgeInsets()
 
     var body: some View {
         if companion.connectionProblem != nil || companion.queuePaused || companion.recoveryReason != nil {
@@ -461,7 +463,11 @@ struct RecoveryBar: View {
                 if let problem = companion.connectionProblem {
                     Text(problem).fixedSize(horizontal: false, vertical: true)
                 }
-                if companion.queuePaused { Text("Queue paused") }
+                if showPausedHeading && companion.queuePaused {
+                    Text("Paused")
+                        .font(Paper.Typography.label)
+                        .foregroundStyle(Paper.inkPrimary)
+                }
                 if let reason = companion.recoveryReason {
                     Text(reason).fixedSize(horizontal: false, vertical: true)
                 }
@@ -471,15 +477,19 @@ struct RecoveryBar: View {
                 HStack(spacing: 8) {
                     if companion.connectionProblem != nil {
                         Button("Reconnect") { companion.start() }
+                            .buttonStyle(CardButton(kind: .secondary))
                     } else if companion.queuePaused {
                         Button("Resume") { companion.resumeQueue() }
+                            .buttonStyle(CardButton(kind: .secondary))
                     }
                     if let kind = companion.recoveryKind,
                        ["auth", "model_unavailable", "missing_key", "permission"].contains(kind) {
                         SettingsLink { Text("Open Settings") }
+                            .buttonStyle(CardButton(kind: .quiet))
                     }
                 }
             }
+            .padding(insets)
             .frame(maxWidth: .infinity, alignment: .leading)
             .font(Paper.Typography.callout)
             .foregroundStyle(Paper.inkSecondary)
@@ -495,7 +505,7 @@ private struct Bubble: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
-            RecoveryBar(companion: companion)
+            RecoveryBar(companion: companion, showPausedHeading: false)
             if !compact, !companion.question.isEmpty, companion.setups.isEmpty {
                 // What you asked, so the answer keeps its context. One line: a reminder.
                 Text(companion.question)
@@ -673,7 +683,7 @@ private struct Bubble: View {
     private var stepCount: String? {
         guard companion.stepsLayout == .counted, companion.running,
               !companion.steps.isEmpty else { return nil }
-        return "step \(companion.steps.count)"
+        return "Step \(companion.steps.count)"
     }
 
     /// Shown only on hover: less chrome on a surface that floats over your work.
@@ -707,8 +717,8 @@ private struct Bubble: View {
 
     /// Plain words for what bud is doing. Colour only when it's your move or something broke.
     private var state: (text: String, tint: Color, busy: Bool)? {
-        if case .problem(let detail) = companion.link {
-            return (detail, Paper.inkSecondary, false)
+        if case .problem = companion.link {
+            return ("Disconnected", Paper.errorInk, false)
         }
         switch companion.status {
         case .working:
@@ -716,10 +726,12 @@ private struct Bubble: View {
             if companion.stepsLayout != .checklist, let step = companion.steps.last {
                 return (step.text, Paper.inkSecondary, true)
             }
-            return ("Working on it", Paper.inkSecondary, true)
+            return ("Working…", Paper.inkSecondary, true)
         case .needsYou:
             if !companion.setups.isEmpty { return ("Needs you", Paper.inkPrimary, false) }
-            if companion.approvals.isEmpty { return ("A job needs you", Paper.inkPrimary, false) }
+            if companion.approvals.isEmpty {
+                return (companion.queuePaused ? "Paused" : "Needs you", Paper.inkPrimary, false)
+            }
             let asking = companion.hasQuestion
             return (asking ? "Has a question" : "Needs your OK", Paper.inkPrimary, false)
         case .failed: return ("Couldn't finish", Paper.errorInk, false)
@@ -850,7 +862,7 @@ private struct StepsSummary: View {
                 .pointerStyle(.link)
                 .onHover { hovered.on = $0 }
                 .padding(.leading, -5)
-                .accessibilityLabel(companion.stepsExpanded ? "Hide bud's steps" : "Show bud's steps")
+                .accessibilityLabel(companion.stepsExpanded ? "Hide steps" : "Show steps")
                 if companion.stepsExpanded {
                     StepList(steps: companion.lastSteps, live: false, limit: nil)
                         .transition(.opacity.combined(with: .move(edge: .top)))
@@ -972,7 +984,7 @@ struct ApprovalCard: View {
             if !Approval.yesOrNo.contains(approval.tool) {
                 Button("Change…") { companion.write(.revise(approval.id)) }
                     .buttonStyle(CardButton(kind: .quiet))
-                    .help("Tell bud what to do differently")
+                    .help("Suggest a change")
             }
             Spacer(minLength: 4)
             if approval.grantable { alwaysAllow }
@@ -1003,7 +1015,7 @@ struct ApprovalCard: View {
                         }
                         EmailThreadPreview(email: email)
                     } else if approval.expectsOriginalEmail && approval.emailPreview == nil {
-                        Text("Original email preview unavailable")
+                        Text("Preview unavailable")
                             .font(Paper.Typography.callout)
                             .foregroundStyle(Paper.inkSecondary)
                     }
@@ -1017,11 +1029,6 @@ struct ApprovalCard: View {
             .frame(height: min(layout.height, detailLimit))
             .scrollBounceBehavior(.basedOnSize)
             .textSelection(.enabled)
-            if layout.height > detailLimit {
-                Text("Scroll to read more")
-                    .font(Paper.Typography.caption)
-                    .foregroundStyle(Paper.inkSecondary)
-            }
         }
     }
 
@@ -1035,11 +1042,11 @@ struct ApprovalCard: View {
                     in: RoundedRectangle(cornerRadius: Paper.radiusSM, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(approval.isQuestion ? "bud has a question" : approval.title)
+                Text(approval.isQuestion ? "Question" : approval.title)
                     .font(Fonts.sans(size: 13, weight: Fonts.OpticalWeight.semibold))
                     .lineLimit(2)
                 if let job = approval.job {
-                    Text("For the job “\(job)”")
+                    Text("“\(job)”")
                         .font(Paper.Typography.caption)
                         .foregroundStyle(Paper.inkSecondary)
                         .lineLimit(1)
@@ -1071,7 +1078,7 @@ struct ApprovalCard: View {
                 if !Approval.yesOrNo.contains(approval.tool) {
                     Button("Change…") { companion.write(.revise(approval.id)) }
                         .buttonStyle(CardButton(kind: .quiet))
-                        .help("Tell bud what to do differently")
+                        .help("Suggest a change")
                 }
                 Spacer(minLength: 0)
                 if approval.grantable { alwaysAllow }
@@ -1678,14 +1685,14 @@ private struct PaperConnectionPanel: View {
                     .font(Paper.Typography.h2)
                     .tracking(Paper.Typography.h2Tracking)
                     .foregroundStyle(Paper.inkPrimary)
-                Text("Local server address and bud data folder.")
+                Text("Server address and data folder.")
                     .font(Paper.Typography.callout)
                     .foregroundStyle(Paper.inkSecondary)
             }
 
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("bud URL")
+                    Text("Server URL")
                         .font(Paper.Typography.label)
                         .foregroundStyle(Paper.inkPrimary)
                     PaperFieldBox(focused: urlFocused) {
@@ -1698,28 +1705,25 @@ private struct PaperConnectionPanel: View {
                 Rectangle().fill(Paper.hairline).frame(height: 0.5)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("bud folder")
+                    Text("Data folder")
                         .font(Paper.Typography.label)
                         .foregroundStyle(Paper.inkPrimary)
                     PaperFieldBox(focused: folderFocused) {
                         TextField("/path/to/bud", text: $draft.settings.home)
                             .focused($folderFocused)
                     }
-                    Text("Holds bud's config.env, data, and owner token.")
-                        .font(Paper.Typography.caption)
-                        .foregroundStyle(Paper.inkMuted)
                 }
                 .padding(14)
             }
             .surface(cardShape, lift: 1, fill: Paper.elevated, border: Paper.borderStrong, borderWidth: 0.5)
 
             HStack(spacing: 10) {
-                Button("Run Setup Assistant…") { OnboardingWindow.shared.show() }
+                Button("Setup…") { OnboardingWindow.shared.show() }
                     .buttonStyle(CardButton(kind: .secondary))
                 Spacer(minLength: 8)
                 Button("Save and reconnect") {
                     draft.settings.save()
-                    draft.savedFeedback = "Saved connection settings. Reconnecting..."
+                    draft.savedFeedback = "Saved. Reconnecting…"
                     Companion.shared.start()
                 }
                 .buttonStyle(CardButton(kind: .primary))
@@ -1750,7 +1754,7 @@ private struct BrowserCaution: View {
             Text(Approval.browserSummary)
                 .font(Paper.Typography.callout)
                 .fixedSize(horizontal: false, vertical: true)
-            DisclosureGroup("What this allows") {
+            DisclosureGroup("Details") {
                 Text(Approval.browserCaution)
                     .font(Paper.Typography.callout)
                     .foregroundStyle(Paper.inkSecondary)

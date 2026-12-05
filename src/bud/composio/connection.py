@@ -24,7 +24,7 @@ def safe_errors(message: str) -> Iterator[None]:
         raise
     except Exception as exc:
         if getattr(exc, "status_code", None) == 401:
-            message = "Composio rejected the API key. Set a valid COMPOSIO_API_KEY in .env."
+            message = "The Composio key isn't valid. Update it in Settings → Integrations."
         # SDK exceptions can contain request headers or credential-bearing URLs.
         raise ConnectionError(message) from None
 
@@ -42,7 +42,7 @@ class Connections:
     def client(self) -> Composio:
         key = self.settings.composio_api_key
         if key is None or not key.get_secret_value().strip():
-            raise ConnectionError("Set COMPOSIO_API_KEY in .env before connecting an account.")
+            raise ConnectionError("Add a Composio key in Settings → Integrations, then try again.")
         return Composio(
             api_key=key.get_secret_value(), allow_tracking=False, max_retries=0, timeout=20
         )
@@ -92,7 +92,7 @@ class Connections:
             )
             request = session.authorize(toolkit)
             if not request.redirect_url:
-                raise ConnectionError("Composio did not return a sign-in link. Check /connections.")
+                raise ConnectionError("No sign-in link returned. Check Settings → Integrations.")
             self.store.save_pending(attempt, toolkit, request.id)
             return request.redirect_url
 
@@ -173,13 +173,11 @@ class Connections:
     def capture_binding(self) -> AccountBinding:
         if self.binding is not None:
             if self.restart_required():
-                raise ConnectionError("Account binding changed. Restart with a new session.")
+                raise ConnectionError("Connected account changed. Start a new chat.")
             return self.binding
         binding = self.refresh()[0]
         if binding.owner != self.user_id:
-            raise ConnectionError(
-                "Owner changed during startup. Restart with the original owner state."
-            )
+            raise ConnectionError("Account disconnected. Reconnect it and start a new chat.")
         self.binding = binding
         return self.binding
 
@@ -187,7 +185,7 @@ class Connections:
         """The binding the store holds now, which may differ from the adopted one."""
         current = self.store.snapshot()[0]
         if current.owner != self.user_id:
-            raise ConnectionError("Owner changed. Restart with the original owner state.")
+            raise ConnectionError("Account disconnected. Reconnect it and start a new chat.")
         return current
 
     def adopt(self, expected: AccountBinding) -> None:
@@ -226,14 +224,14 @@ class Connections:
         with safe_errors("Could not verify the account binding. No new tool call is authorized."):
             current = self.store.snapshot()[0]
             if binding.owner != self.user_id or current.owner != binding.owner:
-                raise ConnectionError("Account binding changed. Restart bud and use a new session.")
+                raise ConnectionError("Connected account changed. Start a new chat.")
             account_id = binding.accounts.get(target_toolkit)
             if not valid_toolkit(target_toolkit) or account_id is None:
                 raise ConnectionError("App not connected. Connect it first.")
             # Adding another app leaves every earlier account in place, so a call to one
             # of them is still authorized. A removal or replacement keeps the fence.
             if self._fenced(binding, current):
-                raise ConnectionError("Account binding changed. Restart bud and use a new session.")
+                raise ConnectionError("Connected account changed. Start a new chat.")
             try:
                 status = self._status(self.client(), binding, target_toolkit, account_id)
             except Exception:
@@ -241,10 +239,6 @@ class Connections:
                 raise
             if status != "ACTIVE":
                 self.store.retire(binding, disconnected=target_toolkit)
-                raise ConnectionError(
-                    "Account is not active. Reconnect, restart and use a new session."
-                )
+                raise ConnectionError("Account disconnected. Reconnect it and start a new chat.")
             if self._fenced(binding, self.store.snapshot()[0]):
-                raise ConnectionError(
-                    "Account changed during verification. Restart with a new session."
-                )
+                raise ConnectionError("Connected account changed. Start a new chat.")

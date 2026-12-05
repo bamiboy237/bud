@@ -188,7 +188,7 @@ async def test_server_resolves_state_dir_and_uses_home_browse(tmp_path, monkeypa
                 "label": "Gmail",
                 "kind": "url",
                 "status": "failed",
-                "reason": "Set COMPOSIO_API_KEY in .env before connecting an account.",
+                "reason": "Add a Composio key in Settings → Integrations, then try again.",
             },
         )
         async with httpx.AsyncClient(
@@ -202,7 +202,7 @@ async def test_server_resolves_state_dir_and_uses_home_browse(tmp_path, monkeypa
                 response = await client.post("/sessions/session/setup/gmail/check")
                 assert response.status_code == 200
                 assert response.json()["status"] == "failed"
-                assert "COMPOSIO_API_KEY" in response.json()["reason"]
+                assert "Composio key" in response.json()["reason"]
                 assert "Integrations" in response.json()["reason"]
 
 

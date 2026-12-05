@@ -96,13 +96,13 @@ struct ApprovalDeck: View {
                     DeckArrowButton(
                         symbol: "chevron.left",
                         disabled: deck.isAnimating || safeIndex == 0,
-                        helpText: "View previous card in stack",
+                        helpText: "Previous card",
                         action: cyclePrevious
                     )
                     DeckArrowButton(
                         symbol: "chevron.right",
                         disabled: deck.isAnimating || safeIndex >= totalCount - 1,
-                        helpText: "View next card in stack",
+                        helpText: "Next card",
                         action: cycleNext
                     )
                 }
@@ -146,7 +146,7 @@ struct ApprovalDeck: View {
         }
         .buttonStyle(CardButton(kind: .secondary))
         .disabled(!companion.deciding.isEmpty || companion.approvingBatch || companion.link != .connected)
-        .help(failed.isEmpty ? "Approve all actions in this request" : "Retry only failed actions")
+        .help(failed.isEmpty ? "Approve all" : "Retry failed")
     }
 
     /// Room below the front card for the cards behind it to show.

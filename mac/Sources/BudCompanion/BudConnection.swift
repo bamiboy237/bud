@@ -47,13 +47,13 @@ enum ConnectionError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .badURL:
-            "The bud URL must be http on this Mac (127.0.0.1 or localhost) or https."
+            "Use https, or http on this Mac."
         case .noToken(let detail):
             detail
         case .unreachable:
-            "Can't reach bud. Start it with bud serve, then choose Reconnect."
+            "Can't reach the server. Start it and reconnect."
         case .http(let code, let detail):
-            "bud answered \(code): \(detail)"
+            detail.isEmpty ? "The server returned \(code)." : detail
         }
     }
 }
@@ -142,7 +142,7 @@ struct BudConnection: Sendable {
         let dotenv = envValues.merging(configValues) { _, configValue in configValue }
         if let token = environment["OWNER_TOKEN"] ?? dotenv["OWNER_TOKEN"], !token.isEmpty {
             guard valid(token) else {
-                throw ConnectionError.noToken("OWNER_TOKEN must be a 43 to 256 character base64url secret.")
+                throw ConnectionError.noToken("The owner token isn't valid.")
             }
             return token
         }
@@ -156,10 +156,10 @@ struct BudConnection: Sendable {
         let path = dataURL.appending(path: "auth/owner.token")
         guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             throw ConnectionError.noToken(
-                "No owner token at \(path.path). Set the bud folder in Settings, or start `bud serve` once.")
+                "No owner token found. Set the data folder in Settings, or start the server.")
         }
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard valid(token) else { throw ConnectionError.noToken("The owner token file is invalid.") }
+        guard valid(token) else { throw ConnectionError.noToken("The owner token isn't valid.") }
         return token
     }
 

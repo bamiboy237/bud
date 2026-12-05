@@ -28,10 +28,10 @@ private struct MenuContent: View {
     var body: some View {
         Text(status)
         if companion.needsOnboarding {
-            Button("Set up bud…") { OnboardingWindow.shared.show() }
+            Button("Set Up…") { OnboardingWindow.shared.show() }
         }
         Divider()
-        Button("Ask bud…") { delegate.ask() }
+        Button("Ask…") { delegate.ask() }
             .keyboardShortcut("k")
         Button(delegate.petVisible ? "Hide pet" : "Show pet") { delegate.togglePet() }
         if companion.canStop { Button("Stop", action: companion.stop) }
@@ -39,7 +39,7 @@ private struct MenuContent: View {
         Picker("Steps", selection: $companion.stepsLayout) {
             ForEach(StepsLayout.allCases, id: \.self) { Text($0.title).tag($0) }
         }
-        Toggle("Show bud's steps after replies", isOn: $companion.showStepsAfter)
+        Toggle("Show steps after replies", isOn: $companion.showStepsAfter)
         Divider()
         voice
         Divider()
@@ -52,7 +52,7 @@ private struct MenuContent: View {
         }
         SettingsLink { Text("Settings…") }
         Divider()
-        Button("Quit bud") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 
     @ViewBuilder private var updates: some View {
@@ -66,9 +66,9 @@ private struct MenuContent: View {
                 Task { await updater.checkForUpdates() }
             }
         case .available(let version, _):
-            Button("Update to v\(version) & Restart") { updater.installUpdate() }
+            Button("Update to v\(version) and Restart") { updater.installUpdate() }
         case .updating(let version):
-            Text("Updating to v\(version)… Bud will restart")
+            Text("Updating to v\(version)…")
         case .error(let message):
             Text(message)
             Button("Check for Updates…") { Task { await updater.checkForUpdates() } }
@@ -85,29 +85,29 @@ private struct MenuContent: View {
             Text("Setting up voice… \(Int(fraction * 100))%")
         case .failed(let message):
             Text(message)
-            Button("Try setting up voice again", action: voice.setUp)
+            Button("Try Again", action: voice.setUp)
         case .ready, .listening, .transcribing:
             if voice.needsAccessibility {
                 // ⌥ Space belongs to another app, and right ⌥ can't be seen without this.
-                Button("Allow right ⌥ for talking…", action: voice.allowRightOption)
+                Button("Allow Right Option Key…", action: voice.allowRightOption)
             } else {
-                Text("Hold \(voice.keyName) to talk to bud")
+                Text("Hold \(voice.keyName) to talk")
             }
         }
     }
 
     private var status: String {
-        let background = companion.hasBackgroundWork ? " · Background work active" : ""
-        let label = companion.status.label + background
-        let prefix = AppUpdater.isDevBuild() ? "bud [dev]" : "bud"
+        let background = companion.hasBackgroundWork && companion.status != .working ? " · Working" : ""
+        let devTag = AppUpdater.isDevBuild() ? " [dev]" : ""
+        let label = companion.status.label + devTag + background
         switch companion.link {
         case .connecting: return AppUpdater.isDevBuild() ? "Connecting [dev]…" : "Connecting…"
         case .problem(let detail): return detail
         case .connected:
             if let first = companion.lastFirstText {
-                return "\(prefix): \(label). First text in \(first.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))."
+                return "\(label). First text in \(first.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))."
             } else {
-                return "\(prefix): \(label)"
+                return label
             }
         }
     }

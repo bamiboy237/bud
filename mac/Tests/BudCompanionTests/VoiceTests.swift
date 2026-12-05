@@ -204,7 +204,7 @@ struct VoiceTests {
             Issue.record("Expected .failed when mic access is denied, got \(denied.voice.state)")
             return
         }
-        #expect(micMessage.contains("Microphone access is off"))
+        #expect(micMessage == "Turn on microphone access in System Settings.")
 
         let failedLoad = makeVoice(loadError: RecorderError.noMicrophone)
         failedLoad.voice.setUp()
@@ -213,7 +213,7 @@ struct VoiceTests {
             Issue.record("Expected .failed when model load fails, got \(failedLoad.voice.state)")
             return
         }
-        #expect(loadMessage.contains("Couldn't set up voice"))
+        #expect(loadMessage == "Couldn't set up voice.")
     }
 
     @Test
@@ -236,7 +236,7 @@ struct VoiceTests {
         env.voice.press()
         #expect(env.voice.state == .ready)
         #expect(env.recorder.startCount == 0)
-        #expect(env.companion.notices.last?.text == "Send or clear the words bud is holding first.")
+        #expect(env.companion.notices.last?.text == "Send or clear the held words first.")
     }
 
     @Test
@@ -247,7 +247,7 @@ struct VoiceTests {
         env.voice.press()
         #expect(env.voice.state == .ready)
         #expect(env.recorder.startCount == 0)
-        #expect(env.companion.notices.last?.text.contains("Privacy & Security") == true)
+        #expect(env.companion.notices.last?.text == "Allow microphone access in System Settings, then try again.")
     }
 
     @Test
@@ -260,7 +260,7 @@ struct VoiceTests {
         env.voice.press()
         #expect(env.voice.state == .ready)
         #expect(!env.companion.hearing)
-        #expect(env.companion.notices.last?.text == "bud couldn't use the microphone.")
+        #expect(env.companion.notices.last?.text == "Couldn't use the microphone.")
     }
 
     @Test
@@ -302,7 +302,7 @@ struct VoiceTests {
         await env.voice.transcriptionTask?.value
 
         #expect(env.voice.state == .ready)
-        #expect(companion.notices.last?.text == "bud didn't catch that. Try again?")
+        #expect(companion.notices.last?.text == "Didn't catch that. Try again.")
         #expect(transport.requests.isEmpty)
     }
 

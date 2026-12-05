@@ -131,9 +131,9 @@ enum StepsLayout: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .line: "Live line"
+        case .line: "Current step"
         case .checklist: "Checklist"
-        case .counted: "Line and count"
+        case .counted: "Step and count"
         }
     }
 }
@@ -490,12 +490,20 @@ final class Companion {
                             missingToken = false
                         }
                         let retryable = missingToken
-                            ? connectionMachine.backoffAttempt < 3
+                            ? connectionMachine.backoffAttempt < 6
                             : connectionError?.retryable ?? false
+                        let reason = switch connectionError {
+                        case let known?:
+                            switch known {
+                            case .badURL, .noToken, .unreachable: known.description
+                            case .http: "Couldn't connect."
+                            }
+                        default: "Couldn't connect."
+                        }
                         let nextEffects = connectionMachine.reduce(
                             .handshakeFailed(
                                 attempt: mine,
-                                reason: "\(error)",
+                                reason: reason,
                                 retryable: retryable,
                                 jitterUnit: Double.random(in: 0...1)
                             ))
@@ -762,7 +770,7 @@ final class Companion {
     func addAttachments(_ urls: [URL]) {
         guard inputPurpose == .ask, !readingAttachments, !uploadingAttachments, !urls.isEmpty else { return }
         let available = DraftAttachment.maxCount - draftAttachments.count
-        if urls.count > available { nudge("You can attach up to five files per message.") }
+        if urls.count > available { nudge("Up to five files per message.") }
         guard available > 0 else { return }
         readingAttachments = true
         Task {
@@ -788,7 +796,7 @@ final class Companion {
 
     func openAttachment(_ file: ChatAttachment, in sourceSession: String? = nil) {
         guard let selection = selection(for: file, in: sourceSession) else {
-            nudge("Reconnect to Bud to open the attachment.")
+            nudge("Reconnect to open the attachment.")
             return
         }
         toggleInspector(.attachment(selection))
@@ -796,7 +804,7 @@ final class Companion {
 
     func openRoutines(_ id: String? = nil, occurrence: String? = nil) {
         guard let connection else {
-            nudge("Reconnect to Bud to view routines.")
+            nudge("Reconnect to view routines.")
             return
         }
         if id == nil, case .routine = inspector {
@@ -809,7 +817,7 @@ final class Companion {
 
     func openBrowserView() {
         guard let connection else {
-            nudge("Reconnect to Bud to view the browser.")
+            nudge("Reconnect to view the browser.")
             return
         }
         toggleInspector(.browser(BrowserSelection(connection: connection)))
@@ -827,7 +835,7 @@ final class Companion {
 
     func openDesktopDelivery(_ jobID: String) {
         guard let connection else {
-            nudge("Reconnect to Bud to open the browser delivery.")
+            nudge("Reconnect to open the browser delivery.")
             return
         }
         toggleInspector(.delivery(DesktopDeliverySelection(
@@ -883,7 +891,7 @@ final class Companion {
         setupProblems.removeValue(forKey: setup.id)
         if let url = setups.first(where: { $0.id == setup.id })?.url {
             if !NSWorkspace.shared.open(url) {
-                setupProblems[setup.id] = "Could not open your browser. Try again."
+                setupProblems[setup.id] = "Couldn't open your browser."
             } else {
                 triggerFastPolling()
             }
@@ -897,21 +905,21 @@ final class Companion {
                     "POST", "connections/\(setup.id)/connect", json: ["resume": true])
                 guard mine == generation else { return }
                 guard let url = CapabilitySetup.signInURL(result["url"] as? String) else {
-                    setupProblems[setup.id] = "The sign-in link is unavailable. Try again."
+                    setupProblems[setup.id] = "Sign-in link unavailable."
                     updatingSetups.remove(setup.id)
                     return
                 }
                 if let index = setups.firstIndex(where: { $0.id == setup.id }) {
                     setups[index].url = url
                     if !NSWorkspace.shared.open(url) {
-                        setupProblems[setup.id] = "Could not open your browser. Try again."
+                        setupProblems[setup.id] = "Couldn't open your browser."
                     } else {
                         triggerFastPolling()
                     }
                 }
             } catch {
                 guard mine == generation else { return }
-                setupProblems[setup.id] = "\(error)"
+                setupProblems[setup.id] = "Couldn't reach the server."
             }
             updatingSetups.remove(setup.id)
         }
@@ -930,7 +938,7 @@ final class Companion {
                 receiveSetup(result)
             } catch {
                 guard mine == generation else { return }
-                setupProblems[setup.id] = "\(error)"
+                setupProblems[setup.id] = "Couldn't reach the server."
             }
             updatingSetups.remove(setup.id)
         }
@@ -998,7 +1006,7 @@ final class Companion {
             }
         } catch {
             guard mine == generation, !Task.isCancelled, setups.contains(where: { $0.id == setup.id }) else { return }
-            setupProblems[setup.id] = "\(error)"
+            setupProblems[setup.id] = "Couldn't reach the server."
         }
     }
 
@@ -1012,13 +1020,13 @@ final class Companion {
         guard !text.isEmpty || !files.isEmpty else { return }
         guard let connection else {
             // Never lose what was said: it waits apart from the field, ready to resend.
-            if spoken != nil { holdSpeech(text, because: "bud isn't connected, so that wasn't sent.") }
+            if spoken != nil { holdSpeech(text, because: "Not connected. Your message is saved.") }
             return
         }
         let retry = spoken == nil && unsent?.text == text && unsent?.attachments == files ? unsent : nil
         if inputPurpose == .ask, let retry,
            (retry.session != session || retry.base != connection.base || retry.scope != connection.scope) {
-            nudge("Reconnect to the original bud session to retry this message.")
+            nudge("Reconnect to the original session to retry this message.")
             return
         }
         if spoken != nil, inputPurpose != .ask {
@@ -1073,7 +1081,7 @@ final class Companion {
                 // Keep what was typed: put it back in the field so one Return resends it. The
                 // request may have arrived before the error, so the resend reuses its id and
                 // bud runs it at most once.
-                nudge("Couldn't send: \(error)")
+                nudge("Couldn't send.")
                 if spoken != nil {
                     holdSpeech(text, id: messageID, because: "That didn't send.")
                 } else if draft.isEmpty, draftAttachments.isEmpty, inputPurpose == .ask,
@@ -1098,7 +1106,7 @@ final class Companion {
     func retryHeldMessage() {
         guard let connection, let held = heldMessages.first, !retryingHeldMessage else { return }
         guard held.session == session, held.base == connection.base, held.scope == connection.scope else {
-            nudge("Reconnect to the original bud session to retry this message.")
+            nudge("Reconnect to the original session to retry this message.")
             return
         }
         retryingHeldMessage = true
@@ -1108,7 +1116,7 @@ final class Companion {
                     held.payload, id: held.id, session: held.session, attachments: held.attachments)
                 heldMessages.removeAll { $0.id == held.id }
             } catch {
-                nudge("Couldn't send: \(error)")
+                nudge("Couldn't send.")
             }
             retryingHeldMessage = false
         }
@@ -1191,16 +1199,16 @@ final class Companion {
 
     func stop() {
         batchTask?.cancel()
-        performQueueAction("stop", failure: "Could not stop")
+        performQueueAction("stop", failure: "Couldn't stop")
     }
 
     func resumeQueue() {
-        performQueueAction("queue/resume", failure: "Could not resume")
+        performQueueAction("queue/resume", failure: "Couldn't resume")
     }
 
     private func performQueueAction(_ path: String, failure: String) {
         guard let connection, !session.isEmpty else {
-            nudge("\(failure). Reconnect to Bud and try again.")
+            nudge("\(failure). Reconnect and try again.")
             return
         }
         let mine = generation
@@ -1210,7 +1218,7 @@ final class Companion {
             do {
                 _ = try await connection.send("POST", route, json: [:])
             } catch {
-                if mine == generation { nudge("\(failure): \(error)") }
+                if mine == generation { nudge("\(failure). Couldn't reach the server.") }
             }
         }
     }
@@ -1317,7 +1325,7 @@ final class Companion {
         ) else { return }
         approvals.removeAll { result.approved.contains($0.id) }
         openApprovals.subtract(result.approved)
-        showReceipt(text: "Approved \(result.approved.count) of \(ids.count) actions")
+        showReceipt(text: "Approved \(result.approved.count) of \(ids.count)")
         refreshApprovals()
     }
 
@@ -1376,7 +1384,7 @@ final class Companion {
         case (_, true):
             receipt = Receipt(text: approval.done, symbol: "checkmark")
         default:
-            receipt = Receipt(text: "Denied. Nothing was done", symbol: "xmark")
+            receipt = Receipt(text: "Denied.", symbol: "xmark")
         }
         displayReceipt(receipt)
     }
@@ -1434,7 +1442,7 @@ final class Companion {
             } catch {
                 guard mine == generation else { return }
                 guard approvalDeck.completeDecision(
-                    id: id, attempt: decisionAttempt, succeeded: false, errorMessage: "\(error)"
+                    id: id, attempt: decisionAttempt, succeeded: false, errorMessage: "Couldn't reach the server."
                 ) else { return }
                 if !typed.isEmpty {
                     // Keep what was typed, so trying again is one Return.
@@ -1605,15 +1613,15 @@ final class Companion {
             connectionMachine.reduce(
                 .streamLost(
                     attempt: from,
-                    reason: "Lost bud. Reconnecting…",
+                    reason: "Connection lost. Reconnecting…",
                     jitterUnit: Double.random(in: 0...1)
                 ))
             link = connectionMachine.link
         case .fatal(let code):
             let reason = switch code {
-            case 401: "bud rejected the owner token."
-            case 409: "bud switched accounts. Reconnect to continue."
-            default: "bud closed the stream (\(code))."
+            case 401: "The owner token isn't valid."
+            case 409: "Account changed. Reconnect to continue."
+            default: "Connection closed."
             }
             let effects = connectionMachine.reduce(.streamFatal(attempt: from, reason: reason))
             link = connectionMachine.link
@@ -1779,7 +1787,7 @@ final class Companion {
             }
             refreshApprovals()
         case "run.loop_detected":
-            showRecovery(event.data, fallback: event.data["detail"] as? String ?? "Bud detected repeated actions.")
+            showRecovery(event.data, fallback: event.data["detail"] as? String ?? "The same action kept repeating.")
         case "task.created":
             if let id = event.data["task_id"] as? Int {
                 let title = event.string("title")

@@ -49,42 +49,42 @@ MANAGED_KEYS: tuple[ManagedKeySpec, ...] = (
         field_name="openai_api_key",
         group="model",
         label="OpenAI",
-        description="GPT models and approval review",
+        description="GPT models",
     ),
     ManagedKeySpec(
         env_name="DEEPSEEK_API_KEY",
         field_name="deepseek_api_key",
         group="model",
         label="DeepSeek",
-        description="DeepSeek chat and reasoning models",
+        description="Chat and reasoning",
     ),
     ManagedKeySpec(
         env_name="MISTRAL_API_KEY",
         field_name="mistral_api_key",
         group="model",
         label="Mistral",
-        description="Mistral models",
+        description="",
     ),
     ManagedKeySpec(
         env_name="MUSE_API_KEY",
         field_name="muse_api_key",
         group="model",
         label="Meta (Muse)",
-        description="Llama models via Muse",
+        description="Llama models",
     ),
     ManagedKeySpec(
         env_name="EXA_API_KEY",
         field_name="exa_api_key",
         group="integration",
         label="Exa",
-        description="Web search and webpage reading",
+        description="Web search",
     ),
     ManagedKeySpec(
         env_name="COMPOSIO_API_KEY",
         field_name="composio_api_key",
         group="integration",
         label="Composio",
-        description="Gmail, Google Calendar, and app integrations",
+        description="Gmail and Calendar",
     ),
 )
 
@@ -320,7 +320,11 @@ class ChatGPTLoginManager:
             store.close()
             self._status = "error"
             self._url = None
-            self._error = str(exc) if isinstance(exc, (ChatGPTError, OnboardingError)) else str(exc)
+            self._error = (
+                str(exc)
+                if isinstance(exc, (ChatGPTError, OnboardingError))
+                else "ChatGPT sign-in failed. Try again."
+            )
             raise
 
         self._store = store
@@ -350,8 +354,7 @@ class ChatGPTLoginManager:
             store.save_state(state)
             if not getattr(credentials, "plan_usage_granted", True):
                 raise ChatGPTError(
-                    "Signed in, but ChatGPT plan usage was not granted. "
-                    "Sign in again and approve plan usage."
+                    "Signed in, but access wasn't granted. Sign in again and allow access."
                 )
             succeeded = True
         except TimeoutError:
