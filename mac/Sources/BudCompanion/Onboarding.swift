@@ -169,7 +169,7 @@ final class OnboardingStore {
     @ObservationIgnored private let sendRequest: Transport
     @ObservationIgnored private let openURL: URLOpener
     @ObservationIgnored private let syncNeedsOnboarding: NeedsOnboardingSink
-    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var pollTask: Task<Void, Never>?
     @ObservationIgnored private var initializedExpansion = false
 
     init(
@@ -201,9 +201,13 @@ final class OnboardingStore {
         defer { loading = false }
         do {
             let raw = try await sendRequest("GET", "onboarding", nil)
+            guard !Task.isCancelled else { return }
             apply(raw)
+            if status.chatgpt.status == "waiting", pollTask == nil || pollTask?.isCancelled == true {
+                beginPolling()
+            }
         } catch {
-            self.error = "\(error)"
+            if !Task.isCancelled { self.error = "\(error)" }
         }
     }
 
@@ -258,7 +262,9 @@ final class OnboardingStore {
         do {
             let raw = try await sendRequest("POST", "onboarding/chatgpt/logout", nil)
             apply(raw)
-            feedback = "Signed out of ChatGPT."
+            if status.chatgpt.status != "error" {
+                feedback = "Signed out of ChatGPT."
+            }
         } catch {
             self.error = "\(error)"
         }
@@ -275,7 +281,10 @@ final class OnboardingStore {
             let raw = try await sendRequest("POST", "onboarding/keys", ["keys": [envName: trimmed]])
             keyDrafts[envName] = ""
             apply(raw)
-            feedback = "Saved and applied."
+            if status.chatgpt.status != "error" {
+                error = nil
+                feedback = "Saved and applied."
+            }
         } catch {
             self.error = "\(error)"
         }
@@ -290,7 +299,9 @@ final class OnboardingStore {
             let raw = try await sendRequest("POST", "onboarding/keys", ["keys": [envName: NSNull()]])
             keyDrafts[envName] = ""
             apply(raw)
-            feedback = "Key removed."
+            if status.chatgpt.status != "error" {
+                feedback = "Key removed."
+            }
         } catch {
             self.error = "\(error)"
         }
@@ -304,36 +315,35 @@ final class OnboardingStore {
     private func beginPolling() {
         stopPolling()
         pollTask = Task {
+            defer {
+                if !Task.isCancelled { pollTask = nil }
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(1500))
                 guard !Task.isCancelled else { break }
                 do {
                     let raw = try await sendRequest("GET", "onboarding", nil)
+                    guard !Task.isCancelled else { return }
                     apply(raw)
                     if status.chatgpt.status == "connected" {
-                        feedback = "Connected to ChatGPT."
-                        break
-                    }
-                    if status.chatgpt.status == "error" {
-                        if let detail = status.chatgpt.error, !detail.isEmpty {
-                            error = detail
-                        }
+                        if feedback == nil { feedback = "Connected to ChatGPT." }
                         break
                     }
                     if status.chatgpt.status != "waiting" {
                         break
                     }
                 } catch {
-                    self.error = "\(error)"
+                    guard !Task.isCancelled else { return }
+                    if feedback == nil { self.error = "\(error)" }
                     break
                 }
             }
-            pollTask = nil
         }
     }
 
     private func apply(_ raw: [String: Any]) {
         status = OnboardingStatus.parse(raw)
+        if status.chatgpt.status == "error" { feedback = nil }
         syncNeedsOnboarding(status.needsOnboarding)
         if !initializedExpansion {
             initializedExpansion = true
@@ -341,7 +351,7 @@ final class OnboardingStore {
                 apiKeysExpanded = true
             }
         }
-        if let cgError = status.chatgpt.error, !cgError.isEmpty {
+        if feedback == nil, let cgError = status.chatgpt.error, !cgError.isEmpty {
             error = cgError
         }
     }

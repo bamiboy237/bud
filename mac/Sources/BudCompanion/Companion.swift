@@ -185,7 +185,26 @@ private let log = Logger(subsystem: "bud.companion", category: "session")
 final class Companion {
     static let shared = Companion()
 
-    var link: Link = .connecting
+    var link: Link = .connecting {
+        didSet {
+            if case .problem = link { bubbleOpen = true }
+        }
+    }
+    private(set) var queuePaused = false { didSet { showStatus() } }
+    private(set) var recoveryReason: String?
+    private(set) var recoveryHint: String?
+    private(set) var recoveryKind: String?
+    private(set) var uncertainTools: [String] = []
+    var hasBackgroundWork: Bool { activeTasks.contains { $0.finishedAt == nil } }
+    var canStop: Bool { running || hasBackgroundWork }
+    var hasBubbleContent: Bool {
+        needsAttention || !reply.isEmpty || !pendingMessages.isEmpty || !notices.isEmpty
+            || queuePaused || recoveryReason != nil || connectionProblem != nil
+    }
+    var connectionProblem: String? {
+        if case .problem(let reason) = link { return reason }
+        return nil
+    }
     /// What the pet shows: what bud is doing, unless a decision is waiting.
     private(set) var status: PetStatus = .idle {
         didSet {
@@ -331,6 +350,7 @@ final class Companion {
     @ObservationIgnored private var connection: BudConnection?
     @ObservationIgnored private var session = ""
     @ObservationIgnored private var follower: Task<Void, Never>?
+    @ObservationIgnored private var onboardingRefresh: Task<Void, Never>?
     @ObservationIgnored private var handshake: Task<Void, Never>?
     /// Bumped by each start(), so a slower earlier connection can't install itself afterwards.
     private var generation: Int { connectionMachine.attempt }
@@ -422,6 +442,7 @@ final class Companion {
                 follower?.cancel()
                 retry?.cancel()
                 approvalPoll?.cancel()
+                onboardingRefresh?.cancel()
             case .beginHandshake(let mine):
                 handshake = Task {
                     do {
@@ -441,6 +462,8 @@ final class Companion {
                         self.serverVersion = runtimeVersion
                         self.needsOnboarding = needsSetup
                         self.session = session
+                        OnboardingStore.shared.stopPolling()
+                        onboardingRefresh = Task { await OnboardingStore.shared.refresh() }
                         seenSeq = 0
                         apply(snapshot: snapshot)
                         if needsSetup {
@@ -452,32 +475,32 @@ final class Companion {
                                 // The companion lives as long as the app, so a strong capture is fine.
                                 follower = Task {
                                     await followEvents(connection, session: session, after: startSeq) { signal in
-                                        Companion.shared.receive(signal, generation: attempt)
+                                        self.receive(signal, generation: attempt)
                                     }
                                 }
                             }
                         }
-                    } catch ConnectionError.unreachable {
-                        let nextEffects = connectionMachine.reduce(
-                            .handshakeFailed(
-                                attempt: mine,
-                                reason: "\(ConnectionError.unreachable)",
-                                retryable: true,
-                                jitterUnit: Double.random(in: 0...1)
-                            ))
-                        guard !nextEffects.isEmpty else { return }
-                        link = connectionMachine.link
-                        applyConnectionEffects(nextEffects)
                     } catch {
+                        guard mine == generation else { return }
+                        let connectionError = error as? ConnectionError
+                        let missingToken: Bool
+                        if case .noToken = connectionError {
+                            missingToken = true
+                        } else {
+                            missingToken = false
+                        }
+                        let retryable = missingToken
+                            ? connectionMachine.backoffAttempt < 3
+                            : connectionError?.retryable ?? false
                         let nextEffects = connectionMachine.reduce(
                             .handshakeFailed(
                                 attempt: mine,
                                 reason: "\(error)",
-                                retryable: false,
-                                jitterUnit: 0.5
+                                retryable: retryable,
+                                jitterUnit: Double.random(in: 0...1)
                             ))
                         guard !nextEffects.isEmpty else { return }
-                        link = connectionMachine.link
+                        link = missingToken && retryable ? .connecting : connectionMachine.link
                         applyConnectionEffects(nextEffects)
                     }
                 }
@@ -497,12 +520,31 @@ final class Companion {
     }
 
     func apply(snapshot: [String: Any]) {
-        switch snapshot["status"] as? String {
+        queuePaused = snapshot["queue_paused"] as? Bool ?? false
+        let lastRun = (snapshot["recent_runs"] as? [[String: Any]])?.last ?? [:]
+        let lastStatus = lastRun["status"] as? String ?? snapshot["status"] as? String
+        let sessionStatus = snapshot["status"] as? String
+        if !queuePaused, sessionStatus == "running" || lastStatus == "completed" {
+            clearRecovery()
+        }
+        switch sessionStatus {
         case "running", "queued", "stopping":
             activity = .working
             // Joined mid-run: the timer counts from now, not from a start it never saw.
             if runStart == nil { runStart = .now }
-        default: activity = .idle
+        default:
+            activity = .idle
+            if lastStatus == "failed" {
+                if recoveryReason == nil { showRecovery(lastRun, fallback: "The run failed.") }
+                activity = .failed
+            } else if lastStatus == "needs_review" {
+                if recoveryReason == nil {
+                    showRecovery(lastRun, fallback: "Stopped. Check whether the last action took effect.")
+                }
+                activity = .failed
+            } else if queuePaused && lastStatus == "cancelled" && recoveryReason == nil {
+                showRecovery(lastRun, fallback: "The run stopped.")
+            }
         }
         setOpenApprovals(from: snapshot)
         pendingMessages = (snapshot["queued_messages"] as? [[String: Any]] ?? []).compactMap {
@@ -543,7 +585,7 @@ final class Companion {
         // An old reply isn't news: it appears whole.
         showWhole()
         // Something already waiting on you is shown, not left behind the dot.
-        if needsAttention { bubbleOpen = true }
+        if needsAttention || queuePaused || recoveryReason != nil { bubbleOpen = true }
     }
 
     /// Moves `shown` toward `reply`. The step grows with the backlog, so a long burst eases in
@@ -575,14 +617,21 @@ final class Companion {
     private func showStatus() {
         running = activity == .working
         let stalled = activeTasks.contains { $0.status == "stalled" }
-        status = openApprovals.isEmpty && setups.isEmpty && !stalled ? activity : .needsYou
+        if !openApprovals.isEmpty || !setups.isEmpty || stalled || (queuePaused && !canStop) {
+            status = .needsYou
+        } else {
+            status = hasBackgroundWork ? .working : activity
+        }
     }
 
     /// The snapshot's pending list is the authority. Events alone can't tell: a parked
     /// approval stays open, and a job's approval is decided in the job's own session.
     private func setOpenApprovals(from snapshot: [String: Any]) {
         let at = snapshot["last_seq"] as? Int ?? 0
-        guard at >= seenSeq else { return }
+        guard at >= seenSeq else {
+            scheduleApprovalPoll()
+            return
+        }
         seenSeq = at
         let previous = Dictionary(uniqueKeysWithValues: setups.map { ($0.id, $0) })
         setups = (snapshot["pending_setup"] as? [[String: Any]] ?? []).compactMap {
@@ -619,14 +668,19 @@ final class Companion {
         }
         approvals = pending.compactMap { Approval($0, jobs: jobs) }
         closeStaleInput()
-        if !Set(approvals.map(\.id)).isSubset(of: openApprovals) { arrivals += 1 }
+        if !Set(approvals.map(\.id)).isSubset(of: openApprovals) {
+            arrivals += 1
+            bubbleOpen = true
+        }
         openApprovals = Set(approvals.map(\.id))
         questionFlows = questionFlows.filter { openApprovals.contains($0.key) }
         approvalDeck.sync(ids: approvals.map(\.id))
+        scheduleApprovalPoll()
+    }
+
+    private func scheduleApprovalPoll() {
         approvalPoll?.cancel()
-        // Child-session activity is not streamed here. Refresh until open decisions and
-        // stalled jobs no longer need the owner.
-        if requiresSnapshotRefresh {
+        if requiresSnapshotRefresh || hasBackgroundWork {
             approvalPoll = Task {
                 try? await Task.sleep(for: .seconds(10))
                 if !Task.isCancelled { refreshApprovals() }
@@ -637,11 +691,16 @@ final class Companion {
     private func refreshApprovals() {
         guard let connection else { return }
         let mine = generation
+        let route = "sessions/\(session)"
         Task {
-            guard let snapshot = try? await connection.send("GET", "sessions/\(session)"),
-                  mine == generation
-            else { return }
-            setOpenApprovals(from: snapshot)
+            do {
+                let snapshot = try await connection.send("GET", route)
+                guard mine == generation, connectionProblem == nil else { return }
+                setOpenApprovals(from: snapshot)
+            } catch {
+                guard mine == generation, connectionProblem == nil else { return }
+                scheduleApprovalPoll()
+            }
         }
     }
 
@@ -932,8 +991,11 @@ final class Companion {
                 "POST", "sessions/\(session)/setup/\(setup.id)/check")
             guard mine == generation, !Task.isCancelled, setups.contains(where: { $0.id == setup.id }) else { return }
             receiveSetup(result)
-            setupProblems[setup.id] = result["status"] as? String == "failed"
-                ? result["reason"] as? String : nil
+            if setups.first(where: { $0.id == setup.id })?.status == "failed" {
+                if let reason = result["reason"] as? String { setupProblems[setup.id] = reason }
+            } else {
+                setupProblems[setup.id] = nil
+            }
         } catch {
             guard mine == generation, !Task.isCancelled, setups.contains(where: { $0.id == setup.id }) else { return }
             setupProblems[setup.id] = "\(error)"
@@ -1129,8 +1191,28 @@ final class Companion {
 
     func stop() {
         batchTask?.cancel()
-        guard let connection else { return }
-        Task { _ = try? await connection.send("POST", "sessions/\(session)/stop", json: [:]) }
+        performQueueAction("stop", failure: "Could not stop")
+    }
+
+    func resumeQueue() {
+        performQueueAction("queue/resume", failure: "Could not resume")
+    }
+
+    private func performQueueAction(_ path: String, failure: String) {
+        guard let connection, !session.isEmpty else {
+            nudge("\(failure). Reconnect to Bud and try again.")
+            return
+        }
+        let mine = generation
+        let route = "sessions/\(session)/\(path)"
+        Task {
+            guard mine == generation else { return }
+            do {
+                _ = try await connection.send("POST", route, json: [:])
+            } catch {
+                if mine == generation { nudge("\(failure): \(error)") }
+            }
+        }
     }
 
     // MARK: The pet's body language
@@ -1241,10 +1323,12 @@ final class Companion {
 
     /// Opens the composer to say what should change before Bud tries an action again.
     func write(_ purpose: InputPurpose) {
-        savedDrafts[inputPurpose] = draft
+        inputOpen = true
+        guard purpose != inputPurpose else { return }
+        if !draft.isEmpty { savedDrafts[inputPurpose] = draft }
         inputPurpose = purpose
         draft = savedDrafts.removeValue(forKey: purpose) ?? ""
-        inputOpen = true
+        if case .revise = purpose, !windowOpen { PetPanel.current?.makeKey() }
     }
 
     @ObservationIgnored private var questionFlows: [String: QuestionFlow] = [:]
@@ -1483,12 +1567,40 @@ final class Companion {
 
     // MARK: Events
 
+    private func clearRecovery() {
+        recoveryReason = nil
+        recoveryHint = nil
+        recoveryKind = nil
+        uncertainTools = []
+    }
+
+    private func showRecovery(_ data: [String: Any], fallback: String) {
+        let reason = data["reason"] as? String ?? ""
+        recoveryReason = reason.isEmpty ? fallback : reason
+        recoveryHint = data["next"] as? String
+        recoveryKind = data["kind"] as? String
+        uncertainTools = data["uncertain_tools"] as? [String] ?? []
+        if !uncertainTools.isEmpty {
+            recoveryHint = "Check whether these actions took effect before retrying: \(uncertainTools.joined(separator: ", "))."
+        }
+        bubbleOpen = true
+    }
+
     private func receive(_ signal: StreamSignal, generation from: Int) {
         guard from == generation else { return }
         switch signal {
         case .connected:
             connectionMachine.reduce(.streamConnected(attempt: from))
             link = connectionMachine.link
+            refreshApprovals()
+            if let connection {
+                Task {
+                    guard let runtime = try? await connection.send("GET", "runtime"),
+                          from == generation, connectionProblem == nil else { return }
+                    needsOnboarding = runtime["needs_onboarding"] as? Bool ?? false
+                    if needsOnboarding { OnboardingWindow.shared.showIfNeeded() }
+                }
+            }
         case .lost:
             connectionMachine.reduce(
                 .streamLost(
@@ -1497,19 +1609,15 @@ final class Companion {
                     jitterUnit: Double.random(in: 0...1)
                 ))
             link = connectionMachine.link
-        case .fatal(401):
-            connectionMachine.reduce(
-                .streamFatal(attempt: from, reason: "bud rejected the owner token."))
-            link = connectionMachine.link
-        case .fatal(409):
-            connectionMachine.reduce(
-                .streamFatal(
-                    attempt: from, reason: "bud switched accounts. Reconnect from the menu."))
-            link = connectionMachine.link
         case .fatal(let code):
-            connectionMachine.reduce(
-                .streamFatal(attempt: from, reason: "bud closed the stream (\(code))."))
+            let reason = switch code {
+            case 401: "bud rejected the owner token."
+            case 409: "bud switched accounts. Reconnect to continue."
+            default: "bud closed the stream (\(code))."
+            }
+            let effects = connectionMachine.reduce(.streamFatal(attempt: from, reason: reason))
             link = connectionMachine.link
+            applyConnectionEffects(effects)
         case .event(let event):
             connectionMachine.reduce(.streamEventReceived(attempt: from))
             if link != connectionMachine.link { link = connectionMachine.link }
@@ -1564,6 +1672,7 @@ final class Companion {
             activity = .working
             bubbleOpen = true
         case "run.started", "run.recovered":
+            clearRecovery()
             settle?.cancel()
             if ["job", "setup"].contains(event.string("trigger")) {
                 archiveReply()
@@ -1595,6 +1704,8 @@ final class Companion {
         case "capability.setup", "capability.status":
             receiveSetup(event.data, replacing: event.type == "capability.setup")
         case "run.completed":
+            clearRecovery()
+            if !windowOpen { bubbleOpen = true }
             finish(event)
             closeSteps()
             react(.hop)
@@ -1607,7 +1718,7 @@ final class Companion {
             closeSteps()
             activity = .idle
             bubbleOpen = true
-        case "approval.requested", "task.approval":
+        case "approval.requested", "task.approval", "routine.approval":
             // Onto the card at once, from the event itself; the snapshot then confirms it. A
             // job's approval goes on the card too, but never touches the main chat's reply.
             let jobs = (event.data["task_id"] as? Int).map { [$0: event.string("title")] } ?? [:]
@@ -1638,20 +1749,37 @@ final class Companion {
                 closeStaleInput()
             }
             refreshApprovals()
+        case "queue.paused":
+            queuePaused = true
+            bubbleOpen = true
+        case "queue.resumed":
+            queuePaused = false
         case "run.failed":
-            let reason = event.string("reason")
             closeSteps()
             replySources = [:]
             replySeq = nil
-            reply = reason.isEmpty ? "The run failed." : "The run failed: \(reason)"
+            reply = ""
             showWhole()
+            showRecovery(event.data, fallback: "The run failed.")
             activity = .failed
-            bubbleOpen = true
             refreshApprovals()
         case "run.cancelled":
             closeSteps()
-            activity = .idle
+            if let tools = event.data["uncertain_tools"] as? [String], !tools.isEmpty {
+                queuePaused = true
+                showRecovery(event.data, fallback: "Stopped. Check whether the last action took effect.")
+                activity = .failed
+            } else {
+                if queuePaused {
+                    showRecovery(event.data, fallback: "The run stopped.")
+                } else {
+                    clearRecovery()
+                }
+                activity = .idle
+            }
             refreshApprovals()
+        case "run.loop_detected":
+            showRecovery(event.data, fallback: event.data["detail"] as? String ?? "Bud detected repeated actions.")
         case "task.created":
             if let id = event.data["task_id"] as? Int {
                 let title = event.string("title")
@@ -1660,6 +1788,7 @@ final class Companion {
                 }
             }
             notice(event)
+            scheduleApprovalPoll()
         case "task.completed":
             if let id = event.data["task_id"] as? Int,
                let index = activeTasks.firstIndex(where: { $0.id == id }) {

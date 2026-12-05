@@ -66,7 +66,7 @@ final class PetPanel: NSPanel {
 
     /// The open panel, if there is one. The pet drags it.
     @MainActor static var current: PetPanel? {
-        NSApp.windows.lazy.compactMap { $0 as? PetPanel }.first
+        NSApp?.windows.lazy.compactMap { $0 as? PetPanel }.first
     }
 
     /// Where a drag began: the pet and the pointer, both in screen points. Measured on screen,

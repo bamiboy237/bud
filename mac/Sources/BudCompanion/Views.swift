@@ -61,7 +61,7 @@ struct PetView: View {
             if Voice.shared.state == .listening || Voice.shared.state == .transcribing {
                 VoicePill(voice: Voice.shared)
                     .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: anchor.left ? .leading : .trailing)))
-            } else if companion.running {
+            } else if companion.canStop {
                 StopButton(action: companion.stop)
                     .transition(.opacity)
             }
@@ -107,12 +107,15 @@ struct PetView: View {
                         return
                     }
                     // Something waiting comes first: a click shows it rather than a blank field.
-                    if companion.needsAttention && !companion.bubbleOpen {
+                    if companion.hasBubbleContent && !companion.bubbleOpen {
                         companion.bubbleOpen = true
                         return
                     }
                     companion.inputOpen.toggle()
-                    if !companion.inputOpen { companion.inputPurpose = .ask }
+                    if !companion.inputOpen {
+                        companion.write(.ask)
+                        companion.inputOpen = false
+                    }
                     if companion.inputOpen { focusPanel() }
                 }
     }
@@ -449,6 +452,41 @@ struct UnsentMessage: View {
     }
 }
 
+struct RecoveryBar: View {
+    let companion: Companion
+
+    var body: some View {
+        if companion.connectionProblem != nil || companion.queuePaused || companion.recoveryReason != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                if let problem = companion.connectionProblem {
+                    Text(problem).fixedSize(horizontal: false, vertical: true)
+                }
+                if companion.queuePaused { Text("Queue paused") }
+                if let reason = companion.recoveryReason {
+                    Text(reason).fixedSize(horizontal: false, vertical: true)
+                }
+                if let hint = companion.recoveryHint {
+                    Text(hint).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if companion.connectionProblem != nil {
+                        Button("Reconnect") { companion.start() }
+                    } else if companion.queuePaused {
+                        Button("Resume") { companion.resumeQueue() }
+                    }
+                    if let kind = companion.recoveryKind,
+                       ["auth", "model_unavailable", "missing_key", "permission"].contains(kind) {
+                        SettingsLink { Text("Open Settings") }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(Paper.Typography.callout)
+            .foregroundStyle(Paper.inkSecondary)
+        }
+    }
+}
+
 // MARK: Bubble
 
 private struct Bubble: View {
@@ -457,6 +495,7 @@ private struct Bubble: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            RecoveryBar(companion: companion)
             if !compact, !companion.question.isEmpty, companion.setups.isEmpty {
                 // What you asked, so the answer keeps its context. One line: a reminder.
                 Text(companion.question)
@@ -570,7 +609,8 @@ private struct Bubble: View {
     private var compact: Bool {
         companion.shown.isEmpty && companion.notices.isEmpty && !companion.needsAttention
             && companion.receipt == nil && companion.steps.isEmpty && companion.unsentSpeech == nil
-            && companion.heldMessages.isEmpty
+            && companion.heldMessages.isEmpty && !companion.queuePaused
+            && companion.recoveryReason == nil && companion.connectionProblem == nil
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1062,8 +1102,7 @@ struct ApprovalCard: View {
 
 }
 
-/// Per-view state without `@State` (a macro whose plugin ships only with Xcode): an
-/// observable object owned by the view, which `@StateObject` keeps across redraws.
+/// An observable flag that `@StateObject` keeps across view redraws.
 final class Flag: ObservableObject {
     @Published var on = false
 }
@@ -1418,6 +1457,7 @@ private struct InputField: View {
         .dropAttachments(into: companion, isTargeted: $droppingAttachments.on)
         .animation(.easeOut(duration: 0.12), value: focused)
         .onAppear { focused = true }
+        .onChange(of: companion.inputPurpose) { _, _ in focused = true }
     }
 
     private func inputRow(canSend: Bool) -> some View {
@@ -1434,8 +1474,8 @@ private struct InputField: View {
                     .font(Paper.Typography.body)
                     .lineLimit(1...5)
                     .onExitCommand {
+                        companion.write(.ask)
                         companion.inputOpen = false
-                        companion.inputPurpose = .ask
                     }
             }
             .padding(.vertical, 3)
@@ -1452,8 +1492,7 @@ private struct InputField: View {
 
 // MARK: Settings
 
-/// Editable copy of the settings. A shared object, not `@State`: SwiftUI's `@State` is a macro
-/// whose plugin ships with Xcode, and this app builds with the Command Line Tools alone.
+/// Shared editable settings for builds that use the Command Line Tools alone.
 @MainActor @Observable
 final class SettingsDraft {
     static let shared = SettingsDraft()

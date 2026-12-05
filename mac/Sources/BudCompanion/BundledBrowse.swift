@@ -1,20 +1,29 @@
 import Foundation
 
-/// The app ships OpenCode Browse and puts a copy where Bud's server looks for it, ~/.bud/bin.
+/// Installs OpenCode Browse in the selected Bud home.
 /// A copy already there is left alone: Browse updates itself in place.
 enum BundledBrowse {
-    /// Copies the bundled program and its license when ~/.bud/bin has no browse yet.
-    /// Returns whether a copy was made. The copy appears whole or not at all.
+    /// Returns whether the bundled executable was installed.
     @discardableResult
     static func install(
         from contents: URL? = Bundle.main.bundleURL.appendingPathComponent("Contents"),
-        home: URL = FileManager.default.homeDirectoryForCurrentUser
+        home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isDev: Bool = AppUpdater.isDevBuild()
     ) -> Bool {
         let files = FileManager.default
         guard let contents else { return false }
         let program = contents.appendingPathComponent("Helpers/browse")
         guard files.isExecutableFile(atPath: program.path) else { return false }
-        let bin = home.appendingPathComponent(".bud/bin")
+        let destination: URL
+        if let configured = environment["BUD_HOME"] {
+            guard !configured.isEmpty else { return false }
+            destination = BudConnection.resolvedHomeURL(home: configured, userHome: home)
+        } else {
+            guard !isDev else { return false }
+            destination = home.appendingPathComponent(".bud")
+        }
+        let bin = destination.appendingPathComponent("bin")
         let target = bin.appendingPathComponent("browse")
         guard !files.fileExists(atPath: target.path) else { return false }
         let partial = bin.appendingPathComponent(".browse-\(UUID().uuidString)")

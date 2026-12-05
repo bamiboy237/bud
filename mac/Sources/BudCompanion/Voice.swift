@@ -54,6 +54,7 @@ final class Voice {
     @ObservationIgnored private let registerHotkey:
         @MainActor (Int, Int, @escaping () -> Void, @escaping () -> Void) -> (any HotkeyToken)?
     @ObservationIgnored private let isDownloaded: () -> Bool
+    @ObservationIgnored private let micAuthorized: () -> Bool
     @ObservationIgnored private let requestMicAccess: () async -> Bool
     @ObservationIgnored private let loadContacts: (Bool) async -> [String]
     @ObservationIgnored private let loadTranscriber:
@@ -62,6 +63,7 @@ final class Voice {
     @ObservationIgnored private let makeRightOptionHold:
         @MainActor (@escaping () -> Void, @escaping () -> Void) -> RightOptionHold
     @ObservationIgnored private let playSound: @MainActor (TalkSound) -> Void
+    @ObservationIgnored private var openTypedInput: (() -> Void)?
     @ObservationIgnored private var talkKey: (any HotkeyToken)?
     @ObservationIgnored private var optionHold: RightOptionHold?
     @ObservationIgnored private var escapeKeys: [any HotkeyToken] = []
@@ -77,6 +79,7 @@ final class Voice {
             Int, Int, @escaping () -> Void, @escaping () -> Void
         ) -> (any HotkeyToken)? = { Hotkey(key: $0, modifiers: $1, onPress: $2, onRelease: $3) },
         isDownloaded: @escaping () -> Bool = { Transcriber.downloaded },
+        micAuthorized: @escaping () -> Bool = { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
         requestMicAccess: @escaping () async -> Bool = {
             await AVCaptureDevice.requestAccess(for: .audio)
         },
@@ -96,6 +99,7 @@ final class Voice {
         self.recorder = recorder
         self.registerHotkey = registerHotkey
         self.isDownloaded = isDownloaded
+        self.micAuthorized = micAuthorized
         self.requestMicAccess = requestMicAccess
         self.loadContacts = loadContacts
         self.loadTranscriber = loadTranscriber
@@ -105,7 +109,8 @@ final class Voice {
     }
 
     /// Takes the key, and loads the models if they were set up before.
-    func start() {
+    func start(openTypedInput: (() -> Void)? = nil) {
+        self.openTypedInput = openTypedInput
         talkKey = registerHotkey(kVK_Space, optionKey, press, release)
         if talkKey == nil {
             log.info("⌥ Space is taken; using the right Option key")
@@ -136,10 +141,15 @@ final class Voice {
                 try? await Task.sleep(for: .seconds(2))
             }
             guard rightOptionAllowed() else { return }
-            optionHold?.stop()
-            optionHold = makeRightOptionHold(press, release)
-            needsAccessibility = false
+            refreshAccessibility()
         }
+    }
+
+    func refreshAccessibility() {
+        guard optionHold != nil, needsAccessibility, rightOptionAllowed() else { return }
+        optionHold?.stop()
+        optionHold = makeRightOptionHold(press, release)
+        needsAccessibility = false
     }
 
     /// At launch nothing is asked: Contacts are used only if you allowed them during setup.
@@ -179,8 +189,15 @@ final class Voice {
                 return
             }
             begin()
-        case .off, .failed:
-            companion.nudge("Voice isn't set up yet. Choose Set up voice… in the menu bar.")
+        case .off:
+            if let openTypedInput {
+                openTypedInput()
+            } else {
+                companion.write(.ask)
+            }
+            companion.nudge("Type below, or choose Set up voice… in the menu bar.")
+        case .failed(let reason):
+            companion.nudge(reason)
         case .preparing:
             companion.nudge("Voice is still getting ready.")
         case .listening, .transcribing:
@@ -189,6 +206,10 @@ final class Voice {
     }
 
     private func begin() {
+        if isDownloaded(), !micAuthorized() {
+            companion.nudge("Allow Bud in System Settings → Privacy & Security → Microphone, then try again.")
+            return
+        }
         do {
             try recorder.start { [weak self] level in
                 Task { @MainActor in self?.level = level }

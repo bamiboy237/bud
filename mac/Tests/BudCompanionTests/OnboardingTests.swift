@@ -142,4 +142,33 @@ import Testing
         #expect(store.status.chatgpt.status == "idle")
         #expect(store.status.chatgpt.connected == false)
     }
+
+    @Test @MainActor func refreshRestartsWaitingOAuthPoll() async {
+        let store = OnboardingStore(
+            sendRequest: { _, _, _ in ["chatgpt": ["status": "waiting"]] },
+            syncNeedsOnboarding: { _ in }
+        )
+        await store.refresh()
+        #expect(store.pollTask != nil)
+        store.stopPolling()
+        await store.refresh()
+        #expect(store.pollTask != nil)
+        store.stopPolling()
+    }
+
+    @Test @MainActor func oauthErrorReplacesSavedKeyFeedback() async {
+        let store = OnboardingStore(
+            sendRequest: { method, _, _ in
+                if method == "POST" { return ["chatgpt": ["status": "waiting"]] }
+                return ["chatgpt": ["status": "error", "error": "Expired login"]]
+            },
+            syncNeedsOnboarding: { _ in }
+        )
+        store.keyDrafts["OPENAI_API_KEY"] = "test-key"
+        await store.saveKey("OPENAI_API_KEY")
+        #expect(store.feedback == "Saved and applied.")
+        await store.refresh()
+        #expect(store.feedback == nil)
+        #expect(store.error == "Expired login")
+    }
 }

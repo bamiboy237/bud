@@ -34,7 +34,7 @@ private struct MenuContent: View {
         Button("Ask bud…") { delegate.ask() }
             .keyboardShortcut("k")
         Button(delegate.petVisible ? "Hide pet" : "Show pet") { delegate.togglePet() }
-        if companion.running { Button("Stop", action: companion.stop) }
+        if companion.canStop { Button("Stop", action: companion.stop) }
         Divider()
         Picker("Steps", selection: $companion.stepsLayout) {
             ForEach(StepsLayout.allCases, id: \.self) { Text($0.title).tag($0) }
@@ -97,15 +97,17 @@ private struct MenuContent: View {
     }
 
     private var status: String {
+        let background = companion.hasBackgroundWork ? " · Background work active" : ""
+        let label = companion.status.label + background
         let prefix = AppUpdater.isDevBuild() ? "bud [dev]" : "bud"
         switch companion.link {
         case .connecting: return AppUpdater.isDevBuild() ? "Connecting [dev]…" : "Connecting…"
         case .problem(let detail): return detail
         case .connected:
             if let first = companion.lastFirstText {
-                return "\(prefix): \(companion.status.label). First text in \(first.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))."
+                return "\(prefix): \(label). First text in \(first.formatted(.units(allowed: [.seconds], fractionalPart: .show(length: 1))))."
             } else {
-                return "\(prefix): \(companion.status.label)"
+                return "\(prefix): \(label)"
             }
         }
     }
@@ -124,13 +126,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panel.orderFrontRegardless()
         self.panel = panel
-        BundledBrowse.install()
+        BundledBrowse.install(isDev: AppUpdater.isDevBuild())
         companion.start()
-        Voice.shared.start()
+        Voice.shared.start { [weak self] in self?.ask() }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         Companion.shared.refreshSetupStatus()
+        Voice.shared.refreshAccessibility()
     }
 
     func ask() {
@@ -140,7 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if !petVisible { togglePet() }
-        Companion.shared.inputOpen = true
+        Companion.shared.write(.ask)
         focusPanel()
     }
 

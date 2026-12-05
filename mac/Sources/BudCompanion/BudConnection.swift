@@ -9,16 +9,22 @@ struct BudSettings: Sendable {
     /// The bud checkout or install folder; `.env` and relative `DATA_DIR` resolve against it.
     var home: String
 
-    static func load() -> BudSettings {
-        let env = ProcessInfo.processInfo.environment
-        let defaults = UserDefaults.standard
+    @MainActor private static var sessionOverride: BudSettings?
+
+    @MainActor static func load(
+        environment env: [String: String] = ProcessInfo.processInfo.environment,
+        defaults: UserDefaults = .standard
+    ) -> BudSettings {
+        if let sessionOverride { return sessionOverride }
+        let launchURL = env["BUD_URL"].flatMap { $0.isEmpty ? nil : $0 }
         return BudSettings(
-            url: env["BUD_URL"] ?? defaults.string(forKey: "budURL") ?? defaultURL,
+            url: launchURL ?? defaults.string(forKey: "budURL") ?? defaultURL,
             home: env["BUD_HOME"] ?? defaults.string(forKey: "budHome") ?? ""
         )
     }
 
-    func save() {
+    @MainActor func save() {
+        Self.sessionOverride = self
         UserDefaults.standard.set(url, forKey: "budURL")
         UserDefaults.standard.set(home, forKey: "budHome")
     }
@@ -29,6 +35,14 @@ enum ConnectionError: Error, CustomStringConvertible {
     case noToken(String)
     case unreachable
     case http(Int, String)
+
+    var retryable: Bool {
+        switch self {
+        case .unreachable, .noToken: true
+        case .http(let status, _): status >= 500
+        case .badURL: false
+        }
+    }
 
     var description: String {
         switch self {
@@ -92,22 +106,23 @@ struct BudConnection: Sendable {
         let files = FileManager.default
         if !home.isEmpty {
             let expanded = if home == "~" {
-                userHome.path()
+                userHome.path
             } else if home.hasPrefix("~/") {
-                userHome.appending(path: String(home.dropFirst(2))).path()
+                userHome.appending(path: String(home.dropFirst(2))).path
             } else {
                 home
             }
             return URL(filePath: expanded)
         }
-        if files.fileExists(atPath: currentDirectory.appending(path: ".env").path())
-            || files.fileExists(atPath: currentDirectory.appending(path: "data/auth/owner.token").path())
+        if currentDirectory.standardizedFileURL.path == "/" { return userHome.appending(path: ".bud") }
+        if files.fileExists(atPath: currentDirectory.appending(path: ".env").path)
+            || files.fileExists(atPath: currentDirectory.appending(path: "data/auth/owner.token").path)
         {
             return currentDirectory
         }
         let installed = userHome.appending(path: ".bud")
-        if files.fileExists(atPath: installed.appending(path: "config.env").path())
-            || files.fileExists(atPath: installed.appending(path: "data/auth/owner.token").path())
+        if files.fileExists(atPath: installed.appending(path: "config.env").path)
+            || files.fileExists(atPath: installed.appending(path: "data/auth/owner.token").path)
         {
             return installed
         }
@@ -132,11 +147,16 @@ struct BudConnection: Sendable {
             return token
         }
         let dataDir = environment["DATA_DIR"] ?? dotenv["DATA_DIR"] ?? "data"
-        let dataURL = dataDir.hasPrefix("/") ? URL(filePath: dataDir) : homeURL.appending(path: dataDir)
+        let dataURL: URL
+        if dataDir.hasPrefix("/") || dataDir == "~" || dataDir.hasPrefix("~/") {
+            dataURL = resolvedHomeURL(home: dataDir, userHome: userHome)
+        } else {
+            dataURL = homeURL.appending(path: dataDir)
+        }
         let path = dataURL.appending(path: "auth/owner.token")
         guard let raw = try? String(contentsOf: path, encoding: .utf8) else {
             throw ConnectionError.noToken(
-                "No owner token at \(path.path()). Set the bud folder in Settings, or start `bud serve` once.")
+                "No owner token at \(path.path). Set the bud folder in Settings, or start `bud serve` once.")
         }
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard valid(token) else { throw ConnectionError.noToken("The owner token file is invalid.") }
@@ -154,12 +174,20 @@ struct BudConnection: Sendable {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
         var values: [String: String] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
-            let line = line.trimmingCharacters(in: .whitespaces)
+            var line = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("export ") { line.removeFirst(7) }
             guard !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
             let key = line[..<eq].trimmingCharacters(in: .whitespaces).uppercased()
-            values[key] = line[line.index(after: eq)...]
-                .trimmingCharacters(in: .whitespaces)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            var value = line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, let quote = value.first, value.last == quote,
+               quote == "'" || quote == "\"" {
+                value = String(value.dropFirst().dropLast())
+                if quote == "\"" {
+                    value = value.replacingOccurrences(
+                        of: #"\\(["\\])"#, with: "$1", options: .regularExpression)
+                }
+            }
+            values[key] = value
         }
         return values
     }

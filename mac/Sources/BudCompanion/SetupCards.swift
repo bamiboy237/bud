@@ -104,6 +104,7 @@ struct SetupCard: View {
                 if !setup.steps.isEmpty {
                     Text(setup.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }
                         .joined(separator: "\n"))
+                        .textSelection(.enabled)
                         .font(Paper.Typography.callout)
                         .foregroundStyle(Paper.inkSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -182,6 +183,7 @@ struct SetupCard: View {
             if !setup.steps.isEmpty {
                 Text(setup.steps.enumerated().map { "\($0.offset + 1). \($0.element)" }
                     .joined(separator: "\n"))
+                    .textSelection(.enabled)
                     .font(Paper.Typography.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }

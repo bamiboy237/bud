@@ -143,6 +143,7 @@ struct VoiceTests {
                 return token
             },
             isDownloaded: { isDownloaded },
+            micAuthorized: { micAllowed },
             requestMicAccess: { micAllowed },
             loadContacts: { _ in [] },
             loadTranscriber: { _, progress in
@@ -220,6 +221,8 @@ struct VoiceTests {
         let env = makeVoice(isDownloaded: true)
         env.voice.press()
         #expect(env.companion.notices.last?.text.contains("Set up voice") == true)
+        #expect(env.companion.inputOpen)
+        #expect(env.companion.inputPurpose == .ask)
         #expect(env.recorder.startCount == 0)
 
         env.voice.start()
@@ -234,6 +237,17 @@ struct VoiceTests {
         #expect(env.voice.state == .ready)
         #expect(env.recorder.startCount == 0)
         #expect(env.companion.notices.last?.text == "Send or clear the words bud is holding first.")
+    }
+
+    @Test
+    func downloadedVoiceChecksMicrophonePermissionBeforeRecording() async {
+        let env = makeVoice(isDownloaded: true, micAllowed: false)
+        env.voice.start()
+        await env.voice.setupTask?.value
+        env.voice.press()
+        #expect(env.voice.state == .ready)
+        #expect(env.recorder.startCount == 0)
+        #expect(env.companion.notices.last?.text.contains("Privacy & Security") == true)
     }
 
     @Test

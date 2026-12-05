@@ -30,7 +30,11 @@ enum StreamSignal: Sendable {
 }
 
 /// No cookies, cache or credential store: the owner token is the only credential, sent per request.
-let budSession = URLSession(configuration: .ephemeral)
+let budSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    return URLSession(configuration: config)
+}()
 
 /// Follows a session's events forever: reconnects with exponential backoff and bounded jitter,
 /// resuming after the last stored event it saw, so a dropped connection or a server restart

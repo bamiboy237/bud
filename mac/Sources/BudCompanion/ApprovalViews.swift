@@ -13,9 +13,11 @@ enum DecisionDirection: Equatable {
 final class DeckState: ObservableObject {
     @Published var flyOpacity: Double = 1.0
     @Published var activeDecision: DecisionDirection? = nil
+    @Published var decidingID: String?
     @Published var isAnimating: Bool = false
 
     func finishDecision() {
+        decidingID = nil
         flyOpacity = 1
         activeDecision = nil
         isAnimating = false
@@ -50,9 +52,15 @@ struct ApprovalDeck: View {
             if totalCount > 1 { headerBar }
             cardStack
         }
-        // A new front card always starts at home, whatever happened to the last one.
-        .onChange(of: currentApproval?.id) { _, _ in
-            if !deck.isAnimating { deck.finishDecision() }
+        .onChange(of: currentApproval?.id) { _, id in
+            if let decidingID = deck.decidingID, decidingID != id {
+                deck.finishDecision()
+            }
+        }
+        .onChange(of: companion.deciding) { _, deciding in
+            if let id = deck.decidingID, !deciding.contains(id) {
+                deck.finishDecision()
+            }
         }
     }
 
@@ -156,7 +164,8 @@ struct ApprovalDeck: View {
                     }
                 )
                 .id(activeApproval.id)
-                .opacity(deck.flyOpacity)
+                .opacity(deck.decidingID == activeApproval.id ? deck.flyOpacity : 1)
+                .allowsHitTesting(!companion.deciding.contains(activeApproval.id))
             }
         }
         // Exactly as tall as the card: a capped flexible frame grew to its cap and left empty
@@ -190,6 +199,7 @@ struct ApprovalDeck: View {
         guard companion.decide(approval.id, approved: approved, after: reduceMotion ? nil : flight)
         else { return }
         guard !reduceMotion else { return }
+        deck.decidingID = approval.id
         deck.isAnimating = true
         companion.setApprovalAnimating(true)
         deck.activeDecision = approved ? .approve : .deny
@@ -199,11 +209,12 @@ struct ApprovalDeck: View {
         withAnimation(.easeOut(duration: 0.15)) {
             deck.flyOpacity = 0
         }
-
         Task { @MainActor in
             try? await Task.sleep(for: flight)
-            deck.finishDecision()
             companion.setApprovalAnimating(false)
+            guard deck.decidingID == approval.id else { return }
+            deck.isAnimating = false
+            if !companion.deciding.contains(approval.id) { deck.finishDecision() }
         }
     }
 }

@@ -23,18 +23,30 @@ import Testing
         let (contents, home) = try folders()
         let target = home.appendingPathComponent(".bud/bin/browse")
 
-        #expect(BundledBrowse.install(from: contents, home: home))
+        #expect(BundledBrowse.install(from: contents, home: home, environment: [:], isDev: false))
         let mode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions]
         #expect(mode as? Int == 0o755)
         #expect(FileManager.default.fileExists(atPath: home.appendingPathComponent(".bud/bin/browse-LICENSE").path))
 
         try "updated".write(to: target, atomically: true, encoding: .utf8)
-        #expect(!BundledBrowse.install(from: contents, home: home))
+        #expect(!BundledBrowse.install(from: contents, home: home, environment: [:], isDev: false))
         #expect(try String(contentsOf: target, encoding: .utf8) == "updated")
     }
 
     @Test func doesNothingWithoutABundledCopy() throws {
         let (_, home) = try folders()
         #expect(!BundledBrowse.install(from: home.appendingPathComponent("nothing"), home: home))
+    }
+
+    @Test func devInstallsOnlyIntoExplicitBudHome() throws {
+        let (contents, home) = try folders()
+        defer { try? FileManager.default.removeItem(at: contents.deletingLastPathComponent()) }
+        let isolated = home.appending(path: "isolated")
+        #expect(!BundledBrowse.install(from: contents, home: home, environment: [:], isDev: true))
+        #expect(!BundledBrowse.install(from: contents, home: home, environment: ["BUD_HOME": ""], isDev: false))
+        #expect(BundledBrowse.install(from: contents, home: home,
+                                     environment: ["BUD_HOME": isolated.path], isDev: true))
+        #expect(FileManager.default.isExecutableFile(atPath: isolated.appending(path: "bin/browse").path))
+        #expect(!FileManager.default.fileExists(atPath: home.appending(path: ".bud/bin").path))
     }
 }

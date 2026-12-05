@@ -5,6 +5,26 @@ import Testing
 
 @MainActor
 struct ApprovalLayoutTests {
+    @Test(arguments: [332.0, 296.0])
+    func recoveryTextAndActionsFitAtPetBubbleWidth(width: Double) {
+        _ = NSApplication.shared
+        let companion = Companion()
+        companion.apply(snapshot: [
+            "queue_paused": true,
+            "recent_runs": [[
+                "status": "failed", "kind": "auth",
+                "reason": String(repeating: "If it happens again, it is a bug in Bud. ", count: 8),
+                "next": String(repeating: "Note the time so it can be traced. ", count: 8),
+            ]],
+        ])
+        let host = NSHostingController(rootView: RecoveryBar(companion: companion))
+        let availableWidth = CGFloat(width)
+        let narrow = host.sizeThatFits(in: CGSize(width: availableWidth, height: 2000))
+        let wide = host.sizeThatFits(in: CGSize(width: 680, height: 2000))
+        #expect(narrow.width <= availableWidth)
+        #expect(narrow.height > wide.height)
+    }
+
     @Test(arguments: [false, true])
     func workspaceActionsFitWithAndWithoutStandingPermission(grantable: Bool) async throws {
         _ = NSApplication.shared

@@ -40,7 +40,7 @@ final class ConversationWindow: NSObject, NSWindowDelegate {
         let companion = Companion.shared
         companion.windowOpen = false
         // Back to the bubble, with whatever bud last said or still needs.
-        companion.bubbleOpen = !companion.shown.isEmpty || companion.needsAttention
+        companion.bubbleOpen = companion.hasBubbleContent
     }
 
     private func make() -> NSWindow {
@@ -118,6 +118,7 @@ private struct ConversationView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            RecoveryBar(companion: companion).padding(.horizontal, 14)
             Rectangle().fill(Paper.hairline).frame(height: 0.5)
             ScrollViewReader { proxy in
                 ScrollView {
@@ -469,7 +470,7 @@ private struct ConversationView: View {
                     .font(Paper.Typography.body)
                     .lineLimit(1...6)
                     .onExitCommand {
-                        companion.inputPurpose = .ask
+                        companion.write(.ask)
                         companion.replyingTo = nil
                     }
             }
@@ -499,7 +500,7 @@ private struct ConversationView: View {
                         .lineLimit(1)
                 }
                 Spacer(minLength: 8)
-                if companion.running, !canSend {
+                if companion.canStop, !canSend {
                     RoundButton(symbol: "stop.fill", label: "Stop bud", action: companion.stop)
                 } else {
                     RoundButton(symbol: "arrow.up", label: "Send", action: { companion.send() })
