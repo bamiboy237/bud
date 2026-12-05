@@ -393,7 +393,7 @@ def _sign_app_if_needed(
     if "Signature=adhoc" not in sign_info and "code object is not signed" not in sign_info:
         return
 
-    _, ident_out, _ = run(["security", "find-identity", "-p", "codesigning"])
+    _, ident_out, _ = run(["security", "find-identity", "-v", "-p", "codesigning"])
     chosen = sign_identity if f'"{sign_identity}"' in ident_out else "-"
     helper = app_path / "Contents" / "Helpers" / "browse"
     if helper.is_file():

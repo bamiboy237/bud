@@ -133,7 +133,7 @@ fi
 # Make one in Keychain Access: Certificate Assistant > Create a Certificate, type Code Signing.
 identity=${BUD_SIGN_ID:-bud companion (local)}
 helper=$app/Contents/Helpers/browse
-if security find-identity -p codesigning | grep -qF "\"$identity\""; then
+if security find-identity -v -p codesigning | grep -qF "\"$identity\""; then
   [[ -f $helper ]] && codesign --force --sign "$identity" "$helper"
   codesign --force --sign "$identity" "$app"
   echo "signed: $identity"

@@ -34,7 +34,7 @@ def _default_runner(command: list[str]) -> tuple[int, str, str]:
 
 
 def _default_runtime_fetcher(url: str, token: str) -> dict[str, Any]:
-    with httpx.Client(timeout=3.0) as client:
+    with httpx.Client(trust_env=False, follow_redirects=False, timeout=3.0) as client:
         response = client.get(
             f"{url.rstrip('/')}/runtime",
             headers={"Authorization": f"Bearer {token}"},

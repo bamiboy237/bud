@@ -423,10 +423,12 @@ def _create_app(
     account_scope: str | None = None
     # Bud's own Browse relay, and a `browse pair` waiting for the extension; the pairing
     # stops when the server stops.
+    bud_home = os.environ.get("BUD_HOME", "").strip()
+    default_browse_home = Path(bud_home).expanduser() / "browse" if bud_home else browser.RELAY_HOME
     browse_home = (
         settings.browse_home.expanduser()
         if settings.browse_home is not None
-        else browser.RELAY_HOME
+        else default_browse_home
     )
     relay = browser.Relay(browse_home, port=settings.browse_port)
     pairing = browser.Pairing(relay)
@@ -529,7 +531,7 @@ def _create_app(
                     build_web_tools(settings),
                     workspace_tools(
                         workspace,
-                        session_dir,
+                        session_dir.expanduser().resolve(),
                         lambda: harness.reviewer,
                         private_folders(settings),
                         background,
@@ -632,7 +634,7 @@ def _create_app(
             extra_toolsets=[
                 workspace_tools(
                     workspace,
-                    settings.data_dir,
+                    settings.data_dir.expanduser().resolve(),
                     lambda: harness_ref[0].reviewer,
                     private_folders(settings),
                     background,

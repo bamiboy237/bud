@@ -399,7 +399,7 @@ def test_sign_app_if_needed_resigns_adhoc_with_local_cert_when_available(tmp_pat
         recorded.append(cmd)
         if cmd[:2] == ["codesign", "-dvv"]:
             return 0, "", "Signature=adhoc\n"
-        if cmd[:3] == ["security", "find-identity", "-p"]:
+        if cmd[:4] == ["security", "find-identity", "-v", "-p"]:
             return 0, '  1) ABC "bud companion (local)"\n', ""
         return 0, "", ""
 

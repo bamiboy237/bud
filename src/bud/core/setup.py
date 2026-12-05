@@ -342,6 +342,12 @@ def _composio_entry(connections: Connections, toolkit: str, label: str) -> Setup
         if remote == "ACTIVE":
             return SetupStatus(state="connected")
         if remote in _REMOTE_WAITING:
+            key = connections.settings.composio_api_key
+            if key is None or not key.get_secret_value().strip():
+                return SetupStatus(
+                    state="failed",
+                    reason="Add COMPOSIO_API_KEY in Settings → Integrations, then try again.",
+                )
             return SetupStatus(state="waiting")
         reason = (_REMOTE_FAILED.get(remote, _UNAVAILABLE)).format(label=label)
         return SetupStatus(state="failed", reason=reason)

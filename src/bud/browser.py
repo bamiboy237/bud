@@ -240,10 +240,14 @@ def control_tools(
 
 def executable() -> Path | None:
     """Bud's own copy of browse, then the installer's default, then one on PATH."""
-    for candidate in (
+    bud_home = os.environ.get("BUD_HOME", "").strip()
+    candidates = [
         Path.home() / ".bud" / "bin" / "browse",
         Path.home() / ".local" / "bin" / "browse",
-    ):
+    ]
+    if bud_home:
+        candidates.insert(0, Path(bud_home).expanduser() / "bin" / "browse")
+    for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     found = shutil.which("browse")

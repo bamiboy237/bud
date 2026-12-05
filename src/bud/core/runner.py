@@ -1184,6 +1184,15 @@ class Runner(DBOSConfiguredInstance):
         latest = states[-1]
         if latest.status in ("queued", "running", "awaiting_approval"):
             self.routines.sync_execution(session_id, latest.status)
+            if latest.status == "awaiting_approval":
+                for request in undecided_approvals(events):
+                    self.hub.publish_once(
+                        routine.destination.feed_id,
+                        "task.approval",
+                        {**request, "title": routine.title},
+                        key=f"routine:occ:{occ.occurrence_id}:approval:{request['approval_id']}",
+                    )
+                self.hub.wake(routine.destination.feed_id)
             self.hub.wake(routine.feed_id)
             return
         if latest.status == "needs_review":

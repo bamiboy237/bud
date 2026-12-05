@@ -31,7 +31,7 @@ def resolve_runtime_paths(
     1. Explicit `BUD_HOME` env var -> `<BUD_HOME>/config.env` (or `.env`), `<BUD_HOME>/data`, and
        `<BUD_HOME>/workspace`.
     2. Current working directory containing `.env` or `data/` -> legacy repo-checkout defaults.
-    3. Installed `~/.bud` containing `config.env` or `data/` -> standalone home defaults.
+    3. Installed `~/.bud` containing `config.env`, `.env`, or `data/` -> standalone home defaults.
     4. Fallback -> `.env`, `Path("data")`, `None`.
     """
     current = (cwd or Path.cwd()).expanduser()
@@ -46,10 +46,13 @@ def resolve_runtime_paths(
             env_file = home / ".env"
         return env_file, home / "data", home / "workspace"
     if (current / ".env").is_file() or (current / "data").is_dir():
-        return current / ".env", Path("data"), None
+        env_file = current / "config.env"
+        return env_file if env_file.is_file() else current / ".env", Path("data"), None
     home = default_bud_home()
-    if (home / "config.env").is_file() or (home / "data").is_dir():
-        env_file = home / "config.env" if (home / "config.env").is_file() else None
+    if (home / "config.env").is_file() or (home / "data").is_dir() or (home / ".env").is_file():
+        env_file = next(
+            (path for path in (home / "config.env", home / ".env") if path.is_file()), None
+        )
         return env_file, home / "data", home / "workspace"
     return Path(".env"), Path("data"), None
 

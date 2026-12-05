@@ -2,6 +2,7 @@
 """Run a private bud server and Mac app from this checkout, screenshot it, and tear it down.
 
     scripts/dev-stack up              real accounts: snapshots your Composio bindings
+    scripts/dev-stack up --fresh      unconfigured setup with no account snapshot
     scripts/dev-stack up --simulate   simulated inbox and calendar
     scripts/dev-stack up --no-app     server only, no Mac build
     scripts/dev-stack shot idle       full screen to data/tmp/dev-stack/shots/idle.png
@@ -30,6 +31,7 @@ from contextlib import closing
 from pathlib import Path
 
 from bud.config import Settings
+from bud.core.onboarding import MANAGED_KEYS
 from bud.evals.sim import launch_server, stop_process_group
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,32 +95,43 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def up(simulate: bool, app: bool) -> None:
+def up(simulate: bool, app: bool, *, fresh: bool = False) -> None:
     state = load()
     if alive(state.get("server_pid")) or alive(state.get("app_pid")):
         sys.exit(f"A stack is running on port {state['port']}. Run `scripts/dev-stack down`.")
     if DATA.exists():
         shutil.rmtree(DATA)
     DATA.mkdir(parents=True, mode=0o700)
-    if not simulate:
+    if not simulate and not fresh:
         snapshot_bindings(DATA / "composio")
+    if not fresh and (ROOT / ".env").is_file():
+        config = DATA / "config.env"
+        config.touch(mode=0o600)
+        shutil.copyfile(ROOT / ".env", config)
+        os.chmod(config, 0o600)
     if app:
         subprocess.run([str(ROOT / "mac" / "build.sh"), "--dev"], cwd=ROOT, check=True)
 
     port = free_port()
     server_env = {
         **NO_PHOTON,
+        **({key.env_name: None for key in MANAGED_KEYS} if fresh else {}),
+        "BUD_HOME": str(DATA),
         "BUD_BROWSE_HOME": str(DATA / "browse"),
         "BUD_BROWSE_PORT": str(free_port()),
     }
     server = launch_server(DATA, port, simulate=simulate, env=server_env)
-    state = {"port": port, "server_pid": server, "mode": "simulate" if simulate else "real"}
+    mode = "fresh" if fresh else "simulate" if simulate else "real"
+    state = {"port": port, "server_pid": server, "mode": mode}
     save(state)
     print(f"up: {state['mode']} server on http://127.0.0.1:{port}, data {DATA}")
 
     if app:
-        env = {**os.environ, "BUD_URL": f"http://127.0.0.1:{port}", "BUD_HOME": str(ROOT)}
+        env = {**os.environ, "BUD_URL": f"http://127.0.0.1:{port}", "BUD_HOME": str(DATA)}
         env["DATA_DIR"] = str(DATA)
+        if fresh:
+            for key in MANAGED_KEYS:
+                env.pop(key.env_name, None)
         log = os.open(DATA / "app.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         process = subprocess.Popen(
             [str(APP)], cwd=ROOT, env=env, stdout=log, stderr=log, start_new_session=True
@@ -165,7 +178,9 @@ def main() -> None:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("up", help="build the app, start a private server, launch the app")
-    start.add_argument("--simulate", action="store_true", help="simulated inbox and calendar")
+    mode = start.add_mutually_exclusive_group()
+    mode.add_argument("--fresh", action="store_true", help="start with no keys or account snapshot")
+    mode.add_argument("--simulate", action="store_true", help="simulated inbox and calendar")
     start.add_argument("--no-app", action="store_true", help="start the server only")
     capture = commands.add_parser("shot", help="save a screenshot under data/tmp/dev-stack/shots")
     capture.add_argument("name")
@@ -174,7 +189,7 @@ def main() -> None:
     commands.add_parser("down", help="stop the stack and delete its data folder")
     args = parser.parse_args()
     if args.command == "up":
-        up(args.simulate, not args.no_app)
+        up(args.simulate, not args.no_app, fresh=args.fresh)
     elif args.command == "shot":
         shot(args.name, args.rect)
     elif args.command == "status":

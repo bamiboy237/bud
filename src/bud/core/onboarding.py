@@ -92,10 +92,13 @@ _KEY_SPECS: dict[str, ManagedKeySpec] = {spec.env_name: spec for spec in MANAGED
 
 
 def resolve_config_env_path(settings: Settings) -> Path:
-    """Resolve the writable env file anchored next to ``settings.data_dir``."""
-    base = settings.data_dir.expanduser().resolve().parent
+    """Resolve the writable env file in BUD_HOME or next to the data directory."""
+    bud_home = os.environ.get("BUD_HOME", "").strip()
+    base = (
+        Path(bud_home).expanduser() if bud_home else settings.data_dir.expanduser().resolve().parent
+    )
     config_env = base / "config.env"
-    if config_env.exists():
+    if config_env.is_file():
         return config_env
     dot_env = base / ".env"
     if dot_env.is_file():

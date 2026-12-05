@@ -70,6 +70,8 @@ def connection(url: str, token: str) -> httpx.Client:
     return httpx.Client(
         base_url=url,
         headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+        follow_redirects=False,
         timeout=30,
     )
 

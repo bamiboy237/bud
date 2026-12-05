@@ -53,12 +53,14 @@ def _client(data: Path) -> httpx.Client:
     return httpx.Client(
         base_url=f"http://{HOST}:{state['port']}",
         headers={"Authorization": f"Bearer {token}"},
+        trust_env=False,
+        follow_redirects=False,
         timeout=30,
     )
 
 
 def launch_server(
-    data: Path, port: int, *, simulate: bool, env: dict[str, str] | None = None
+    data: Path, port: int, *, simulate: bool, env: dict[str, str | None] | None = None
 ) -> int:
     """Run `create_app` in its own process group on `port` with its data and workspace in `data`.
 
@@ -83,16 +85,21 @@ def launch_server(
         "log_level='warning', timeout_graceful_shutdown=3)"
     )
     process = subprocess.Popen(
-        [sys.executable, "-c", code], env=env, stdout=log, stderr=log, start_new_session=True
+        [sys.executable, "-c", code],
+        env={name: value for name, value in env.items() if value is not None},
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
     )
     try:
-        for _ in range(120):
-            if process.poll() is not None:
-                sys.exit(f"Server exited; see {data / 'server.log'}")
-            with contextlib.suppress(httpx.HTTPError):
-                if httpx.get(f"http://{HOST}:{port}/runtime", timeout=2).status_code == 401:
-                    return process.pid
-            time.sleep(1)
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=2) as client:
+            for _ in range(120):
+                if process.poll() is not None:
+                    sys.exit(f"Server exited; see {data / 'server.log'}")
+                with contextlib.suppress(httpx.HTTPError):
+                    if client.get(f"http://{HOST}:{port}/runtime").status_code == 401:
+                        return process.pid
+                time.sleep(1)
         sys.exit(f"Server did not start; see {data / 'server.log'}")
     except BaseException:
         # The caller has no pid yet, so nothing else could stop this server (Ctrl-C included).

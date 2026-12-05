@@ -172,7 +172,7 @@ def grants(action: str, tool: str | None, url: str = LOCAL_URL) -> None:
     url = f"{url}/grants" + (f"/{tool}" if action == "revoke" else "")
     data: dict[str, object]
     try:
-        with httpx.Client(timeout=5) as client:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=5) as client:
             response = client.request(
                 "DELETE" if action == "revoke" else "GET", url, headers=headers
             )
