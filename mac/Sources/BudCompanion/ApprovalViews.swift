@@ -144,7 +144,7 @@ struct ApprovalDeck: View {
                     .font(Paper.Typography.captionMedium)
             }
         }
-        .buttonStyle(CardButton(kind: .secondary))
+        .buttonStyle(StoneSecondaryButtonStyle())
         .disabled(!companion.deciding.isEmpty || companion.approvingBatch || companion.link != .connected)
         .help(failed.isEmpty ? "Approve all" : "Retry failed")
     }

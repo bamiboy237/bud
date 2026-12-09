@@ -397,6 +397,15 @@ final class OnboardingWindow: NSObject, NSWindowDelegate {
         window?.close()
     }
 
+    func resize(height: CGFloat) {
+        guard let window, window.frame.height != height else { return }
+        let frame = window.frame
+        let content = NSRect(x: 0, y: 0, width: 540, height: height)
+        let size = window.frameRect(forContentRect: content).size
+        window.setFrame(NSRect(x: frame.minX, y: frame.maxY - size.height,
+                               width: size.width, height: size.height), display: true)
+    }
+
     func windowWillClose(_ notification: Notification) {
         OnboardingStore.shared.stopPolling()
     }
@@ -511,18 +520,28 @@ struct OnboardingView: View {
             : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
     }
 
+    private var contentHeight: CGFloat {
+        if store.step == .integrations || store.apiKeysExpanded { return 490 }
+        if store.status.chatgpt.connected || store.status.chatgpt.status == "waiting" { return 350 }
+        return bannerKey.isEmpty ? 195 : 270
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Rectangle().fill(Paper.hairline).frame(height: 0.5)
+            if store.step == .integrations {
+                header
+                StoneRowDivider()
+            } else {
+                Color.clear.frame(height: 22)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    banner
                     Group {
                         switch store.step {
                         case .model:
-                            ModelSetupPanel(store: store, showHero: true)
+                            ModelSetupPanel(store: store, showHero: true, onSkip: window.close) { banner }
                         case .integrations:
+                            banner
                             IntegrationKeysPanel(store: store)
                         }
                     }
@@ -536,8 +555,10 @@ struct OnboardingView: View {
             Rectangle().fill(Paper.hairline).frame(height: 0.5)
             footer
         }
-        .frame(width: 540, height: 490)
+        .frame(width: 540, height: contentHeight)
+        .onChange(of: contentHeight, initial: true) { _, height in window.resize(height: height) }
         .background(Paper.canvas)
+        .stoneAppearance()
     }
 
     private var header: some View {
@@ -613,28 +634,26 @@ struct OnboardingView: View {
     private var footer: some View {
         HStack(spacing: 10) {
             if store.step == .model {
-                Button("Skip for now") { window.close() }
-                    .buttonStyle(CardButton(kind: .quiet))
                 Spacer(minLength: 8)
                 Button("Continue") {
                     withAnimation(stepAnimation) {
                         store.go(to: .integrations)
                     }
                 }
-                .buttonStyle(CardButton(kind: store.status.hasModel ? .primary : .secondary))
+                .buttonStyle(StoneButtonStyle(kind: store.status.hasModel ? .primary : .secondary))
             } else {
                 Button("Back") {
                     withAnimation(stepAnimation) {
                         store.go(to: .model)
                     }
                 }
-                .buttonStyle(CardButton(kind: .quiet))
+                .buttonStyle(StoneQuietButtonStyle())
                 Spacer(minLength: 8)
                 Button("Done") {
                     window.close()
                     ConversationWindow.shared.show()
                 }
-                .buttonStyle(CardButton(kind: .primary))
+                .buttonStyle(StonePrimaryButtonStyle())
             }
         }
         .padding(.horizontal, 24)
@@ -646,40 +665,63 @@ struct OnboardingView: View {
 struct ModelSetupPanel: View {
     @Bindable var store: OnboardingStore
     var showHero = false
+    var onSkip: (() -> Void)? = nil
+    var statusBanner: (() -> AnyView)? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(store: OnboardingStore, showHero: Bool = false) {
+        self.store = store
+        self.showHero = showHero
+    }
+
+    init<Banner: View>(
+        store: OnboardingStore, showHero: Bool, onSkip: @escaping () -> Void,
+        @ViewBuilder statusBanner: @escaping () -> Banner
+    ) {
+        self.init(store: store, showHero: showHero)
+        self.onSkip = onSkip
+        self.statusBanner = { AnyView(statusBanner()) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            if showHero {
-                HStack(alignment: .center, spacing: 14) {
-                    BudFaceAvatar(size: 56)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Get started")
-                            .font(Paper.Typography.h1)
-                            .tracking(Paper.Typography.h1Tracking)
-                            .foregroundStyle(Paper.inkPrimary)
-                        Text("Connect ChatGPT or an API key.")
-                            .font(Paper.Typography.callout)
-                            .foregroundStyle(Paper.inkSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
+            Text(showHero ? "Connect a model" : "Models")
+                .font(showHero ? Paper.Typography.h1 : Paper.Typography.h2)
+                .foregroundStyle(Paper.inkPrimary)
+                .accessibilityAddTraits(.isHeader)
+
+            if let onSkip {
+                StoneRowDivider()
+                HStack(spacing: 8) {
+                    signInButton
+                    Button("Use an API key") {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                            store.apiKeysExpanded.toggle()
+                        }
                     }
+                    .buttonStyle(StoneSecondaryButtonStyle())
+                    .accessibilityValue(store.apiKeysExpanded ? "Expanded" : "Collapsed")
+                    Button("Skip for now", action: onSkip)
+                        .buttonStyle(StoneQuietButtonStyle())
                 }
-                .modifier(Stagger(index: 0))
+                statusBanner?()
+                if store.busyChatGPT, store.status.chatgpt.status != "waiting" {
+                    ProgressView().controlSize(.small).accessibilityLabel("Connecting ChatGPT")
+                }
+                if store.status.chatgpt.status == "waiting" || store.status.chatgpt.connected {
+                    chatGPTCard
+                }
             } else {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Models")
-                        .font(Paper.Typography.h2)
-                        .tracking(Paper.Typography.h2Tracking)
-                        .foregroundStyle(Paper.inkPrimary)
-                }
+                chatGPTCard
             }
-
-            chatGPTCard
-                .modifier(Stagger(index: showHero ? 1 : 0))
-
-            apiKeysCard
-                .modifier(Stagger(index: showHero ? 2 : 1))
+            if onSkip == nil || store.apiKeysExpanded { apiKeysCard }
         }
+    }
+
+    private var signInButton: some View {
+        Button("Sign in with ChatGPT") { Task { await store.startChatGPTLogin() } }
+            .buttonStyle(StonePrimaryButtonStyle())
+            .disabled(store.busyChatGPT || store.status.chatgpt.status == "waiting" || store.status.chatgpt.connected)
     }
 
     @ViewBuilder
@@ -713,16 +755,16 @@ struct ModelSetupPanel: View {
                 HStack(spacing: 8) {
                     if cg.status == "waiting" {
                         Button("Open sign-in page") { store.openPendingChatGPTURL() }
-                            .buttonStyle(CardButton(kind: .secondary))
+                            .buttonStyle(StoneSecondaryButtonStyle())
                             .disabled(cg.url == nil)
                         Button("Cancel") { Task { await store.cancelChatGPTLogin() } }
-                            .buttonStyle(CardButton(kind: .quiet))
+                            .buttonStyle(StoneQuietButtonStyle())
                             .disabled(store.busyChatGPT)
                         Spacer(minLength: 8)
                         ProgressView().controlSize(.small)
                     } else {
                         Button("Sign out") { Task { await store.logoutChatGPT() } }
-                            .buttonStyle(CardButton(kind: .secondary))
+                            .buttonStyle(StoneSecondaryButtonStyle())
                             .disabled(store.busyChatGPT)
                         Spacer(minLength: 8)
                         if store.busyChatGPT {
@@ -737,9 +779,7 @@ struct ModelSetupPanel: View {
             .animation(.easeOut(duration: 0.18), value: cg.status)
         } else {
             HStack(spacing: 10) {
-                Button("Sign in with ChatGPT") { Task { await store.startChatGPTLogin() } }
-                    .buttonStyle(CardButton(kind: .primary))
-                    .disabled(store.busyChatGPT)
+                signInButton
                 if store.busyChatGPT {
                     ProgressView().controlSize(.small)
                 }
@@ -757,31 +797,34 @@ struct ModelSetupPanel: View {
             : .opacity.combined(with: .scale(scale: 0.985, anchor: .top))
 
         return VStack(spacing: 0) {
-            Button {
-                withAnimation(toggleAnimation) {
-                    store.apiKeysExpanded.toggle()
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Paper.inkMuted)
-                        .rotationEffect(.degrees(store.apiKeysExpanded ? 90 : 0))
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.apiKeysExpanded)
-                        .frame(width: 12)
-                    Text("Use an API key")
-                        .font(Paper.Typography.label)
-                        .foregroundStyle(Paper.inkPrimary)
-                    Spacer(minLength: 8)
-                    if configuredCount > 0 {
-                        SetupPill(text: "\(configuredCount) set", active: true)
+            if onSkip == nil {
+                Button {
+                    withAnimation(toggleAnimation) {
+                        store.apiKeysExpanded.toggle()
                     }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Paper.inkMuted)
+                            .rotationEffect(.degrees(store.apiKeysExpanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.apiKeysExpanded)
+                            .frame(width: 12)
+                        Text("Use an API key")
+                            .font(Paper.Typography.label)
+                            .foregroundStyle(Paper.inkPrimary)
+                        Spacer(minLength: 8)
+                        if configuredCount > 0 {
+                            SetupPill(text: "\(configuredCount) set", active: true)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(PaperHit(shape: Rectangle(), fill: .clear))
+
             }
-            .buttonStyle(PaperHit(shape: Rectangle(), fill: .clear))
 
             if store.apiKeysExpanded {
                 Rectangle().fill(Paper.hairline).frame(height: 0.5)
@@ -898,12 +941,12 @@ private struct KeyRowView: View {
                 }
 
                 Button("Save") { Task { await store.saveKey(key.envName) } }
-                    .buttonStyle(CardButton(kind: hasDraft ? .primary : .secondary))
+                    .buttonStyle(StoneButtonStyle(kind: hasDraft ? .primary : .secondary))
                     .disabled(!hasDraft || busy)
 
                 if key.configured {
                     Button("Remove") { Task { await store.removeKey(key.envName) } }
-                        .buttonStyle(CardButton(kind: .quiet))
+                        .buttonStyle(StoneQuietButtonStyle())
                         .disabled(busy)
                 }
             }

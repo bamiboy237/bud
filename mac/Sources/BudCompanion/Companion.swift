@@ -367,12 +367,18 @@ final class Companion {
         self.session = session
     }
 
+    func sendAuthenticatedData(
+        _ method: String, _ path: String, body: Data? = nil, queryItems: [URLQueryItem] = []
+    ) async throws -> Data {
+        let active = try connection ?? BudConnection(settings: BudSettings.load())
+        return try await active.requestData(method, path, body: body, queryItems: queryItems)
+    }
+
     func sendOnboardingRequest(
         _ method: String, _ path: String, json: [String: Any]? = nil
     ) async throws -> [String: Any] {
         let active = try connection ?? BudConnection(settings: BudSettings.load())
-        let req = active.request(method, path, json: json)
-        return try await active.send(req)
+        return try await active.send(active.request(method, path, json: json))
     }
     @ObservationIgnored private var blocks: [(id: String, text: String)] = []
     /// Model requests already streamed. A second text.reset for one means bud is replaying that

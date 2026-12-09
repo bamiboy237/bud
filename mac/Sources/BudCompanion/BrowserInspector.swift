@@ -103,7 +103,7 @@ struct BrowserInspector: View {
                         } else if !state.sending {
                             Text("Finish private input in the browser before resuming.")
                             Button("Resume Bud") { Task { await send("resume") } }
-                                .buttonStyle(CardButton(kind: .primary))
+                                .buttonStyle(StonePrimaryButtonStyle())
                         }
                     }
                 } else if state.sending {
@@ -137,7 +137,7 @@ struct BrowserInspector: View {
                             let tab = state.focus.selected
                             Task { await send("takeover", body: ["tab": tab]) }
                         }
-                        .buttonStyle(CardButton(kind: .secondary))
+                        .buttonStyle(StoneSecondaryButtonStyle())
                         .disabled(state.sending || state.focus.selected.isEmpty)
                         .opacity(state.sending ? 0.55 : 1)
                         if let screenshot = state.screenshot {

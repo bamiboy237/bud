@@ -228,6 +228,17 @@ struct BudConnection: Sendable {
         try await checkedData(request("GET", path, queryItems: queryItems))
     }
 
+    func requestData(
+        _ method: String, _ path: String, body: Data? = nil, queryItems: [URLQueryItem] = []
+    ) async throws -> Data {
+        var req = request(method, path, queryItems: queryItems)
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
+        return try await checkedData(req)
+    }
+
     func postMessage(
         _ text: String, id: String, session: String, attachments: [DraftAttachment]
     ) async throws {

@@ -87,7 +87,7 @@ struct DesktopHandoffPicker: View {
                     Button(state.useBrowser ? "Queue browser delivery" : "Queue verification") {
                         Task { await dispatch() }
                     }
-                    .buttonStyle(CardButton(kind: .primary))
+                    .buttonStyle(StonePrimaryButtonStyle())
                     .disabled(!canDispatch)
                     .opacity(canDispatch ? 1 : 0.45)
                 }

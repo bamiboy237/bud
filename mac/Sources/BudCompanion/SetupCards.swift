@@ -129,7 +129,7 @@ struct SetupCard: View {
 
             HStack(spacing: 8) {
                 Button("Cancel") { companion.cancelSetup(setup) }
-                    .buttonStyle(CardButton(kind: .quiet))
+                    .buttonStyle(StoneQuietButtonStyle())
                     .accessibilityLabel("Cancel \(setup.label) setup")
                     .disabled(busy)
                 Spacer(minLength: 8)
@@ -138,7 +138,7 @@ struct SetupCard: View {
                 }
                 if setup.kind == "url" {
                     Button("Connect") { companion.connectSetup(setup) }
-                        .buttonStyle(CardButton(kind: .primary))
+                        .buttonStyle(StonePrimaryButtonStyle())
                         .accessibilityLabel("Connect \(setup.label)")
                         .disabled(busy)
                         .opacity(busy ? 0.55 : 1)
@@ -166,12 +166,12 @@ struct SetupCard: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Button("Cancel") { companion.cancelSetup(setup) }
-                    .buttonStyle(CardButton(kind: .quiet))
+                    .buttonStyle(StoneQuietButtonStyle())
                     .accessibilityLabel("Cancel \(setup.label) setup")
                     .disabled(busy)
                 if setup.kind == "url" {
                     Button("Connect") { companion.connectSetup(setup) }
-                        .buttonStyle(CardButton(kind: .primary))
+                        .buttonStyle(StonePrimaryButtonStyle())
                         .accessibilityLabel("Connect \(setup.label)")
                         .disabled(busy)
                         .opacity(busy ? 0.55 : 1)

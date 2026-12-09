@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 @main
@@ -16,7 +17,17 @@ struct BudCompanionApp: App {
                 Image(systemName: "pawprint")
             }
         }
-        Settings { SettingsView() }
+        Settings {
+            StoneSettingsScreen(companion: .shared, store: .shared, onboarding: .shared,
+                                onTogglePet: delegate.togglePet, petVisible: delegate.petVisible)
+                .stoneAppearance()
+        }
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { ConversationWindow.shared.show(section: .settings) }
+                    .keyboardShortcut(",")
+            }
+        }
     }
 }
 
@@ -31,6 +42,10 @@ private struct MenuContent: View {
             Button("Set Up…") { OnboardingWindow.shared.show() }
         }
         Divider()
+        Button("Open Bud") { ConversationWindow.shared.show(section: .home) }
+        Button("Home") { ConversationWindow.shared.show(section: .home) }
+        Button("Chat") { ConversationWindow.shared.show(section: .chat) }
+        Button("Routines") { ConversationWindow.shared.show(section: .routines) }
         Button("Ask…") { delegate.ask() }
             .keyboardShortcut("k")
         Button(delegate.petVisible ? "Hide pet" : "Show pet") { delegate.togglePet() }
@@ -50,7 +65,8 @@ private struct MenuContent: View {
         if !AppUpdater.isDevBuild() {
             updates
         }
-        SettingsLink { Text("Settings…") }
+        Button("Settings…") { ConversationWindow.shared.show(section: .settings) }
+            .keyboardShortcut(",")
         Divider()
         Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
@@ -116,16 +132,19 @@ private struct MenuContent: View {
 @MainActor @Observable
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: PetPanel?
-    var petVisible = true
+    static weak var shared: AppDelegate?
+    var petVisible: Bool { AppearanceSettings.shared.showPet }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
         Fonts.register()
         let companion = Companion.shared
         let panel = PetPanel(root: PetView(companion: companion) { [weak self] in self?.focusPanel() }) {
             companion.anchor = $0
         }
-        panel.orderFrontRegardless()
         self.panel = panel
+        applyPetVisibility()
+        observePetVisibility()
         BundledBrowse.install(isDev: AppUpdater.isDevBuild())
         companion.start()
         Voice.shared.start { [weak self] in self?.ask() }
@@ -137,18 +156,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func ask() {
-        // With the window open, that's where you type.
-        if Companion.shared.windowOpen {
-            ConversationWindow.shared.show()
+        if Companion.shared.windowOpen || !petVisible {
+            ConversationWindow.shared.show(section: .chat)
             return
         }
-        if !petVisible { togglePet() }
         Companion.shared.write(.ask)
         focusPanel()
     }
 
     func togglePet() {
-        petVisible.toggle()
+        AppearanceSettings.shared.showPet.toggle()
+        applyPetVisibility()
+    }
+
+    private func observePetVisibility() {
+        withObservationTracking {
+            _ = petVisible
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.applyPetVisibility()
+                self?.observePetVisibility()
+            }
+        }
+    }
+
+    private func applyPetVisibility() {
         if petVisible { panel?.orderFrontRegardless() } else { panel?.orderOut(nil) }
     }
 

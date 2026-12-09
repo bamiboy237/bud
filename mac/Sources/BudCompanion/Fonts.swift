@@ -101,6 +101,13 @@ enum Fonts {
         weight: CGFloat = OpticalWeight.regular,
         tabularDigits: Bool = false
     ) -> Font {
+        let choice = AppearanceSettings.activeFontFamily
+        if choice != .inter {
+            let font = Font.system(
+                size: size, weight: swiftUIWeight(for: weight),
+                design: choice == .editorial ? .serif : .default)
+            return tabularDigits ? font.monospacedDigit() : font
+        }
         _ = register()
         if NSFont(name: interPostScriptName, size: size) != nil {
             let resolved = sansNSFont(size: size, weight: weight, tabularDigits: tabularDigits)
@@ -149,6 +156,10 @@ enum Fonts {
     /// Editorial serif wordmark ("bud").
     static func wordmark(size: CGFloat = 13) -> Font {
         .system(size: size, weight: .semibold, design: .serif)
+    }
+
+    static func greetingSerif(size: CGFloat = 31) -> Font {
+        .system(size: size, weight: .bold, design: .serif)
     }
 
     private static var tabularLiningFeatures: [[NSFontDescriptor.FeatureKey: Int]] {

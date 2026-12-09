@@ -33,6 +33,7 @@ struct PetView: View {
         .frame(width: PetPanel.size.width, height: PetPanel.size.height, alignment: corner)
         .animation(companion.bubbleOpen ? appear : leave, value: companion.bubbleOpen)
         .animation(leave, value: companion.status)
+        .stoneAppearance()
     }
 
     private var corner: Alignment {
@@ -225,6 +226,7 @@ private struct PetButton: View {
 struct ChildPupView: View {
     static let defaultSize = CGSize(width: 44, height: 48)
 
+    let taskID: Int
     let move: PetMove
     let title: String
     let statusText: String
@@ -233,6 +235,7 @@ struct ChildPupView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(task: RunningTask, size: CGSize = defaultSize) {
+        self.taskID = task.id
         self.move = task.move
         self.title = task.title
         self.statusText = task.status
@@ -242,7 +245,8 @@ struct ChildPupView: View {
 
     var body: some View {
         Button {
-            ConversationWindow.shared.show()
+            ConversationWindow.shared.show(section: .chat)
+            RedesignStore.shared.openInspector(.activity(String(taskID)))
         } label: {
             if let sprite = PetSprite.named("pup") ?? PetSprite.named("dog") {
                 pupImage(sprite)
@@ -418,7 +422,7 @@ struct UnsentSpeech: View {
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button(companion.speechDestination == .ask ? "Send" : "Add to draft") { companion.resendSpeech() }
-                .buttonStyle(CardButton(kind: .secondary))
+                .buttonStyle(StoneSecondaryButtonStyle())
             Button { companion.dropSpeech() } label: {
                 Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
             }
@@ -440,7 +444,7 @@ struct UnsentMessage: View {
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Retry") { companion.retryHeldMessage() }
-                    .buttonStyle(CardButton(kind: .secondary))
+                    .buttonStyle(StoneSecondaryButtonStyle())
                 Button { companion.dropHeldMessage() } label: {
                     Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
                 }
@@ -477,15 +481,15 @@ struct RecoveryBar: View {
                 HStack(spacing: 8) {
                     if companion.connectionProblem != nil {
                         Button("Reconnect") { companion.start() }
-                            .buttonStyle(CardButton(kind: .secondary))
+                            .buttonStyle(StoneSecondaryButtonStyle())
                     } else if companion.queuePaused {
                         Button("Resume") { companion.resumeQueue() }
-                            .buttonStyle(CardButton(kind: .secondary))
+                            .buttonStyle(StoneSecondaryButtonStyle())
                     }
                     if let kind = companion.recoveryKind,
                        ["auth", "model_unavailable", "missing_key", "permission"].contains(kind) {
                         SettingsLink { Text("Open Settings") }
-                            .buttonStyle(CardButton(kind: .quiet))
+                            .buttonStyle(StoneQuietButtonStyle())
                     }
                 }
             }
@@ -980,10 +984,10 @@ struct ApprovalCard: View {
     private var windowFooter: some View {
         HStack(spacing: 8) {
             Button("Deny") { onDecide(false) }
-                .buttonStyle(CardButton(kind: .secondary))
+                .buttonStyle(StoneSecondaryButtonStyle())
             if !Approval.yesOrNo.contains(approval.tool) {
                 Button("Change…") { companion.write(.revise(approval.id)) }
-                    .buttonStyle(CardButton(kind: .quiet))
+                    .buttonStyle(StoneQuietButtonStyle())
                     .help("Suggest a change")
             }
             Spacer(minLength: 4)
@@ -991,7 +995,7 @@ struct ApprovalCard: View {
             Button(companion.approvalFailures[approval.id] == nil ? approval.verb : "Retry") {
                 onDecide(true)
             }
-            .buttonStyle(CardButton(kind: .primary))
+            .buttonStyle(StonePrimaryButtonStyle())
         }
     }
 
@@ -1077,7 +1081,7 @@ struct ApprovalCard: View {
                 // Turning the browser on or opening Chrome has nothing to change: yes or no.
                 if !Approval.yesOrNo.contains(approval.tool) {
                     Button("Change…") { companion.write(.revise(approval.id)) }
-                        .buttonStyle(CardButton(kind: .quiet))
+                        .buttonStyle(StoneQuietButtonStyle())
                         .help("Suggest a change")
                 }
                 Spacer(minLength: 0)
@@ -1087,21 +1091,21 @@ struct ApprovalCard: View {
                 Button { onDecide(false) } label: {
                     Text("Deny").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(CardButton(kind: .secondary))
+                .buttonStyle(StoneSecondaryButtonStyle())
                 Button {
                     onDecide(true)
                 } label: {
                     Text(companion.approvalFailures[approval.id] == nil ? approval.verb : "Retry")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(CardButton(kind: .primary))
+                .buttonStyle(StonePrimaryButtonStyle())
             }
         }
     }
 
     private var alwaysAllow: some View {
         Button("Always allow") { companion.alwaysAllow(approval) }
-            .buttonStyle(CardButton(kind: .quiet))
+            .buttonStyle(StoneQuietButtonStyle())
             .help(approval.alwaysAllowHelp)
             .accessibilityLabel("Always allow")
             .accessibilityHint(approval.alwaysAllowHelp)
@@ -1181,54 +1185,6 @@ struct IconButton: ButtonStyle {
     }
 }
 
-struct CardButton: ButtonStyle {
-    enum Kind { case primary, secondary, quiet }
-    let kind: Kind
-
-    func makeBody(configuration: Configuration) -> some View {
-        Face(configuration: configuration, kind: kind)
-    }
-
-    private struct Face: View {
-        let configuration: Configuration
-        let kind: Kind
-        @StateObject private var hover = Flag()
-        @Environment(\.isEnabled) private var enabled
-
-        var body: some View {
-            let shape = RoundedRectangle(cornerRadius: Paper.radiusSM, style: .continuous)
-            configuration.label
-                .font(Paper.Typography.label)
-                .foregroundStyle(ink)
-                .padding(.horizontal, kind == .quiet ? 6 : 12)
-                .frame(height: 26)
-                .background {
-                    switch kind {
-                    case .primary: shape.fill(Paper.inkPrimary.opacity(highlighted ? 0.88 : 1))
-                    case .secondary:
-                        shape.fill(highlighted ? Paper.fillHover : Paper.fillSubtle)
-                            .overlay(shape.strokeBorder(Paper.borderSubtle, lineWidth: 0.5))
-                    case .quiet: shape.fill(highlighted ? Paper.fillHover : .clear)
-                    }
-                }
-                .contentShape(shape)
-                .modifier(PaperPress(pressed: enabled && configuration.isPressed))
-                .pointerStyle(enabled ? .link : .default)
-                .onHover { hover.on = $0 }
-        }
-
-        private var highlighted: Bool { enabled && hover.on }
-
-        private var ink: AnyShapeStyle {
-            switch kind {
-            case .primary: AnyShapeStyle(Paper.canvas)
-            case .secondary: AnyShapeStyle(Paper.inkPrimary)
-            case .quiet: highlighted ? AnyShapeStyle(Paper.inkPrimary) : AnyShapeStyle(Paper.inkSecondary)
-            }
-        }
-    }
-}
-
 /// One option of a question: a full-width row, so the whole line is the target. On hover the
 /// row darkens and its arrow nudges forward, pointing at what a click will do.
 struct ChoiceRow: ButtonStyle {
@@ -1280,24 +1236,6 @@ struct RowSymbol: View {
             .font(.system(size: 10, weight: .semibold))
             .foregroundStyle(hovered ? Paper.inkSecondary : Paper.inkMuted)
             .offset(x: hovered ? 2 : 0)
-    }
-}
-
-/// Items of a set arriving one after another, 40 ms apart: read as a list, not a block.
-struct Stagger: ViewModifier {
-    let index: Int
-    @StateObject private var shown = Flag()
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func body(content: Content) -> some View {
-        content
-            .opacity(shown.on ? 1 : 0)
-            .offset(y: shown.on || reduceMotion ? 0 : 4)
-            .onAppear {
-                withAnimation(.spring(duration: 0.3, bounce: 0).delay(0.06 + Double(index) * 0.04)) {
-                    shown.on = true
-                }
-            }
     }
 }
 
@@ -1498,239 +1436,6 @@ private struct InputField: View {
 }
 
 // MARK: Settings
-
-/// Shared editable settings for builds that use the Command Line Tools alone.
-@MainActor @Observable
-final class SettingsDraft {
-    static let shared = SettingsDraft()
-    var settings = BudSettings.load()
-    var savedFeedback: String? = nil
-}
-
-@MainActor @Observable
-final class SettingsTabState {
-    static let shared = SettingsTabState()
-
-    enum Tab: String, CaseIterable, Identifiable {
-        case models = "Models"
-        case integrations = "Integrations"
-        case connection = "Connection"
-
-        var id: String { rawValue }
-
-        var symbol: String {
-            switch self {
-            case .models: "sparkles"
-            case .integrations: "key"
-            case .connection: "link"
-            }
-        }
-    }
-
-    var selected: Tab = .models
-}
-
-/// Settings: model sign-in, optional integration keys, and server connection details.
-struct SettingsView: View {
-    @Bindable var tab = SettingsTabState.shared
-    @Bindable var store = OnboardingStore.shared
-    @Bindable var draft = SettingsDraft.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var contentTransitionAnimation: Animation {
-        reduceMotion ? .easeOut(duration: 0.14) : .easeOut(duration: 0.18)
-    }
-
-    private var bannerKey: String {
-        store.error ?? store.feedback ?? draft.savedFeedback ?? ""
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            PaperSegmentedTabs(selected: $tab.selected)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 12)
-
-            Rectangle().fill(Paper.hairline).frame(height: 0.5)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    settingsBanner
-                    Group {
-                        switch tab.selected {
-                        case .models:
-                            ModelSetupPanel(store: store)
-                        case .integrations:
-                            IntegrationKeysPanel(store: store)
-                        case .connection:
-                            PaperConnectionPanel(draft: draft)
-                        }
-                    }
-                    .id(tab.selected)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.99)))
-                }
-                .padding(20)
-            }
-            .animation(contentTransitionAnimation, value: tab.selected)
-            .animation(.easeOut(duration: 0.18), value: bannerKey)
-        }
-        .frame(width: 540, height: 520)
-        .background(Paper.canvas)
-        .onAppear {
-            draft.settings = BudSettings.load()
-            draft.savedFeedback = nil
-            Task { await store.refresh() }
-        }
-    }
-
-    @ViewBuilder
-    private var settingsBanner: some View {
-        if tab.selected == .connection {
-            if let ok = draft.savedFeedback, !ok.isEmpty {
-                StatusStrip(text: ok, isError: false) { draft.savedFeedback = nil }
-            }
-        } else if let err = store.error, !err.isEmpty {
-            StatusStrip(text: err, isError: true) { store.clearBanner() }
-        } else if let ok = store.feedback, !ok.isEmpty {
-            StatusStrip(text: ok, isError: false) { store.clearBanner() }
-        }
-    }
-}
-
-private struct PaperSegmentedTabs: View {
-    @Binding var selected: SettingsTabState.Tab
-    @Namespace private var tabNamespace
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: Paper.radiusMD, style: .continuous)
-        HStack(spacing: 3) {
-            ForEach(SettingsTabState.Tab.allCases) { item in
-                TabButton(
-                    item: item,
-                    active: selected == item,
-                    namespace: tabNamespace
-                ) {
-                    withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0)) {
-                        selected = item
-                    }
-                }
-            }
-        }
-        .padding(3)
-        .background(Paper.recessed, in: trackShape)
-        .overlay(trackShape.strokeBorder(Paper.hairline, lineWidth: 0.5))
-    }
-
-    private struct TabButton: View {
-        let item: SettingsTabState.Tab
-        let active: Bool
-        let namespace: Namespace.ID
-        let action: () -> Void
-        @StateObject private var hover = Flag()
-        @Environment(\.colorScheme) private var scheme
-
-        var body: some View {
-            let pillShape = RoundedRectangle(cornerRadius: Paper.radiusSM, style: .continuous)
-            Button(action: action) {
-                HStack(spacing: 5) {
-                    Image(systemName: item.symbol)
-                        .font(.system(size: 11, weight: .medium))
-                    Text(item.rawValue)
-                        .font(Paper.Typography.label)
-                }
-                .foregroundStyle(active ? Paper.inkPrimary : (hover.on ? Paper.inkPrimary : Paper.inkSecondary))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background {
-                    if active {
-                        pillShape
-                            .fill(Paper.elevated)
-                            .overlay(pillShape.strokeBorder(Paper.borderSubtle, lineWidth: 0.5))
-                            .shadow(
-                                color: .black.opacity(scheme == .dark ? 0.26 : 0.06),
-                                radius: 2,
-                                y: 1
-                            )
-                            .matchedGeometryEffect(id: "settings-tab", in: namespace)
-                    } else if hover.on {
-                        pillShape.fill(Paper.fillSubtle)
-                    }
-                }
-                .contentShape(pillShape)
-            }
-            .buttonStyle(TabPressStyle())
-            .pointerStyle(.link)
-            .onHover { hover.on = $0 }
-        }
-    }
-
-    private struct TabPressStyle: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label.modifier(PaperPress(pressed: configuration.isPressed))
-        }
-    }
-}
-
-private struct PaperConnectionPanel: View {
-    @Bindable var draft: SettingsDraft
-    @FocusState private var urlFocused: Bool
-    @FocusState private var folderFocused: Bool
-
-    var body: some View {
-        let cardShape = RoundedRectangle(cornerRadius: Paper.radiusLG, style: .continuous)
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Connection")
-                    .font(Paper.Typography.h2)
-                    .tracking(Paper.Typography.h2Tracking)
-                    .foregroundStyle(Paper.inkPrimary)
-                Text("Server address and data folder.")
-                    .font(Paper.Typography.callout)
-                    .foregroundStyle(Paper.inkSecondary)
-            }
-
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Server URL")
-                        .font(Paper.Typography.label)
-                        .foregroundStyle(Paper.inkPrimary)
-                    PaperFieldBox(focused: urlFocused) {
-                        TextField("http://127.0.0.1:8420", text: $draft.settings.url)
-                            .focused($urlFocused)
-                    }
-                }
-                .padding(14)
-
-                Rectangle().fill(Paper.hairline).frame(height: 0.5)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Data folder")
-                        .font(Paper.Typography.label)
-                        .foregroundStyle(Paper.inkPrimary)
-                    PaperFieldBox(focused: folderFocused) {
-                        TextField("/path/to/bud", text: $draft.settings.home)
-                            .focused($folderFocused)
-                    }
-                }
-                .padding(14)
-            }
-            .surface(cardShape, lift: 1, fill: Paper.elevated, border: Paper.borderStrong, borderWidth: 0.5)
-
-            HStack(spacing: 10) {
-                Button("Setup…") { OnboardingWindow.shared.show() }
-                    .buttonStyle(CardButton(kind: .secondary))
-                Spacer(minLength: 8)
-                Button("Save and reconnect") {
-                    draft.settings.save()
-                    draft.savedFeedback = "Saved. Reconnecting…"
-                    Companion.shared.start()
-                }
-                .buttonStyle(CardButton(kind: .primary))
-            }
-        }
-    }
-}
 
 /// Opens a finished job's saved report in the app the owner uses for that file type.
 struct OpenReport: View {

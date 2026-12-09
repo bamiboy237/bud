@@ -13,27 +13,27 @@ final class ConversationWindow: NSObject, NSWindowDelegate {
     static let shared = ConversationWindow()
 
     @ObservationIgnored private var window: NSWindow?
-    private(set) var pinned = UserDefaults.standard.bool(forKey: "windowPinned")
 
-    func show() {
+    var windowOpen: Bool { Companion.shared.windowOpen }
+
+    func toggle() {
+        if windowOpen { window?.close() } else { show() }
+    }
+
+    func show(section: AppSection) {
+        RedesignStore.shared.activeSection = section
+        present()
+    }
+
+    func show() { show(section: .chat) }
+
+    private func present() {
         let window = self.window ?? make()
         self.window = window
         Companion.shared.windowOpen = true
         // bud has no Dock icon, so it has to bring itself forward for the window to take typing.
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
-    }
-
-    /// Back to the small bubble beside the pet, which shows the latest reply.
-    func collapse() {
-        window?.close()
-        Companion.shared.bubbleOpen = true
-    }
-
-    func togglePin() {
-        pinned.toggle()
-        UserDefaults.standard.set(pinned, forKey: "windowPinned")
-        window?.level = pinned ? .floating : .normal
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -45,7 +45,7 @@ final class ConversationWindow: NSObject, NSWindowDelegate {
 
     private func make() -> NSWindow {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 640),
+            contentRect: NSRect(x: 0, y: 0, width: 1120, height: 780),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "bud"
@@ -54,13 +54,244 @@ final class ConversationWindow: NSObject, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.isReleasedWhenClosed = false
         window.backgroundColor = NSColor(Paper.canvas)
-        window.minSize = NSSize(width: 380, height: 420)
-        window.level = pinned ? .floating : .normal
+        window.minSize = NSSize(width: 420, height: 520)
         window.delegate = self
-        window.contentView = NSHostingView(rootView: ConversationView(companion: Companion.shared, window: self))
-        if !window.setFrameUsingName("BudConversation") { window.center() }
-        window.setFrameAutosaveName("BudConversation")
+        window.contentView = NSHostingView(rootView: StoneMainWindow(companion: Companion.shared, window: self).stoneAppearance())
+        if !window.setFrameUsingName("BudStoneMainWindow") { window.center() }
+        window.setFrameAutosaveName("BudStoneMainWindow")
         return window
+    }
+}
+
+private struct StoneMainWindow: View {
+    let companion: Companion
+    let window: ConversationWindow
+    let store = RedesignStore.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Spacer()
+                Button {
+                    store.openInspector(store.inspector == .calendar ? .none : .calendar,
+                                        reduceMotion: reduceMotion)
+                } label: {
+                    Image(systemName: "calendar")
+                        .foregroundStyle(store.inspector == .calendar ? Paper.accent : Paper.inkSecondary)
+                }
+                .buttonStyle(IconButton(size: 28))
+                .accessibilityLabel("Toggle calendar")
+                .help("Calendar")
+            }
+            .padding(.trailing, 12)
+            .frame(height: 38)
+            GeometryReader { geometry in
+                HStack(spacing: 0) {
+                    StoneRail(store: store, activityID: companion.activeTasks.first.map { String($0.id) },
+                              showsBrowser: store.inspector == .browser || companion.inspector?.target == .browser)
+                    section
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background { DitherBackdrop().allowsHitTesting(false) }
+                    if geometry.size.width >= 680, store.inspector != .none {
+                        dock
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .overlay(alignment: .trailing) {
+                    if geometry.size.width < 680, store.inspector != .none {
+                        dock
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                }
+                .clipped()
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: store.inspector != .none)
+            }
+        }
+        .ignoresSafeArea(.container, edges: .top)
+        .foregroundStyle(Paper.inkPrimary)
+        .background(Paper.canvas.ignoresSafeArea())
+        .onChange(of: companion.inspector?.target, initial: true) { old, new in
+            if let new {
+                store.openInspector(route(new), reduceMotion: reduceMotion)
+            } else if let old, store.inspector == route(old) {
+                closeInspector()
+            }
+        }
+        .onChange(of: store.inspector) { _, selection in
+            if let current = companion.inspector, route(current.target) == selection { return }
+            switch selection {
+            case .browser:
+                companion.openBrowserView()
+            case .routine(let id):
+                companion.openRoutines(id.isEmpty ? nil : id)
+            default:
+                companion.closeInspector()
+            }
+            if (selection == .browser || isRoutine(selection)), companion.inspector == nil {
+                store.closeInspector(reduceMotion: reduceMotion)
+            }
+        }
+    }
+
+    private func isRoutine(_ selection: DockedInspector) -> Bool {
+        if case .routine = selection { return true }
+        return false
+    }
+
+    @ViewBuilder private var section: some View {
+        switch store.activeSection {
+        case .home:
+            HomeView(companion: companion, store: store, onSendPrompt: sendPromptFromHome)
+        case .chat:
+            ConversationView(companion: companion, window: window)
+        case .routines:
+            RoutinesScreen(companion: companion, store: store)
+        case .settings:
+            StoneSettingsScreen(companion: companion, store: store, onboarding: .shared,
+                                onTogglePet: AppDelegate.shared?.togglePet,
+                                petVisible: AppearanceSettings.shared.showPet)
+        }
+    }
+
+    private func sendPromptFromHome(_ prompt: String, chips: [ComposerChip]) {
+        store.activeSection = .chat
+        companion.write(.ask)
+        companion.replyingTo = nil
+        let message = ([prompt] + chips.map(\.text)).filter { !$0.isEmpty }.joined(separator: "\n")
+        companion.send(spoken: message)
+    }
+
+    private func route(_ target: InspectorSelection.Target) -> DockedInspector {
+        switch target {
+        case .attachment(_, let id): .attachment(id)
+        case .browser: .browser
+        case .routine(_, let id, _): .routine(id ?? "")
+        case .source(let source): .citation(String(describing: source))
+        case .delivery(_, let job): .activity(job)
+        }
+    }
+
+    private func closeInspector() {
+        store.closeInspector(reduceMotion: reduceMotion)
+        companion.closeInspector()
+    }
+
+    private var dock: some View {
+        inspectorContent
+            .frame(width: 360)
+            .frame(maxHeight: .infinity)
+            .background(Paper.canvas)
+            .overlay(alignment: .leading) { Paper.hairline.frame(width: 1) }
+    }
+
+    @ViewBuilder private var inspectorContent: some View {
+        switch store.inspector {
+        case .calendar: CalendarDrawerView(store: store)
+        case .aboutYou: AboutYouDrawerView(store: store)
+        default:
+            if let selection = companion.inspector, route(selection.target) == store.inspector {
+                switch selection {
+                case .attachment(let value):
+                    AttachmentInspector(selection: value, close: closeInspector).id(value.id)
+                case .routine(let value):
+                    RoutineInspector(selection: value, close: closeInspector).id(value.id)
+                case .browser(let value):
+                    BrowserInspector(selection: value, close: closeInspector).id(value.id)
+                case .delivery(let value):
+                    DesktopDeliveryInspector(selection: value, close: closeInspector).id(value.id)
+                case .source(let panel, let request):
+                    SourcePanelView(panel: panel, companion: companion).id(request)
+                }
+            } else if case .activity(let id) = store.inspector {
+                activity(id)
+            }
+        }
+    }
+
+    private func activity(_ id: String) -> some View {
+        StoneActivityInspector(companion: companion, taskID: id, close: closeInspector)
+            .id(id)
+    }
+}
+
+private struct TaskInspectorPayload: Decodable {
+    struct Brief: Decodable { let goal: String }
+    struct TaskInfo: Decodable {
+        let title: String
+        let status: String
+        let result: String?
+    }
+
+    let brief: Brief
+    let task: TaskInfo
+}
+
+@MainActor
+private final class TaskInspectorState: ObservableObject {
+    @Published var payload: TaskInspectorPayload?
+    @Published var failed = false
+}
+
+private struct StoneActivityInspector: View {
+    let companion: Companion
+    let taskID: String
+    let close: () -> Void
+    @StateObject private var state = TaskInspectorState()
+
+    private var liveTask: RunningTask? {
+        companion.activeTasks.first { String($0.id) == taskID }
+    }
+
+    var body: some View {
+        StoneDockedInspectorShell(title: state.payload?.task.title ?? liveTask?.title ?? "Activity",
+                                  onClose: close) {
+            VStack(alignment: .leading, spacing: 16) {
+                if let payload = state.payload {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Bud’s brief").font(Paper.Typography.label)
+                        MarkdownView(payload.brief.goal, rich: true)
+                    }
+                    .foregroundStyle(Paper.inkSecondary)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) { Paper.hairline.frame(width: 2) }
+                    if let result = payload.task.result, !result.isEmpty {
+                        Text("Sub-agent").font(Paper.Typography.label)
+                        MarkdownView(result, rich: true)
+                    }
+                } else if state.failed {
+                    Text("Couldn’t load task details.").foregroundStyle(Paper.inkSecondary)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .textSelection(.enabled)
+            .padding(16)
+        } status: {
+            if let status = liveTask?.status ?? state.payload?.task.status {
+                StoneRowDivider()
+                Label(status.capitalized, systemImage: "waveform")
+                    .font(Paper.Typography.caption)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+        }
+        .task(id: liveTask?.status) {
+            let session = companion.diagnosticsSnapshot().sessionID
+            guard !session.isEmpty, let id = Int(taskID) else {
+                state.failed = true
+                return
+            }
+            do {
+                let data = try await companion.sendAuthenticatedData(
+                    "GET", "sessions/\(session)/tasks/\(id)")
+                guard !Task.isCancelled else { return }
+                state.payload = try JSONDecoder().decode(TaskInspectorPayload.self, from: data)
+                state.failed = false
+            } catch {
+                if !Task.isCancelled { state.failed = true }
+            }
+        }
     }
 }
 
@@ -79,6 +310,7 @@ private enum Rhythm {
 }
 
 private final class ScrollState: ObservableObject {
+    @Published var visibleTurns: [UUID] = []
     @Published private(set) var machine = ScrollFollowMachine()
 
     var atBottom: Bool { machine.atBottom }
@@ -93,6 +325,10 @@ private final class ScrollState: ObservableObject {
     func jumpToBottom() {
         machine.reduce(.jumpToBottom(now: .now))
     }
+}
+
+private final class ChatComposerState: ObservableObject {
+    @Published var chips: [ComposerChip] = []
 }
 
 private struct ConversationView: View {
@@ -127,7 +363,7 @@ private struct ConversationView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         if !companion.turns.isEmpty || !companion.shown.isEmpty || companion.running {
-                            SessionDateDivider(label: "Today")
+                            SessionDateDivider(label: "Conversation")
                                 .padding(.bottom, 20)
                         }
                         ForEach(Array(companion.turns.enumerated()), id: \.element.id) { index, turn in
@@ -138,6 +374,7 @@ private struct ConversationView: View {
                             .padding(.top, companion.turns.isEmpty ? 0 : Rhythm.answer)
                         Color.clear.frame(height: 1).id("end")
                     }
+                    .scrollTargetLayout()
                     .frame(maxWidth: column, alignment: .leading)
                     .padding(.horizontal, 32)
                     .padding(.top, 20)
@@ -146,6 +383,12 @@ private struct ConversationView: View {
                 }
                 // Opens at the latest message, and stays there as a reply streams in, unless
                 // you've scrolled up to read something earlier.
+                .onScrollTargetVisibilityChange(idType: UUID.self, threshold: 0.2) {
+                    scroll.visibleTurns = $0
+                }
+                .overlay(alignment: .leading) {
+                    minimap(proxy)
+                }
                 .defaultScrollAnchor(.bottom)
                 .defaultScrollAnchor(.bottom, for: .sizeChanges)
                 .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -201,7 +444,7 @@ private struct ConversationView: View {
                     }
                 }
             }
-            field
+            stoneField
         }
         .contentShape(Rectangle())
         .dropAttachments(into: companion, isTargeted: $droppingAttachments.on)
@@ -226,31 +469,6 @@ private struct ConversationView: View {
         .environment(\.openURL, OpenURLAction { url in
             companion.openSource(url) ? .handled : .systemAction
         })
-        .inspector(isPresented: Binding(
-            get: { companion.inspector != nil },
-            set: { if !$0 { companion.closeInspector() } }
-        )) {
-            switch companion.inspector {
-            case .attachment(let selection):
-                AttachmentInspector(selection: selection, close: companion.closeInspector)
-                    .id(selection.id)
-            case .routine(let selection):
-                RoutineInspector(selection: selection, close: companion.closeInspector)
-                    .id(selection.id)
-            case .browser(let selection):
-                BrowserInspector(selection: selection, close: companion.closeInspector)
-                    .id(selection.id)
-            case .delivery(let selection):
-                DesktopDeliveryInspector(selection: selection, close: companion.closeInspector)
-                    .id(selection.id)
-            case .source(let panel, let request):
-                SourcePanelView(panel: panel, companion: companion)
-                    .id(request)
-                    .inspectorColumnWidth(min: 240, ideal: 300, max: 420)
-            case nil:
-                EmptyView()
-            }
-        }
         .onAppear { typing = true }
         .onChange(of: companion.citedConversation != nil) { _, reading in
             if reading {
@@ -269,8 +487,34 @@ private struct ConversationView: View {
         }
     }
 
-    /// Clean 38pt chrome bar aligned with macOS traffic lights: wordmark + status dot on the
-    /// left, pin and collapse controls on the right.
+    private func minimap(_ proxy: ScrollViewProxy) -> some View {
+        ScrollView {
+            VStack(spacing: 1) {
+                ForEach(Array(companion.turns.filter(\.fromOwner).enumerated()), id: \.element.id) { index, turn in
+                    let active = scroll.visibleTurns.contains(turn.id)
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.14)) {
+                            proxy.scrollTo(turn.id, anchor: .top)
+                        }
+                    } label: {
+                        Capsule().fill(active ? Paper.accent : Paper.inkFaint)
+                            .frame(width: active ? 11 : 6, height: 2)
+                            .frame(width: 24, height: 12, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Exchange \(index + 1)")
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .scrollIndicators(.hidden)
+        .frame(width: 24, alignment: .leading)
+        .padding(.leading, 6)
+        .padding(.vertical, 14)
+    }
+
     private var headerBar: some View {
         HStack(spacing: 8) {
             HStack(spacing: 7) {
@@ -283,43 +527,11 @@ private struct ConversationView: View {
                     .help(statusTooltip)
                     .accessibilityLabel(statusTooltip)
             }
-            .padding(.leading, 76)
+            .padding(.leading, 14)
             Spacer(minLength: 8)
-            overviewMenu
-            pin
         }
         .padding(.trailing, 10)
         .frame(height: Rhythm.headerHeight)
-    }
-
-    private var overviewMenu: some View {
-        Menu {
-            Button(action: companion.openBrowserView) {
-                Label("Browser", systemImage: browserOpen ? "checkmark" : "macwindow")
-            }
-            Divider()
-            Button { companion.openRoutines() } label: {
-                Label("Routines", systemImage: routinesOpen ? "checkmark" : "clock.arrow.circlepath")
-            }
-        } label: {
-            Text("Overview")
-                .font(Paper.Typography.label)
-                .foregroundStyle(companion.inspector == nil ? Paper.inkSecondary : Paper.inkPrimary)
-        }
-        .menuStyle(.borderlessButton)
-        .menuOrder(.fixed)
-        .fixedSize()
-        .pointerStyle(.link)
-    }
-
-    private var routinesOpen: Bool {
-        if case .routine = companion.inspector { return true }
-        return false
-    }
-
-    private var browserOpen: Bool {
-        if case .browser = companion.inspector { return true }
-        return false
     }
 
     private var statusDotColor: Color {
@@ -411,6 +623,49 @@ private struct ConversationView: View {
         }
         .animation(.spring(duration: 0.22, bounce: 0), value: companion.setups.map(\.id))
         .animation(.spring(duration: 0.22, bounce: 0), value: companion.approvals.first?.id)
+    }
+
+    @StateObject private var composer = ChatComposerState()
+
+    private var stoneField: some View {
+        VStack(spacing: 6) {
+            if companion.replyingTo != nil || companion.inputPurpose != .ask {
+                field
+            } else {
+                if companion.readingAttachments || companion.uploadingAttachments {
+                    ProgressView().controlSize(.small).accessibilityLabel("Preparing attachments")
+                }
+                StoneComposer(
+                    text: $companion.draft, chips: Binding(
+                        get: {
+                            composer.chips + companion.draftAttachments.map {
+                                ComposerChip(id: $0.id, icon: "paperclip", text: $0.reference.name, kind: "attachment")
+                            }
+                        },
+                        set: { chips in
+                            composer.chips = chips.filter { $0.kind != "attachment" }
+                            let ids = Set(chips.map(\.id))
+                            companion.draftAttachments.removeAll { !ids.contains($0.id) }
+                        }
+                    ),
+                    isRunning: companion.canStop && companion.draft.isEmpty && companion.draftAttachments.isEmpty,
+                    isRecording: Voice.shared.state == .listening,
+                    onAttach: companion.canAddAttachments ? { pickingAttachments.on = true } : nil,
+                    onVoiceStart: Voice.shared.press, onVoiceEnd: Voice.shared.release,
+                    onStop: companion.stop
+                ) {
+                    companion.send()
+                    composer.chips.removeAll()
+                }
+            }
+        }
+        .fileImporter(isPresented: $pickingAttachments.on, allowedContentTypes: [.item],
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { companion.addAttachments(urls) }
+        }
+        .frame(maxWidth: column)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 16)
     }
 
     /// One field for everything: a grounded two-row composer with generous input space on top
@@ -515,37 +770,12 @@ private struct ConversationView: View {
             border: highlighted ? Paper.accent : Paper.borderSubtle,
             borderWidth: dropTargeted ? 2 : highlighted ? 1 : 0.5
         )
-        .fileImporter(isPresented: $pickingAttachments.on, allowedContentTypes: [.item],
-                      allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { companion.addAttachments(urls) }
-        }
         .animation(.easeOut(duration: 0.15), value: typing)
         .animation(.easeOut(duration: 0.15), value: companion.replyingTo)
         .frame(maxWidth: column)
         .padding(.horizontal, 24)
         .padding(.bottom, 18)
         .padding(.top, 6)
-    }
-
-    /// Top right, where Siri keeps its own: keep on top, and back to the bubble.
-    private var pin: some View {
-        HStack(spacing: 2) {
-            Button(action: window.togglePin) {
-                Image(systemName: window.pinned ? "pin.fill" : "pin")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(window.pinned ? Paper.accent : Paper.inkSecondary)
-            }
-            .buttonStyle(IconButton(size: 28))
-            .help(window.pinned ? "Stop keeping on top" : "Keep on top")
-            .accessibilityLabel(window.pinned ? "Unpin window" : "Keep window on top")
-            Button(action: window.collapse) {
-                Image(systemName: "arrow.down.right.and.arrow.up.left")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .buttonStyle(IconButton(size: 28))
-            .help("Back to the bubble")
-            .accessibilityLabel("Collapse to the bubble")
-        }
     }
 }
 
@@ -588,7 +818,7 @@ private struct TurnView: View {
     @ViewBuilder private var content: some View {
         if turn.fromOwner {
             let parts = Companion.unquoted(turn.text)
-            let bubbleShape = RoundedRectangle(cornerRadius: Paper.radiusMD, style: .continuous)
+            let bubbleShape = RoundedRectangle(cornerRadius: Paper.radiusLG, style: .continuous)
             HStack {
                 Spacer(minLength: 80)
                 VStack(alignment: .leading, spacing: 6) {
@@ -616,11 +846,12 @@ private struct TurnView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(Paper.recessed, in: bubbleShape)
+                .background(Paper.elevated, in: bubbleShape)
                 .overlay(bubbleShape.strokeBorder(Paper.borderSubtle, lineWidth: 0.5))
             }
         } else {
             VStack(alignment: .leading, spacing: 12) {
+                Text("Bud").font(Paper.Typography.label).foregroundStyle(Paper.inkSecondary)
                 if let work = turn.work { WorkLine(work: work) }
                 if let card = turn.routine {
                     RoutineMessageCard(card: card) {

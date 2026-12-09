@@ -224,10 +224,10 @@ struct RoutineInspector: View {
             HStack(spacing: 6) {
                 if value.status == "active" {
                     Button("Pause") { Task { await change(value.id, path: "/pause") } }
-                        .buttonStyle(CardButton(kind: .quiet))
+                        .buttonStyle(StoneQuietButtonStyle())
                 } else if value.status == "paused", value.pauseReason != "uncertain" {
                     Button("Resume") { Task { await change(value.id, path: "/resume") } }
-                        .buttonStyle(CardButton(kind: .primary))
+                        .buttonStyle(StonePrimaryButtonStyle())
                 }
                 Spacer(minLength: 0)
                 Button("Edit") {
@@ -237,12 +237,12 @@ struct RoutineInspector: View {
                     state.timezone = value.timezone
                     state.editing = true
                 }
-                .buttonStyle(CardButton(kind: .secondary))
+                .buttonStyle(StoneSecondaryButtonStyle())
                 if value.status == "active" {
                     Button("Run now") {
                         Task { await change(value.id, path: "/run-now", body: ["trigger_id": state.triggerID]) }
                     }
-                    .buttonStyle(CardButton(kind: .primary))
+                    .buttonStyle(StonePrimaryButtonStyle())
                 }
             }
             .disabled(state.pending)
@@ -296,9 +296,9 @@ struct RoutineInspector: View {
                     state.editing = false
                     state.problem = nil
                 }
-                .buttonStyle(CardButton(kind: .quiet))
+                .buttonStyle(StoneQuietButtonStyle())
                 Button("Save") { Task { await save(value) } }
-                    .buttonStyle(CardButton(kind: .primary))
+                    .buttonStyle(StonePrimaryButtonStyle())
                     .disabled(!canSave)
                     .opacity(canSave ? 1 : 0.45)
             }

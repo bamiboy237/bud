@@ -22,8 +22,12 @@ struct DitherBackdrop: View {
     }
 
     var body: some View {
+        let appearance = AppearanceSettings.shared
+        let _ = appearance.revision
+        let strength = appearance.textureStrength
+        let preset = appearance.texturePreset
         GeometryReader { proxy in
-            if contrast != .increased {
+            if contrast != .increased, strength != .off {
                 TimelineView(
                     .animation(minimumInterval: Self.frameInterval, paused: paused)
                 ) { context in
@@ -31,7 +35,7 @@ struct DitherBackdrop: View {
                     if let image = Self.renderImage(
                         for: proxy.size,
                         scheme: colorScheme,
-                        time: time)
+                        time: time, strength: strength, preset: preset)
                     {
                         Image(decorative: image, scale: 1, orientation: .up)
                             .resizable()
@@ -64,29 +68,35 @@ struct DitherBackdrop: View {
         scheme: ColorScheme,
         time: TimeInterval = 0
     ) -> CGImage? {
+        renderImage(for: size, scheme: scheme, time: time, strength: .subtle, preset: .cedarSmoke)
+    }
+
+    static func renderImage(
+        for size: CGSize,
+        scheme: ColorScheme,
+        time: TimeInterval,
+        strength: TextureStrength,
+        preset: TexturePreset
+    ) -> CGImage? {
+        guard strength != .off else { return nil }
         guard size.width >= 16, size.height >= 16 else { return nil }
         let cols = max(1, Int(ceil(size.width / cellPoints)))
         let rows = max(1, Int(ceil(size.height / cellPoints)))
         let isDark = scheme == .dark
 
-        // Premultiplied RGBA bytes for an active dot:
-        // - Dark mode: #FFFFFF at ~6.6% alpha (17 / 255) over #18191D canvas
-        // - Light mode: #151619 at ~5.1% alpha (13 / 255) over #F7F7F8 canvas
-        let dotR: UInt8
-        let dotG: UInt8
-        let dotB: UInt8
-        let dotA: UInt8
-        if isDark {
-            dotA = 17
-            dotR = 17
-            dotG = 17
-            dotB = 17
-        } else {
-            dotA = 13
-            dotR = UInt8((21 * Int(dotA)) / 255)
-            dotG = UInt8((22 * Int(dotA)) / 255)
-            dotB = UInt8((25 * Int(dotA)) / 255)
+        let tint: (Int, Int, Int)
+        switch preset {
+        case .cedarSmoke: tint = isDark ? (255, 247, 233) : (28, 27, 24)
+        case .warmLinen: tint = isDark ? (255, 221, 176) : (103, 65, 28)
+        case .fogPaper: tint = isDark ? (221, 234, 246) : (45, 74, 97)
+        case .basaltWash: tint = isDark ? (199, 202, 217) : (55, 52, 68)
         }
+        let baseAlpha = isDark ? 17 : 13
+        let alpha = strength == .medium ? baseAlpha * 2 : baseAlpha
+        let dotR = UInt8(tint.0 * alpha / 255)
+        let dotG = UInt8(tint.1 * alpha / 255)
+        let dotB = UInt8(tint.2 * alpha / 255)
+        let dotA = UInt8(alpha)
 
         var pixels = [UInt8](repeating: 0, count: cols * rows * 4)
         let invCols = 1.0 / Double(max(1, cols - 1))

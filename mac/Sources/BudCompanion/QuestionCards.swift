@@ -175,11 +175,11 @@ struct QuestionCards: View {
             HStack(spacing: 8) {
                 if answers.questions.count > 1 && !answers.isFirst {
                     Button("Back") { flow.back() }
-                        .buttonStyle(CardButton(kind: .quiet))
+                        .buttonStyle(StoneQuietButtonStyle())
                 }
                 Spacer(minLength: 8)
                 Button(answers.isLast ? "Send" : "Next", action: flow.advance)
-                    .buttonStyle(CardButton(kind: .primary))
+                    .buttonStyle(StonePrimaryButtonStyle())
                     .disabled(!answers.canAdvance)
                     .opacity(answers.canAdvance ? 1 : 0.45)
             }
@@ -452,7 +452,7 @@ private struct QuestionPage<CustomAnswer: View>: View {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     Button(isLast ? "Send" : "Next", action: onNext)
-                        .buttonStyle(CardButton(kind: .primary))
+                        .buttonStyle(StonePrimaryButtonStyle())
                         .fixedSize()
                         .disabled(!canSend)
                         .opacity(canSend ? 1 : 0.45)
