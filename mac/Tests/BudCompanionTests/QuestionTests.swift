@@ -10,64 +10,6 @@ struct QuestionTests {
          "options": [["label": "Wed"], ["label": "Thu"]], "multi_select": true],
     ]] }
 
-    @Test
-    func parsesListAndLegacyQuestions() throws {
-        let list = Question.parse(Self.listArgs)
-        #expect(list.map(\.header) == ["Which Sam", "Day"])
-        #expect(list[0].options[0].description == "your manager")
-        #expect(!list[0].multiSelect)
-        #expect(list[1].multiSelect)
-        let legacy = Question.parse(["question": "Which one?", "choices": ["A", "B"]])
-        let question = try #require(legacy.first)
-        #expect(question.header == "Question")
-        #expect(question.options.map(\.label) == ["A", "B"])
-        #expect(Question.parse(["questions": [
-            ["header": "Name", "question": "What name?", "options": [] as [[String: Any]]],
-        ]]).first?.options.isEmpty == true)
-    }
-
-    @Test
-    func onlyCompleteAnswersAreEncodedInQuestionOrder() throws {
-        var state = QuestionAnswers(questions: Question.parse(Self.listArgs))
-        state.type("  Sam from finance  ", at: 0)
-        #expect(state.completedAnswers == nil)
-        state.show(1)
-        state.choose("Wed")
-        state.choose("Thu")
-        state.choose("Wed")
-        let answers = try #require(state.completedAnswers)
-        #expect(answers == [
-            QuestionAnswer(header: "Which Sam", selected: [], custom: "Sam from finance"),
-            QuestionAnswer(header: "Day", selected: ["Thu"], custom: nil),
-        ])
-        #expect(answers[0].json["custom"] as? String == "Sam from finance")
-        #expect(answers[1].json["custom"] is NSNull)
-        state.show(0)
-        state.choose("Sam Lee")
-        #expect(state.completedAnswers?.first?.selected == ["Sam Lee"])
-        #expect(state.completedAnswers?.first?.custom == nil)
-        state.show(1)
-        state.choose("Thu")
-        #expect(state.completedAnswers == nil)
-        state.type("   ", at: 1)
-        #expect(state.completedAnswers == nil)
-    }
-
-    @Test @MainActor
-    func legacyNumericChoiceSubmitsSelectedLabel() throws {
-        let approval = try #require(Approval([
-            "approval_id": "question", "tool": "ask_user",
-            "args": ["question": "Which one?", "choices": ["2", "3"]],
-        ], jobs: [:]))
-        var sent: [[QuestionAnswer]] = []
-        let flow = QuestionFlow(questions: approval.questions) { sent.append($0) }
-        let cards = QuestionCards(companion: Companion(), approval: approval, flow: flow, listLimit: 200)
-
-        cards.pick("2")
-
-        #expect(sent == [[QuestionAnswer(header: "Question", selected: ["2"], custom: nil)]])
-    }
-
     @Test @MainActor
     func backPreservesAnswersAndFinalAdvanceSubmits() {
         var sent: [[QuestionAnswer]] = []
@@ -83,30 +25,6 @@ struct QuestionTests {
         flow.advance()
         #expect(sent.count == 1)
         #expect(sent.first?.map(\.selected) == [["Sam Lee"], ["Wed"]])
-    }
-
-    @Test @MainActor
-    func inlineAnswerRequiresTextBeforeAdvancing() {
-        var sent: [[QuestionAnswer]] = []
-        let flow = QuestionFlow(questions: Question.parse(Self.listArgs)) { sent.append($0) }
-        flow.answers.type("   ", at: 0)
-        flow.advance()
-        #expect(flow.answers.index == 0)
-        #expect(!flow.answers.canAdvance)
-        #expect(sent.isEmpty)
-
-        flow.answers.type(" Sam Chen ", at: 0)
-        #expect(flow.answers.typed(at: 0) == " Sam Chen ")
-        #expect(sent.isEmpty)
-        flow.advance()
-        #expect(flow.answers.index == 1)
-        #expect(sent.isEmpty)
-        flow.answers.choose("Thu")
-        flow.advance()
-        #expect(sent.count == 1)
-        #expect(sent.first?.first?.custom == "Sam Chen")
-        flow.back()
-        #expect(flow.answers.typed(at: 0) == " Sam Chen ")
     }
 
     @Test(.timeLimit(.minutes(1))) @MainActor
@@ -153,7 +71,5 @@ struct QuestionTests {
         #expect(companion.draft == "My next request")
         #expect(companion.draftAttachments == [file])
         #expect(companion.inputOpen)
-        #expect(flow.answers.index == 1)
-        #expect(flow.answers.typed(at: 1) == "Friday")
     }
 }

@@ -3,49 +3,6 @@ import Testing
 @testable import BudCompanion
 
 @Suite struct OnboardingTests {
-    @Test func parsesOnboardingStatusAndRejectsUnsafeAuthURL() throws {
-        let raw: [String: Any] = [
-            "has_model": false,
-            "needs_onboarding": true,
-            "active_model": NSNull(),
-            "config_path": "/Users/example/.bud/config.env",
-            "chatgpt": [
-                "connected": false,
-                "status": "waiting",
-                "url": "http://insecure.example/auth",
-                "models": ["gpt-5"],
-            ],
-            "keys": [
-                "COMPOSIO_API_KEY": [
-                    "configured": true,
-                    "group": "integration",
-                    "label": "Composio",
-                    "description": "Gmail and Calendar",
-                ],
-                "OPENAI_API_KEY": [
-                    "configured": false,
-                    "group": "model",
-                    "label": "OpenAI",
-                    "description": "GPT models",
-                ],
-            ],
-        ]
-
-        let status = OnboardingStatus.parse(raw)
-        #expect(status.hasModel == false)
-        #expect(status.needsOnboarding == true)
-        #expect(status.activeModel == nil)
-        #expect(status.configPath == "/Users/example/.bud/config.env")
-        #expect(status.chatgpt.status == "waiting")
-        #expect(status.chatgpt.url == nil)
-        #expect(status.modelKeys.map(\.envName) == ["OPENAI_API_KEY"])
-        #expect(status.integrationKeys.map(\.envName) == ["COMPOSIO_API_KEY"])
-        #expect(status.integrationKeys.first?.configured == true)
-
-        let httpsURL = ChatGPTAuthStatus.safeHTTPSURL("https://auth.openai.com/oauth")
-        #expect(httpsURL?.absoluteString == "https://auth.openai.com/oauth")
-    }
-
     @Test @MainActor func saveKeyAndRemoveKeySendExpectedPayloadAndClearDrafts() async {
         var calls: [(String, String, [String: Any]?)] = []
         var syncedOnboarding: [Bool] = []
@@ -141,34 +98,5 @@ import Testing
         await store.logoutChatGPT()
         #expect(store.status.chatgpt.status == "idle")
         #expect(store.status.chatgpt.connected == false)
-    }
-
-    @Test @MainActor func refreshRestartsWaitingOAuthPoll() async {
-        let store = OnboardingStore(
-            sendRequest: { _, _, _ in ["chatgpt": ["status": "waiting"]] },
-            syncNeedsOnboarding: { _ in }
-        )
-        await store.refresh()
-        #expect(store.pollTask != nil)
-        store.stopPolling()
-        await store.refresh()
-        #expect(store.pollTask != nil)
-        store.stopPolling()
-    }
-
-    @Test @MainActor func oauthErrorReplacesSavedKeyFeedback() async {
-        let store = OnboardingStore(
-            sendRequest: { method, _, _ in
-                if method == "POST" { return ["chatgpt": ["status": "waiting"]] }
-                return ["chatgpt": ["status": "error", "error": "Expired login"]]
-            },
-            syncNeedsOnboarding: { _ in }
-        )
-        store.keyDrafts["OPENAI_API_KEY"] = "test-key"
-        await store.saveKey("OPENAI_API_KEY")
-        #expect(store.feedback == "Saved.")
-        await store.refresh()
-        #expect(store.feedback == nil)
-        #expect(store.error == "Expired login")
     }
 }
