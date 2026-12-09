@@ -4,11 +4,13 @@ import json
 import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+
+from bud.core import db as core_db
 
 TOOLKITS = ("gmail", "googlecalendar")
 # Any app Composio offers uses a slug of this shape. The two above are the ones bud ships
@@ -106,7 +108,7 @@ class BindingStore:
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with core_db.connect(self.path, timeout=5) as db:
             yield db
 
     @staticmethod

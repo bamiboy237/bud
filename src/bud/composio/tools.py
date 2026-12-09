@@ -7,7 +7,6 @@ import asyncio
 import contextlib
 import json
 import re
-import sqlite3
 from collections.abc import Callable
 from contextvars import Token
 from dataclasses import asdict, dataclass, field, replace
@@ -45,6 +44,7 @@ from bud.composio.calendar import PATCH as CALENDAR_PATCH
 from bud.composio.connection import ConnectionError, Connections, safe_errors
 from bud.composio.discovery import search
 from bud.composio.drafts import verify_reply_body
+from bud.core import db as core_db
 from bud.harness.actions import ACCOUNT_GENERATION, COMPOSIO_ACTION, Policy
 from bud.harness.ask import ask_user
 
@@ -437,8 +437,7 @@ class ComposioTools(WrapperToolset[None]):
         return await super().call_tool(name, args, ctx, tool)
 
     def claim(self, approval_id: str, name: str) -> None:
-        with sqlite3.connect(self.dispatch_path, timeout=5) as db:
-            db.execute("BEGIN IMMEDIATE")
+        with core_db.transaction(self.dispatch_path, timeout=5, immediate=True) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS dispatches "
                 "(approval_id TEXT PRIMARY KEY, tool TEXT NOT NULL, confirmation TEXT)"
@@ -494,7 +493,7 @@ class ComposioTools(WrapperToolset[None]):
         self._record_confirmation(approval_id, "GMAIL_CREATE_EMAIL_DRAFT", receipt)
 
     def _record_confirmation(self, approval_id: str, name: str, receipt: dict[str, Any]) -> None:
-        with sqlite3.connect(self.dispatch_path, timeout=5) as db:
+        with core_db.connect(self.dispatch_path, timeout=5) as db:
             changed = db.execute(
                 "UPDATE dispatches SET confirmation = ? WHERE approval_id = ? AND tool = ?",
                 (json.dumps(receipt), approval_id, name),

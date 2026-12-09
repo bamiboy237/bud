@@ -3,7 +3,7 @@
 import hashlib
 import secrets
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from bud.core import db as core_db
 from bud.core.browser_delivery import BrowserForm, BrowserUpdate
 from bud.core.hub import Hub
 from bud.core.projection import Attachment
@@ -73,16 +74,15 @@ class DesktopHandoffs:
 
     @contextmanager
     def transaction(self):
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db, db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys = ON")
-            db.execute("BEGIN IMMEDIATE")
+        with core_db.transaction(
+            self.db_path, timeout=10, row_factory=sqlite3.Row, immediate=True
+        ) as db:
             yield db
 
     def authorized(self, token: str) -> bool:
         if len(token) != 43:
             return False
-        with closing(sqlite3.connect(self.db_path, timeout=10)) as db:
+        with core_db.connect(self.db_path, timeout=10) as db:
             return self._desktop(db, token) is not None
 
     @staticmethod

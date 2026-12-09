@@ -16,6 +16,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_ai_harness import SpendLimits
 from pydantic_ai_harness.spend import Budget, SpendEntry, Spent
 
+from bud.core import db as core_db
 from bud.gateway.registry import ModelSpec, Registry
 
 SCHEMA = """
@@ -46,11 +47,8 @@ class SqliteSpendStore:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        try:
+        with core_db.connect(self.path, timeout=5, isolation_level=None) as db:
             yield db
-        finally:
-            db.close()
 
     @staticmethod
     def _read(db: sqlite3.Connection, keys: Sequence[str], now: float) -> dict[str, Spent]:

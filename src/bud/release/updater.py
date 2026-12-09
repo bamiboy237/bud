@@ -16,7 +16,7 @@ import sys
 import tarfile
 import tomllib
 from collections.abc import Callable
-from contextlib import closing, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from bud import __version__
 from bud.config import HOST, PORT, Settings
+from bud.core import db as core_db
 from bud.core.auth import owner_token
 from bud.core.events import Event
 from bud.core.projection import runs
@@ -601,7 +602,7 @@ def _active_runs_present(data_dir: Path) -> bool:
         if not db_path.is_file():
             continue
         try:
-            with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as db:
+            with core_db.read_only(db_path, timeout=2) as db:
                 rows = db.execute(
                     "SELECT id, session_id, seq, type, data, created_at "
                     "FROM events ORDER BY session_id, seq"

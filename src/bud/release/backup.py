@@ -8,13 +8,13 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
-from contextlib import closing, suppress
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from bud.core import db as core_db
 from bud.core.io import write_bytes_atomic
 from bud.release import BackupError
 
@@ -64,22 +64,10 @@ def _is_sqlite_file(path: Path) -> bool:
 def _copy_file_consistent(src: Path, dst: Path) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if _is_sqlite_file(src):
-        fd, temp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}-", suffix=".tmp")
-        os.close(fd)
-        temp_path = Path(temp_name)
         try:
-            temp_path.chmod(0o600)
-            with (
-                closing(sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5)) as source_db,
-                closing(sqlite3.connect(temp_path)) as dest_db,
-            ):
-                source_db.backup(dest_db)
-            os.replace(temp_path, dst)
+            core_db.backup_sqlite(src, dst, timeout=5.0)
         except sqlite3.DatabaseError:
-            temp_path.unlink(missing_ok=True)
             write_bytes_atomic(dst, src.read_bytes(), mode=0o600)
-        finally:
-            temp_path.unlink(missing_ok=True)
     else:
         write_bytes_atomic(dst, src.read_bytes(), mode=0o600)
     return _sha256_file(dst)
@@ -225,6 +213,7 @@ def restore_backup(backup_dir: Path, data_dir: Path) -> None:
             raise BackupError(f"Restore target escapes data_dir: {rel_str}.")
         write_bytes_atomic(target, src.read_bytes(), mode=0o600)
         if _is_sqlite_file(target):
+            core_db.close_path(target)
             for suffix in ("-wal", "-shm"):
                 with suppress(OSError):
                     target.with_name(target.name + suffix).unlink(missing_ok=True)

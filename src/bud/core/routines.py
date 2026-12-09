@@ -8,16 +8,18 @@ import os
 import re
 import sqlite3
 import stat
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
 from pydantic import BaseModel
 
+from bud.core.events import Event, EventType
 from bud.core.hub import Hub
 from bud.core.log import _is_job_session
 from bud.core.projection import (
@@ -27,11 +29,17 @@ from bud.core.projection import (
     RoutineOccurrenceView,
     RoutineView,
     parked_approvals,
+    reply_text,
+    runs,
     undecided_approvals,
 )
+from bud.harness.recall import plain_citations
 from bud.skills import SkillStore, valid_name
 from bud.skills.installer import SkillError
 from bud.workspace import PRIVATE_WORDS
+
+if TYPE_CHECKING:
+    from bud.harness.preferences import PreferenceStore
 
 logger = logging.getLogger(__name__)
 
@@ -1403,3 +1411,273 @@ class RoutineStore:
 
     def views(self, feed_id: str | None = None) -> list[RoutineView]:
         return [self.view(routine) for routine in self.list_routines(feed_id)]
+
+
+def _uncertain_tools(events: list[Event]) -> list[str]:
+    cancel_ev = next((e for e in reversed(events) if e.type == "run.cancelled"), None)
+    return list(cancel_ev.data.get("uncertain_tools", [])) if cancel_ev is not None else []
+
+
+def _publish_routine_status(
+    hub: Hub,
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    event_type: EventType,
+    text: str,
+    *,
+    key: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "routine_id": routine.routine_id,
+        "occurrence_id": occ.occurrence_id,
+        "title": routine.title,
+        "text": text,
+        "origin": routine.destination.origin.model_dump(),
+        **(extra or {}),
+    }
+    hub.publish_once(routine.destination.feed_id, event_type, payload, key=key)
+    hub.wake(routine.feed_id)
+    hub.wake(routine.destination.feed_id)
+
+
+def build_routine_prompt(routine: RoutineDefinition, preferences: PreferenceStore | None) -> str:
+    """Build the occurrence prompt with fresh active scoped preferences."""
+    skill_scope = f"skill:{routine.skill}"
+    sections: list[str] = []
+    if preferences is not None:
+        for label, scope in (
+            (f"Active {skill_scope} preferences", skill_scope),
+            ("Active global preferences", "global"),
+        ):
+            lines = [
+                f"- [{rec.scope} | key: {rec.key} | rev {rec.revision}] {rec.value}"
+                for rec in preferences.list_preferences(scope)
+            ]
+            if lines:
+                sections.append(f"{label}:\n" + "\n".join(lines))
+    pref_block = (
+        "\n\n<routine_preferences>\n"
+        "Apply active preferences in precedence order: routine instructions > "
+        f"{skill_scope} preferences > global preferences. Never restore cleared or "
+        "superseded preferences.\n"
+        + ("\n\n".join(sections) if sections else "No active saved preferences.")
+        + "\n</routine_preferences>"
+    )
+    return (
+        f'<routine id="{routine.routine_id}" skill="{routine.skill}" '
+        f'revision="{routine.revision}">\n'
+        f"Load and follow skill `{routine.skill}` with `load_capability`.\n"
+        f"Routine task: {routine.prompt}\n"
+        "</routine>" + pref_block
+    )
+
+
+def deliver_routine_occurrence(
+    routines: RoutineStore,
+    hub: Hub,
+    occ: RoutineOccurrence,
+    routine: RoutineDefinition,
+    end_event: Event,
+    *,
+    now_utc: datetime,
+    workspace: Path | None,
+) -> None:
+    if occ.delivery_status != "pending":
+        return
+    if routines.claim_delivery(occ.occurrence_id) is None:
+        return
+    text = plain_citations(
+        reply_text(end_event.data.get("messages", [])), end_event.data.get("sources")
+    )
+    report_path = _maybe_save_report(routine, occ, end_event, text, workspace)
+    dest_feed = routine.destination.feed_id
+    event = hub.publish_once(
+        dest_feed,
+        "routine.completed",
+        {
+            "routine_id": routine.routine_id,
+            "occurrence_id": occ.occurrence_id,
+            "title": routine.title,
+            "text": text,
+            "report_path": report_path,
+            "origin": routine.destination.origin.model_dump(),
+        },
+        key=f"routine:occ:{occ.occurrence_id}:delivery",
+    )
+    receipt = event.id if event is not None else None
+    if routine.destination.origin.channel == "imessage":
+        routines.mark_delivery_dispatched(
+            occ.occurrence_id, receipt=receipt, report_path=report_path
+        )
+    else:
+        routines.confirm_delivery(
+            occ.occurrence_id,
+            receipt=receipt,
+            report_path=report_path,
+            confirmed_at=now_utc,
+        )
+    hub.wake(routine.feed_id)
+    hub.wake(dest_feed)
+
+
+def _maybe_save_report(
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    end_event: Event,
+    text: str,
+    workspace: Path | None,
+) -> str | None:
+    if not (routine.destination.save_report and workspace is not None and text.strip()):
+        return None
+    name = routine_report_name(routine, occ.occurrence_id, end_event.created_at)
+    try:
+        saved = save_routine_report(
+            workspace,
+            name,
+            routine.title,
+            routine.routine_seq,
+            end_event.created_at,
+            text,
+        )
+    except OSError as exc:
+        logger.warning("Could not save routine %d report: %s", routine.routine_seq, exc)
+        return None
+    return str(workspace / name) if saved else None
+
+
+def sync_routine_occurrence(
+    routines: RoutineStore,
+    hub: Hub,
+    session_id: str,
+    *,
+    now_utc: datetime,
+    workspace: Path | None,
+) -> None:
+    occ = routines.occurrence_for_session(session_id)
+    if occ is None:
+        return
+    routine = routines.get(occ.routine_id)
+    events = hub.log.read(session_id)
+    states = runs(events)
+    if not states:
+        return
+    latest = states[-1]
+    if latest.status in ("queued", "running", "awaiting_approval"):
+        _sync_active_occurrence(routines, hub, routine, occ, events, latest.status)
+    elif latest.status == "needs_review":
+        _sync_needs_review(routines, hub, routine, occ, events, latest.reason, now_utc)
+    elif latest.status in ("failed", "cancelled"):
+        _sync_terminal_failure(routines, hub, routine, occ, latest.status, latest.reason, now_utc)
+    elif latest.status == "completed":
+        updated = routines.sync_execution(session_id, "completed", completed_at=now_utc)
+        end_event = next((e for e in reversed(events) if e.type == "run.completed"), None)
+        if updated is not None and end_event is not None:
+            deliver_routine_occurrence(
+                routines, hub, updated, routine, end_event, now_utc=now_utc, workspace=workspace
+            )
+
+
+def _sync_active_occurrence(
+    routines: RoutineStore,
+    hub: Hub,
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    events: list[Event],
+    status: OccurrenceExecutionStatus,
+) -> None:
+    routines.sync_execution(occ.session_id, status)
+    if status == "awaiting_approval":
+        for request in undecided_approvals(events):
+            hub.publish_once(
+                routine.destination.feed_id,
+                "task.approval",
+                {**request, "title": routine.title},
+                key=f"routine:occ:{occ.occurrence_id}:approval:{request['approval_id']}",
+            )
+        hub.wake(routine.destination.feed_id)
+    hub.wake(routine.feed_id)
+
+
+def _sync_needs_review(
+    routines: RoutineStore,
+    hub: Hub,
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    events: list[Event],
+    reason: str | None,
+    now_utc: datetime,
+) -> None:
+    uncertain = _uncertain_tools(events)
+    routines.sync_execution(
+        occ.session_id,
+        "needs_review",
+        uncertain_tools=uncertain,
+        error=reason,
+        completed_at=now_utc,
+    )
+    routines.pause(routine.routine_id, now=now_utc, reason="uncertain")
+    _publish_routine_status(
+        hub,
+        routine,
+        occ,
+        "routine.needs_review",
+        (
+            f"Routine {routine.routine_seq} ({routine.title}) paused for review: "
+            f"inspect {', '.join(uncertain) or 'uncertain side effect'} before retrying."
+        ),
+        key=f"routine:occ:{occ.occurrence_id}:needs_review",
+        extra={"uncertain_tools": uncertain},
+    )
+
+
+def _sync_terminal_failure(
+    routines: RoutineStore,
+    hub: Hub,
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    status: Literal["failed", "cancelled"],
+    reason: str | None,
+    now_utc: datetime,
+) -> None:
+    if occ.execution_status == "failed" and status == "cancelled":
+        return
+    routines.sync_execution(occ.session_id, status, error=reason, completed_at=now_utc)
+    ev_type: EventType = "routine.failed" if status == "failed" else "routine.cancelled"
+    _publish_routine_status(
+        hub,
+        routine,
+        occ,
+        ev_type,
+        f"Routine {routine.routine_seq} ({routine.title}) {status}: {reason or status}",
+        key=f"routine:occ:{occ.occurrence_id}:{status}",
+    )
+
+
+def enforce_routine_deadline(
+    routines: RoutineStore,
+    hub: Hub,
+    routine: RoutineDefinition,
+    occ: RoutineOccurrence,
+    now_utc: datetime,
+    *,
+    cancel_run: Callable[[str, str], None],
+    sync_occurrence: Callable[[str], None],
+) -> None:
+    reason = f"Routine occurrence exceeded deadline ({routine.budget.deadline_minutes} minutes)."
+    request = hub.log.request_stop(occ.session_id)
+    hub.wake(occ.session_id)
+    if request is not None:
+        cancel_run(occ.session_id, request["run_id"])
+    if _uncertain_tools(hub.log.read(occ.session_id)):
+        sync_occurrence(occ.session_id)
+        return
+    routines.sync_execution(occ.session_id, "failed", error=reason, completed_at=now_utc)
+    _publish_routine_status(
+        hub,
+        routine,
+        occ,
+        "routine.failed",
+        f"Routine {routine.routine_seq} ({routine.title}) failed: {reason}",
+        key=f"routine:occ:{occ.occurrence_id}:failed",
+    )

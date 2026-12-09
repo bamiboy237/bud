@@ -5,12 +5,13 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from bud.core import db as core_db
 from bud.core.events import MAX_QUEUED_MESSAGES, RUN_END_EVENTS, Event, EventType
 from bud.core.projection import (
     AUTO_PAUSES,
@@ -132,7 +133,6 @@ class EventLog:
         self._folded: OrderedDict[str, tuple[int, Snapshot]] = OrderedDict()
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
             if "event_key" not in columns:
@@ -141,7 +141,7 @@ class EventLog:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with core_db.connect(self.path, timeout=5) as db:
             yield db
 
     def append(self, session_id: str, type: EventType, data: dict[str, Any] | None = None) -> Event:

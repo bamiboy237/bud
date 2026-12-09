@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterable
+from collections.abc import AsyncIterable, Coroutine
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -85,8 +85,10 @@ from bud.core.routines import (
     RoutineDefinition,
     RoutineOccurrence,
     RoutineStore,
-    routine_report_name,
-    save_routine_report,
+    build_routine_prompt,
+    deliver_routine_occurrence,
+    enforce_routine_deadline,
+    sync_routine_occurrence,
 )
 from bud.core.tasks import CONTROL_TOOLS, FINISHED, TaskFlow, WorkItems, job_output
 from bud.gateway import Gateway
@@ -261,6 +263,7 @@ class Runner(DBOSConfiguredInstance):
         self._allow_unconfigured = allow_unconfigured
         self.tasks: dict[str, asyncio.Task] = {}
         self._monitors: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._executing: dict[str, asyncio.Task] = {}
         self._signals: dict[str, SteerSignal] = {}
         self._session_signals: dict[str, SteerSignal] = {}
@@ -1063,82 +1066,48 @@ class Runner(DBOSConfiguredInstance):
                 logger.exception("Routine tick failed for routine %s", routine.routine_id)
         return launched
 
+    def _track_task(self, coro: Coroutine[Any, Any, Any]) -> None:
+        if self._loop is None or self._loop.is_closed():
+            coro.close()
+            return
+        task = self._loop.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._finish_bg_task)
+
+    def _finish_bg_task(self, task: asyncio.Task[Any]) -> None:
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.exception("Background runner task failed", exc_info=exc)
+
+    def _cancel_active_run(self, session_id: str, run_id: str) -> None:
+        if self.durable:
+            self._track_task(DBOS.cancel_workflow_async(run_id))
+        if session_id in self.tasks:
+            self.tasks[session_id].cancel()
+        executing = self._executing.get(run_id)
+        if executing is not None:
+            executing.cancel()
+        if run_id not in self._executing:
+            self.hub.log.acknowledge_stop(session_id, run_id)
+
     def _enforce_routine_deadline(
         self, routine: RoutineDefinition, occ: RoutineOccurrence, now_utc: datetime
     ) -> None:
         assert self.routines is not None
-        reason = (
-            f"Routine occurrence exceeded deadline ({routine.budget.deadline_minutes} minutes)."
+        enforce_routine_deadline(
+            self.routines,
+            self.hub,
+            routine,
+            occ,
+            now_utc,
+            cancel_run=self._cancel_active_run,
+            sync_occurrence=self._sync_routine_occurrence,
         )
-        request = self.hub.log.request_stop(occ.session_id)
-        self.hub.wake(occ.session_id)
-        if request is not None:
-            run_id = request["run_id"]
-            if self.durable and self._loop is not None and not self._loop.is_closed():
-                self._loop.create_task(DBOS.cancel_workflow_async(run_id))
-            if occ.session_id in self.tasks:
-                self.tasks[occ.session_id].cancel()
-            executing = self._executing.get(run_id)
-            if executing is not None:
-                executing.cancel()
-            if run_id not in self._executing:
-                self.hub.log.acknowledge_stop(occ.session_id, run_id)
-        events = self.hub.log.read(occ.session_id)
-        cancel_ev = next((e for e in reversed(events) if e.type == "run.cancelled"), None)
-        uncertain = list(cancel_ev.data.get("uncertain_tools", [])) if cancel_ev is not None else []
-        if uncertain:
-            self._sync_routine_occurrence(occ.session_id)
-            return
-        self.routines.sync_execution(occ.session_id, "failed", error=reason, completed_at=now_utc)
-        self.hub.publish_once(
-            routine.destination.feed_id,
-            "routine.failed",
-            {
-                "routine_id": routine.routine_id,
-                "occurrence_id": occ.occurrence_id,
-                "title": routine.title,
-                "text": f"Routine {routine.routine_seq} ({routine.title}) failed: {reason}",
-                "origin": routine.destination.origin.model_dump(),
-            },
-            key=f"routine:occ:{occ.occurrence_id}:failed",
-        )
-        self.hub.wake(routine.feed_id)
-        self.hub.wake(routine.destination.feed_id)
 
     def _build_routine_prompt(self, routine: RoutineDefinition) -> str:
-        """Build the occurrence prompt with fresh active scoped preferences (THE-152)."""
-        skill_scope = f"skill:{routine.skill}"
-        skill_lines: list[str] = []
-        global_lines: list[str] = []
-        if self.harness.preferences is not None:
-            for rec in self.harness.preferences.list_preferences(skill_scope):
-                skill_lines.append(
-                    f"- [{rec.scope} | key: {rec.key} | rev {rec.revision}] {rec.value}"
-                )
-            for rec in self.harness.preferences.list_preferences("global"):
-                global_lines.append(
-                    f"- [{rec.scope} | key: {rec.key} | rev {rec.revision}] {rec.value}"
-                )
-        pref_sections: list[str] = []
-        if skill_lines:
-            pref_sections.append(f"Active {skill_scope} preferences:\n" + "\n".join(skill_lines))
-        if global_lines:
-            pref_sections.append("Active global preferences:\n" + "\n".join(global_lines))
-        pref_block = (
-            "\n\n<routine_preferences>\n"
-            "Apply active preferences in precedence order: routine instructions > "
-            f"{skill_scope} preferences > global preferences. Never restore cleared or "
-            "superseded preferences.\n"
-            + ("\n\n".join(pref_sections) if pref_sections else "No active saved preferences.")
-            + "\n</routine_preferences>"
-        )
-        return (
-            f'<routine id="{routine.routine_id}" skill="{routine.skill}" '
-            f'revision="{routine.revision}">\n'
-            f"Load and follow skill `{routine.skill}` with `load_capability`.\n"
-            f"Routine task: {routine.prompt}\n"
-            "</routine>" + pref_block
-        )
+        return build_routine_prompt(routine, self.harness.preferences)
 
     def _dispatch_routine_occurrence(
         self, routine: RoutineDefinition, occ: RoutineOccurrence
@@ -1185,159 +1154,28 @@ class Runner(DBOSConfiguredInstance):
     def _sync_routine_occurrence(self, session_id: str) -> None:
         if self.routines is None:
             return
-        occ = self.routines.occurrence_for_session(session_id)
-        if occ is None:
-            return
-        routine = self.routines.get(occ.routine_id)
-        events = self.hub.log.read(session_id)
-        states = runs(events)
-        if not states:
-            return
-        latest = states[-1]
-        if latest.status in ("queued", "running", "awaiting_approval"):
-            self.routines.sync_execution(session_id, latest.status)
-            if latest.status == "awaiting_approval":
-                for request in undecided_approvals(events):
-                    self.hub.publish_once(
-                        routine.destination.feed_id,
-                        "task.approval",
-                        {**request, "title": routine.title},
-                        key=f"routine:occ:{occ.occurrence_id}:approval:{request['approval_id']}",
-                    )
-                self.hub.wake(routine.destination.feed_id)
-            self.hub.wake(routine.feed_id)
-            return
-        if latest.status == "needs_review":
-            cancel_ev = next(
-                (e for e in reversed(events) if e.type == "run.cancelled"),
-                None,
-            )
-            uncertain = (
-                list(cancel_ev.data.get("uncertain_tools", [])) if cancel_ev is not None else []
-            )
-            self.routines.sync_execution(
-                session_id,
-                "needs_review",
-                uncertain_tools=uncertain,
-                error=latest.reason,
-                completed_at=self._clock_utc(),
-            )
-            self.routines.pause(routine.routine_id, now=self._clock_utc(), reason="uncertain")
-            self.hub.publish_once(
-                routine.destination.feed_id,
-                "routine.needs_review",
-                {
-                    "routine_id": routine.routine_id,
-                    "occurrence_id": occ.occurrence_id,
-                    "title": routine.title,
-                    "uncertain_tools": uncertain,
-                    "text": (
-                        f"Routine {routine.routine_seq} ({routine.title}) paused for review: "
-                        f"inspect {', '.join(uncertain) or 'uncertain side effect'} "
-                        "before retrying."
-                    ),
-                    "origin": routine.destination.origin.model_dump(),
-                },
-                key=f"routine:occ:{occ.occurrence_id}:needs_review",
-            )
-            self.hub.wake(routine.feed_id)
-            self.hub.wake(routine.destination.feed_id)
-            return
-        if latest.status in ("failed", "cancelled"):
-            if occ.execution_status == "failed" and latest.status == "cancelled":
-                return
-            self.routines.sync_execution(
-                session_id,
-                latest.status,
-                error=latest.reason,
-                completed_at=self._clock_utc(),
-            )
-            ev_type: EventType = (
-                "routine.failed" if latest.status == "failed" else "routine.cancelled"
-            )
-            self.hub.publish_once(
-                routine.destination.feed_id,
-                ev_type,
-                {
-                    "routine_id": routine.routine_id,
-                    "occurrence_id": occ.occurrence_id,
-                    "title": routine.title,
-                    "text": (
-                        f"Routine {routine.routine_seq} ({routine.title}) "
-                        f"{latest.status}: {latest.reason or latest.status}"
-                    ),
-                    "origin": routine.destination.origin.model_dump(),
-                },
-                key=f"routine:occ:{occ.occurrence_id}:{latest.status}",
-            )
-            self.hub.wake(routine.feed_id)
-            self.hub.wake(routine.destination.feed_id)
-            return
-        if latest.status == "completed":
-            updated = self.routines.sync_execution(
-                session_id, "completed", completed_at=self._clock_utc()
-            )
-            end_event = next(
-                (e for e in reversed(events) if e.type == "run.completed"),
-                None,
-            )
-            if updated is not None and end_event is not None:
-                self._deliver_routine_occurrence(updated, routine, end_event)
+        sync_routine_occurrence(
+            self.routines,
+            self.hub,
+            session_id,
+            now_utc=self._clock_utc(),
+            workspace=self.workspace,
+        )
 
     def _deliver_routine_occurrence(
         self, occ: RoutineOccurrence, routine: RoutineDefinition, end_event: Event
     ) -> None:
-        if self.routines is None or occ.delivery_status != "pending":
+        if self.routines is None:
             return
-        claimed = self.routines.claim_delivery(occ.occurrence_id)
-        if claimed is None:
-            return
-        text = plain_citations(
-            reply_text(end_event.data.get("messages", [])), end_event.data.get("sources")
+        deliver_routine_occurrence(
+            self.routines,
+            self.hub,
+            occ,
+            routine,
+            end_event,
+            now_utc=self._clock_utc(),
+            workspace=self.workspace,
         )
-        report_path: str | None = None
-        if routine.destination.save_report and self.workspace is not None and text.strip():
-            name = routine_report_name(routine, occ.occurrence_id, end_event.created_at)
-            try:
-                if save_routine_report(
-                    self.workspace,
-                    name,
-                    routine.title,
-                    routine.routine_seq,
-                    end_event.created_at,
-                    text,
-                ):
-                    report_path = str(self.workspace / name)
-            except OSError as exc:
-                logger.warning("Could not save routine %d report: %s", routine.routine_seq, exc)
-        dest_feed = routine.destination.feed_id
-        event = self.hub.publish_once(
-            dest_feed,
-            "routine.completed",
-            {
-                "routine_id": routine.routine_id,
-                "occurrence_id": occ.occurrence_id,
-                "title": routine.title,
-                "text": text,
-                "report_path": report_path,
-                "origin": routine.destination.origin.model_dump(),
-            },
-            key=f"routine:occ:{occ.occurrence_id}:delivery",
-        )
-        receipt = event.id if event is not None else None
-        if routine.destination.origin.channel == "imessage":
-            self.routines.mark_delivery_dispatched(
-                occ.occurrence_id, receipt=receipt, report_path=report_path
-            )
-        else:
-            self.routines.confirm_delivery(
-                occ.occurrence_id,
-                receipt=receipt,
-                report_path=report_path,
-                confirmed_at=self._clock_utc(),
-            )
-        self.hub.wake(routine.feed_id)
-        self.hub.wake(dest_feed)
 
     def _reconcile_routines_on_recovery(self) -> None:
         if self.routines is None:
@@ -2032,6 +1870,10 @@ class Runner(DBOSConfiguredInstance):
             await asyncio.gather(*self._monitors, return_exceptions=True)
             await asyncio.gather(*self._executing.values(), return_exceptions=True)
         await self.settle_learning()
+        for task in list(self._bg_tasks):
+            task.cancel()
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
         await self.context.close()
         if self.harness.reviewer is not None:
             await self.harness.reviewer.close()

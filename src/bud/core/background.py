@@ -25,6 +25,7 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import Field
 from pydantic_ai import RunContext, Tool
 
+from bud.core import db as core_db
 from bud.core.events import EventType
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,7 @@ class Background:
 
     @contextlib.contextmanager
     def _db(self) -> Generator[sqlite3.Connection]:
-        with contextlib.closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with core_db.connect(self.path, timeout=5) as db:
             yield db
 
     def bind(self, hub: Publisher) -> None:

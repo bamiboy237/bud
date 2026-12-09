@@ -7,7 +7,7 @@ import re
 import sqlite3
 import tempfile
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path, PurePosixPath
@@ -18,6 +18,7 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.workspaces import LocalWorkspaceBackend
 from pydantic_ai_harness import ArtifactScanner, Skills
 
+from bud.core import db as core_db
 from bud.skills.installer import Installer, SkillError
 
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -140,7 +141,7 @@ class SkillStore:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+        with core_db.connect(self.path, timeout=10) as db:
             yield db
 
     def capture(self, directory: Path, name: str) -> str:

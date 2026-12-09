@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 from collections.abc import Callable, Generator
-from contextlib import closing, contextmanager, suppress
+from contextlib import contextmanager
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
@@ -24,6 +24,8 @@ from pydantic_ai import ModelRetry, RunContext, Tool
 from pydantic_ai.exceptions import ToolFailed
 from pydantic_ai_harness import ArtifactScanner, Memory
 from pydantic_ai_harness.memory import MemoryConflictError
+
+from bud.core import db as core_db
 
 MAIN = "MEMORY.md"
 MAX_MEMORY_CHARS = 20_000
@@ -194,11 +196,6 @@ def render_memory_document(
     return "\n\n".join(sections) + "\n" if sections else ""
 
 
-def _enable_wal(connection: sqlite3.Connection) -> None:
-    with suppress(sqlite3.OperationalError):
-        connection.execute("PRAGMA journal_mode = WAL")
-
-
 class PreferenceStore:
     """SQLite-backed scoped preference registry synced into `MEMORY.md`."""
 
@@ -219,7 +216,7 @@ class PreferenceStore:
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         else:
-            self._mem_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._mem_conn = core_db.memory_connection(check_same_thread=False)
         with self._connect() as db:
             db.executescript(SCHEMA)
 
@@ -244,11 +241,8 @@ class PreferenceStore:
                     yield self._mem_conn
                 return
             assert self.path is not None
-            with closing(sqlite3.connect(self.path, timeout=30, check_same_thread=False)) as db:
-                db.execute("PRAGMA busy_timeout = 30000")
-                _enable_wal(db)
-                with db:
-                    yield db
+            with core_db.connect(self.path, timeout=30) as db:
+                yield db
 
     def _row_to_record(self, row: tuple[Any, ...]) -> PreferenceRecord:
         return PreferenceRecord(

@@ -6,11 +6,13 @@ Ledger write errors are logged, so the ledger may not contain every request.
 import logging
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from bud.core import db as core_db
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +91,6 @@ class Ledger:
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             columns = {row[1] for row in db.execute("PRAGMA table_info(model_requests)")}
             for column, definition in _EXTRA_COLUMNS.items():
@@ -99,7 +100,7 @@ class Ledger:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with core_db.connect(self.path, timeout=5) as db:
             yield db
 
     def record(self, entry: LedgerEntry) -> None:

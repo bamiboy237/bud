@@ -230,19 +230,27 @@ class Snapshot(BaseModel):
     routines: list[RoutineView] = Field(default_factory=list)
 
 
-def queued_messages(events: list[Event]) -> list[QueuedMessage]:
-    pending: dict[str, QueuedMessage] = {}
-    for event in events:
+class _QueuedFold:
+    def __init__(self) -> None:
+        self.pending: dict[str, QueuedMessage] = {}
+
+    def step(self, event: Event) -> None:
         if event.type == "message.queued":
             item = QueuedMessage.model_validate(event.data)
-            pending[item.message_id] = item
+            self.pending[item.message_id] = item
         elif event.type == "message.edited":
-            item = pending.get(event.data["message_id"])
+            item = self.pending.get(event.data["message_id"])
             if item is not None:
                 item.text = event.data["text"]
         elif event.type in ("message.cancelled", "message.dispatched"):
-            pending.pop(event.data["message_id"], None)
-    return list(pending.values())
+            self.pending.pop(event.data["message_id"], None)
+
+
+def queued_messages(events: list[Event]) -> list[QueuedMessage]:
+    fold = _QueuedFold()
+    for event in events:
+        fold.step(event)
+    return list(fold.pending.values())
 
 
 def message_batch(events: list[Event]) -> list[QueuedMessage]:
@@ -310,6 +318,28 @@ def setup_status_version(events: list[Event], capability: str) -> str | None:
     )
 
 
+class _SetupFold:
+    def __init__(self) -> None:
+        self.cards: dict[str, PendingSetup] = {}
+
+    def step(self, event: Event) -> None:
+        if event.type not in ("capability.setup", "capability.status"):
+            return
+        try:
+            incoming = PendingSetup.model_validate(event.data)
+        except ValidationError:
+            return
+        card = self.cards.get(incoming.capability)
+        if event.type == "capability.status" and card is not None:
+            incoming = card.model_copy(
+                update={"status": incoming.status, "reason": incoming.reason}
+            )
+        self.cards[incoming.capability] = incoming
+
+    def pending(self) -> list[PendingSetup]:
+        return [card for card in self.cards.values() if card.status not in TERMINAL_SETUP_STATUSES]
+
+
 def pending_setups(events: list[Event]) -> list[PendingSetup]:
     """Fold capability cards: one per capability, kept until it connects.
 
@@ -319,87 +349,94 @@ def pending_setups(events: list[Event]) -> list[PendingSetup]:
     and stops being pending, like a decided approval; a failed card stays —
     its reason sentence is the recovery move the person still needs.
     """
-    cards: dict[str, PendingSetup] = {}
+    fold = _SetupFold()
     for event in events:
-        if event.type not in ("capability.setup", "capability.status"):
-            continue
-        try:
-            incoming = PendingSetup.model_validate(event.data)
-        except ValidationError:
-            continue
-        card = cards.get(incoming.capability)
-        if event.type == "capability.status" and card is not None:
-            incoming = card.model_copy(
-                update={"status": incoming.status, "reason": incoming.reason}
-            )
-        cards[incoming.capability] = incoming
-    return [card for card in cards.values() if card.status not in TERMINAL_SETUP_STATUSES]
+        fold.step(event)
+    return fold.pending()
+
+
+_RUN_STATUS_NAMES = {
+    "run.queued": "queued",
+    "run.started": "running",
+    "run.waiting": "awaiting_approval",
+    "run.completed": "completed",
+    "run.failed": "failed",
+    "run.stop_requested": "stopping",
+    "run.cancelled": "cancelled",
+}
+
+
+class _RunFold:
+    def __init__(self, *, summaries: bool) -> None:
+        self.summaries = summaries
+        self.states: dict[str, RunView] = {}
+        self.offered: dict[str, dict[str, str]] = {}
+        self.loads: dict[tuple[str, str], str] = {}
+
+    def step(self, event: Event) -> None:
+        if event.type in _RUN_STATUS_NAMES:
+            self._step_lifecycle(event)
+        if self.summaries:
+            self._step_summary(event)
+
+    def _step_lifecycle(self, event: Event) -> None:
+        run_id = event.data["run_id"]
+        status = _RUN_STATUS_NAMES[event.type]
+        if (
+            run_id in self.states
+            and self.states[run_id].status == "stopping"
+            and status != "cancelled"
+        ):
+            return
+        if event.type == "run.cancelled" and event.data.get("uncertain_tools"):
+            status = "needs_review"
+        view = self.states.get(run_id)
+        if view is None:
+            view = self.states[run_id] = RunView(run_id=run_id, status=status)
+            if self.summaries and event.data.get("trigger") == "approval" and len(self.states) > 1:
+                previous = list(self.states.values())[-2]
+                view.loaded_skills = dict(previous.loaded_skills)
+        view.status = status
+        view.reason = event.data.get("reason")
+        if event.data.get("model") is not None:
+            view.model = event.data["model"]
+        if isinstance(event.data.get("profile"), dict):
+            view.profile = event.data["profile"]
+        if event.data.get("prompt_version") is not None:
+            view.prompt_version = event.data["prompt_version"]
+        elif event.data.get("prompt") is not None and view.prompt_version is None:
+            view.prompt_version = event.data["prompt"]
+
+    def _step_summary(self, event: Event) -> None:
+        run_id = event.data.get("run_id")
+        if not isinstance(run_id, str):
+            return
+        if event.type == "run.started":
+            self.offered[run_id] = event.data.get("skills") or {}
+        elif event.type == "tool.call" and event.data.get("tool") == "load_capability":
+            name = (event.data.get("args") or {}).get("id")
+            if isinstance(name, str):
+                self.loads[run_id, event.data["call_id"]] = name
+        elif event.type == "tool.result":
+            name = self.loads.pop((run_id, event.data["call_id"]), None)
+            view = self.states.get(run_id)
+            if view is None or event.data.get("outcome") != "success":
+                return
+            if name is not None and name in self.offered.get(run_id, {}):
+                view.loaded_skills[name] = self.offered[run_id][name]
+            artifact = event.data.get("artifact")
+            if artifact is not None:
+                with suppress(ValidationError):
+                    view.artifacts.append(SavedArtifact.model_validate(artifact))
 
 
 def runs(events: list[Event], *, summaries: bool = False) -> list[RunView]:
     """Fold run status. `summaries` adds loaded skills and saved files. That is display
     data, so locking paths leave it off and a malformed summary never blocks a run."""
-    states: dict[str, RunView] = {}
-    offered: dict[str, dict[str, str]] = {}
-    loads: dict[tuple[str, str], str] = {}
-    names = {
-        "run.queued": "queued",
-        "run.started": "running",
-        "run.waiting": "awaiting_approval",
-        "run.completed": "completed",
-        "run.failed": "failed",
-        "run.stop_requested": "stopping",
-        "run.cancelled": "cancelled",
-    }
+    fold = _RunFold(summaries=summaries)
     for event in events:
-        if event.type in names:
-            run_id = event.data["run_id"]
-            status = names[event.type]
-            if run_id in states and states[run_id].status == "stopping" and status != "cancelled":
-                continue
-            if event.type == "run.cancelled" and event.data.get("uncertain_tools"):
-                status = "needs_review"
-            view = states.get(run_id)
-            if view is None:
-                view = states[run_id] = RunView(run_id=run_id, status=status)
-                if summaries and event.data.get("trigger") == "approval" and len(states) > 1:
-                    # An approved action executes in a new run that continues the previous
-                    # run's work, so it inherits the methods that run had loaded.
-                    previous = list(states.values())[-2]
-                    view.loaded_skills = dict(previous.loaded_skills)
-            view.status = status
-            view.reason = event.data.get("reason")
-            if event.data.get("model") is not None:
-                view.model = event.data["model"]
-            if isinstance(event.data.get("profile"), dict):
-                view.profile = event.data["profile"]
-            if event.data.get("prompt_version") is not None:
-                view.prompt_version = event.data["prompt_version"]
-            elif event.data.get("prompt") is not None and view.prompt_version is None:
-                view.prompt_version = event.data["prompt"]
-        if not summaries:
-            continue
-        run_id = event.data.get("run_id")
-        if not isinstance(run_id, str):
-            continue
-        if event.type == "run.started":
-            offered[run_id] = event.data.get("skills") or {}
-        elif event.type == "tool.call" and event.data.get("tool") == "load_capability":
-            name = (event.data.get("args") or {}).get("id")
-            if isinstance(name, str):
-                loads[run_id, event.data["call_id"]] = name
-        elif event.type == "tool.result":
-            name = loads.pop((run_id, event.data["call_id"]), None)
-            view = states.get(run_id)
-            if view is None or event.data.get("outcome") != "success":
-                continue
-            if name is not None and name in offered.get(run_id, {}):
-                view.loaded_skills[name] = offered[run_id][name]
-            artifact = event.data.get("artifact")
-            if artifact is not None:
-                with suppress(ValidationError):
-                    view.artifacts.append(SavedArtifact.model_validate(artifact))
-    return list(states.values())
+        fold.step(event)
+    return list(fold.states.values())
 
 
 def _response_text(message: dict) -> str:
@@ -436,111 +473,227 @@ def spiral_notes(message: dict) -> set[str]:
     return {note["text"] for note in mark.get("notes", [])}
 
 
+_TASK_TRANSCRIPT_EVENTS = frozenset(
+    {"task.completed", "task.failed", "task.paused", "task.cancelled"}
+)
+_ROUTINE_TRANSCRIPT_EVENTS = frozenset(
+    {
+        "routine.created",
+        "routine.completed",
+        "routine.failed",
+        "routine.cancelled",
+        "routine.needs_review",
+    }
+)
+
+
+class _TranscriptFold:
+    def __init__(self) -> None:
+        self.transcript: list[Turn] = []
+        self.blocks: dict[str, str] = {}
+        self.run_turns: dict[str, Turn] = {}
+        self.steered_slots: dict[str, list[Turn]] = {}
+
+    def step(self, event: Event) -> None:
+        kind = event.type
+        if kind == "user.message":
+            self._on_user_message(event)
+        elif kind in ("run.waiting", "run.completed"):
+            self._on_run_end(event)
+        elif kind in _TASK_TRANSCRIPT_EVENTS:
+            self.transcript.append(
+                Turn(
+                    role="assistant",
+                    text=f"Task {event.data['task_id']}: {event.data['text']}",
+                    task_id=event.data["task_id"],
+                )
+            )
+        elif kind == "background.finished":
+            self.transcript.append(
+                Turn(
+                    role="assistant",
+                    text=event.data["text"],
+                    seq=event.seq,
+                    desktop_job_id=event.data.get("desktop_job_id"),
+                )
+            )
+        elif kind in _ROUTINE_TRANSCRIPT_EVENTS:
+            self._on_routine(event)
+        elif kind in ("text.reset", "text.delta"):
+            self._on_text_legacy(event)
+
+    def _on_user_message(self, event: Event) -> None:
+        if event.data.get("steered") and (steered_run := event.data.get("run_id")):
+            slot = Turn(role="assistant", text="")
+            self.steered_slots.setdefault(steered_run, []).append(slot)
+            self.transcript.append(slot)
+        self.transcript.append(
+            Turn(
+                role="user",
+                text=event.data["text"],
+                seq=event.seq,
+                attachments=event.data.get("attachments", []),
+            )
+        )
+        self.blocks = {}
+
+    def _on_run_end(self, event: Event) -> None:
+        report = event.data.get("report")
+        run_id = event.data["run_id"]
+        slots = self.steered_slots.get(run_id, [])
+        if report:
+            text = report_text(report)
+            if not text:
+                return
+        else:
+            segments = reply_segments(event.data.get("messages", []))
+            for slot, seg in zip(slots, segments[:-1], strict=False):
+                slot.text = seg
+                slot.seq = event.seq
+            text = segments[-1] if len(segments) > len(slots) else ""
+            if not text:
+                return
+        if run_id not in self.run_turns:
+            self.run_turns[run_id] = Turn(role="assistant", text="")
+            self.transcript.append(self.run_turns[run_id])
+        self.run_turns[run_id].text = text
+        self.run_turns[run_id].seq = event.seq
+        self.run_turns[run_id].sources = event.data.get("sources")
+
+    def _on_routine(self, event: Event) -> None:
+        card = None
+        if event.data.get("routine_id") and event.data.get("title"):
+            card = RoutineCard(
+                routine_id=event.data["routine_id"],
+                title=event.data["title"],
+                kind=event.type.removeprefix("routine."),
+                occurrence_id=event.data.get("occurrence_id"),
+            )
+        if card or event.data.get("text"):
+            self.transcript.append(
+                Turn(
+                    role="assistant",
+                    text=event.data.get("text", ""),
+                    seq=event.seq,
+                    routine=card,
+                )
+            )
+
+    def _on_text_legacy(self, event: Event) -> None:
+        run_id = event.data["run_id"]
+        if run_id not in self.run_turns:
+            self.run_turns[run_id] = Turn(role="assistant", text="")
+            self.transcript.append(self.run_turns[run_id])
+        block = event.data.get("block", "legacy")
+        if event.type == "text.reset":
+            request = event.data["request"] + ":"
+            self.blocks = {
+                key: value for key, value in self.blocks.items() if not key.startswith(request)
+            }
+        else:
+            self.blocks[block] = self.blocks.get(block, "") + event.data["text"]
+        self.run_turns[run_id].text = "".join(self.blocks.values())
+
+    def finish(self) -> list[Turn]:
+        reserved = {id(slot) for slots in self.steered_slots.values() for slot in slots}
+        return [turn for turn in self.transcript if id(turn) not in reserved or turn.text]
+
+
+class _ApprovalFold:
+    def __init__(self, *, track_groups: bool = True) -> None:
+        self.track_groups = track_groups
+        self.decided: dict[str, bool] = {}
+        self.parked: set[str] = set()
+        self.batch: list[dict[str, Any]] = []
+        self.waiting = False
+        self.requested: list[dict[str, Any]] = []
+        self.sources: dict[str, str | None] = {}
+        self.groups: dict[str, str] = {}
+        self.approvals: dict[str, str] = {}
+        self.previous: str | None = None
+
+    def step(self, event: Event) -> None:
+        self._step_approvals(event)
+        if self.track_groups:
+            self._step_groups(event)
+
+    def _step_approvals(self, event: Event) -> None:
+        kind = event.type
+        if kind in ("run.queued", "run.started", "run.cancelled", "run.stop_requested"):
+            self.batch, self.waiting = [], False
+        elif kind == "approval.requested":
+            self.batch.append(event.data)
+            self.requested.append(event.data)
+        elif kind == "run.waiting":
+            self.waiting = True
+        elif kind == "approval.parked":
+            self.parked.add(event.data["approval_id"])
+        elif kind in ("approval.granted", "approval.denied", "question.answered"):
+            self.decided[event.data["approval_id"]] = kind in (
+                "approval.granted",
+                "question.answered",
+            )
+
+    def _step_groups(self, event: Event) -> None:
+        data = event.data
+        if event.type == "message.queued":
+            self.sources[data["message_id"]] = data.get("source_run")
+        elif event.type == "message.edited":
+            self.sources[data["message_id"]] = None
+        elif event.type == "approval.requested" and data.get("run_id") in self.groups:
+            self.approvals[data["approval_id"]] = self.groups[data["run_id"]]
+        elif event.type == "run.queued":
+            run_id = data["run_id"]
+            group = run_id
+            ids = data.get("message_ids") or [data.get("message_id")]
+            source_runs = {self.sources.get(message_id) for message_id in ids}
+            source = next(iter(source_runs)) if len(source_runs) == 1 else None
+            if source is not None:
+                group = source
+            elif data.get("trigger") == "approval":
+                late = data.get("late_call")
+                group = (
+                    self.approvals.get(late["approval_id"], run_id)
+                    if late
+                    else self.previous or run_id
+                )
+            self.groups[run_id] = group
+            self.previous = group
+
+    def undecided(self) -> list[dict[str, Any]]:
+        if not self.waiting:
+            return []
+        return [
+            req
+            for req in self.batch
+            if req["approval_id"] not in self.decided and req["approval_id"] not in self.parked
+        ]
+
+    def parked_list(self) -> list[dict[str, Any]]:
+        return [
+            req
+            for req in self.requested
+            if req["approval_id"] in self.parked and req["approval_id"] not in self.decided
+        ]
+
+
 def snapshot(session_id: str, events: list[Event]) -> Snapshot:
-    transcript: list[Turn] = []
-    blocks: dict[str, str] = {}
-    run_turns: dict[str, Turn] = {}
-    steered_slots: dict[str, list[Turn]] = {}
+    tx = _TranscriptFold()
+    run_fold = _RunFold(summaries=True)
+    queued_fold = _QueuedFold()
+    setup_fold = _SetupFold()
+    approval_fold = _ApprovalFold(track_groups=True)
+    paused = False
     for event in events:
-        match event.type:
-            case "user.message":
-                if event.data.get("steered") and (steered_run := event.data.get("run_id")):
-                    # Reserve a pre-steer assistant slot right before the steered message;
-                    # empty slots are pruned once the transcript finishes.
-                    slot = Turn(role="assistant", text="")
-                    steered_slots.setdefault(steered_run, []).append(slot)
-                    transcript.append(slot)
-                transcript.append(
-                    Turn(
-                        role="user",
-                        text=event.data["text"],
-                        seq=event.seq,
-                        attachments=event.data.get("attachments", []),
-                    )
-                )
-                blocks = {}
-            case "run.waiting" | "run.completed":
-                report = event.data.get("report")
-                run_id = event.data["run_id"]
-                slots = steered_slots.get(run_id, [])
-                if report:
-                    text = report_text(report)
-                    if not text:
-                        continue
-                else:
-                    segments = reply_segments(event.data.get("messages", []))
-                    for slot, seg in zip(slots, segments[:-1], strict=False):
-                        slot.text = seg
-                        slot.seq = event.seq
-                    text = segments[-1] if len(segments) > len(slots) else ""
-                    if not text:
-                        continue
-                if run_id not in run_turns:
-                    run_turns[run_id] = Turn(role="assistant", text="")
-                    transcript.append(run_turns[run_id])
-                run_turns[run_id].text = text
-                run_turns[run_id].seq = event.seq
-                run_turns[run_id].sources = event.data.get("sources")
-            case "task.completed" | "task.failed" | "task.paused" | "task.cancelled":
-                transcript.append(
-                    Turn(
-                        role="assistant",
-                        text=f"Task {event.data['task_id']}: {event.data['text']}",
-                        task_id=event.data["task_id"],
-                    )
-                )
-            case "background.finished":
-                # A reminder or a background command, posted by the server: no model turn.
-                transcript.append(
-                    Turn(
-                        role="assistant",
-                        text=event.data["text"],
-                        seq=event.seq,
-                        desktop_job_id=event.data.get("desktop_job_id"),
-                    )
-                )
-            case (
-                "routine.created"
-                | "routine.completed"
-                | "routine.failed"
-                | "routine.cancelled"
-                | "routine.needs_review"
-            ):
-                card = None
-                if event.data.get("routine_id") and event.data.get("title"):
-                    card = RoutineCard(
-                        routine_id=event.data["routine_id"],
-                        title=event.data["title"],
-                        kind=event.type.removeprefix("routine."),
-                        occurrence_id=event.data.get("occurrence_id"),
-                    )
-                if card or event.data.get("text"):
-                    transcript.append(
-                        Turn(
-                            role="assistant",
-                            text=event.data.get("text", ""),
-                            seq=event.seq,
-                            routine=card,
-                        )
-                    )
-            case "text.reset" | "text.delta":
-                # Logs written before text became live-only stored each streamed piece.
-                run_id = event.data["run_id"]
-                if run_id not in run_turns:
-                    run_turns[run_id] = Turn(role="assistant", text="")
-                    transcript.append(run_turns[run_id])
-                block = event.data.get("block", "legacy")
-                if event.type == "text.reset":
-                    request = event.data["request"] + ":"
-                    blocks = {
-                        key: value for key, value in blocks.items() if not key.startswith(request)
-                    }
-                else:
-                    blocks[block] = blocks.get(block, "") + event.data["text"]
-                run_turns[run_id].text = "".join(blocks.values())
-    recent = runs(events, summaries=True)
+        tx.step(event)
+        run_fold.step(event)
+        queued_fold.step(event)
+        setup_fold.step(event)
+        approval_fold.step(event)
+        if event.type in ("queue.paused", "queue.resumed"):
+            paused = event.type == "queue.paused"
+    recent = list(run_fold.states.values())
     state = recent[-1].status if recent else "idle"
-    paused = queue_paused(events)
     active = state in ("queued", "running", "stopping")
     if paused and state not in (
         "queued",
@@ -550,16 +703,14 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
         "needs_review",
     ):
         state = "paused"
-    groups = request_groups(events)
-    reserved = {id(slot) for slots in steered_slots.values() for slot in slots}
-    transcript = [turn for turn in transcript if id(turn) not in reserved or turn.text]
+    groups = approval_fold.groups
     return Snapshot(
         session_id=session_id,
         last_seq=events[-1].seq if events else 0,
         run_active=active,
         status=state,
         queue_paused=paused,
-        queued_messages=queued_messages(events),
+        queued_messages=list(queued_fold.pending.values()),
         recent_runs=recent[-20:],
         pending_approvals=[
             PendingApproval.model_validate(
@@ -568,41 +719,19 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
                     "request_id": request.get("request_id") or groups.get(request.get("run_id")),
                 }
             )
-            for request in [*undecided_approvals(events), *parked_approvals(events)]
+            for request in [*approval_fold.undecided(), *approval_fold.parked_list()]
         ],
-        pending_setup=pending_setups(events),
-        transcript=transcript,
+        pending_setup=setup_fold.pending(),
+        transcript=tx.finish(),
     )
 
 
 def request_groups(events: list[Event]) -> dict[str, str]:
     """Group only recorded source runs; a new or edited message starts a new group."""
-    sources: dict[str, str | None] = {}
-    groups: dict[str, str] = {}
-    approvals: dict[str, str] = {}
-    previous: str | None = None
+    fold = _ApprovalFold(track_groups=True)
     for event in events:
-        data = event.data
-        if event.type == "message.queued":
-            sources[data["message_id"]] = data.get("source_run")
-        elif event.type == "message.edited":
-            sources[data["message_id"]] = None
-        elif event.type == "approval.requested" and data.get("run_id") in groups:
-            approvals[data["approval_id"]] = groups[data["run_id"]]
-        elif event.type == "run.queued":
-            run_id = data["run_id"]
-            group = run_id
-            ids = data.get("message_ids") or [data.get("message_id")]
-            source_runs = {sources.get(message_id) for message_id in ids}
-            source = next(iter(source_runs)) if len(source_runs) == 1 else None
-            if source is not None:
-                group = source
-            elif data.get("trigger") == "approval":
-                late = data.get("late_call")
-                group = approvals.get(late["approval_id"], run_id) if late else previous or run_id
-            groups[run_id] = group
-            previous = group
-    return groups
+        fold._step_groups(event)
+    return fold.groups
 
 
 def waiting_batch(events: list[Event]) -> list[dict[str, Any]]:
@@ -637,25 +766,19 @@ def undecided_approvals(events: list[Event]) -> list[dict[str, Any]]:
     """Requests the latest waiting run still needs an answer for before it can resume.
 
     A parked request is not one of them: its run moved on, and it waits on its own."""
-    decided, parked = decisions(events), parked_ids(events)
-    return [
-        req
-        for req in waiting_batch(events)
-        if req["approval_id"] not in decided and req["approval_id"] not in parked
-    ]
+    fold = _ApprovalFold(track_groups=False)
+    for event in events:
+        fold._step_approvals(event)
+    return fold.undecided()
 
 
 def parked_approvals(events: list[Event]) -> list[dict[str, Any]]:
     """Requests set aside when the owner sent another message first. Each stays open and
     approvable until the owner decides it or bud withdraws it (THE-169)."""
-    decided, parked = decisions(events), parked_ids(events)
-    return [
-        event.data
-        for event in events
-        if event.type == "approval.requested"
-        and event.data["approval_id"] in parked
-        and event.data["approval_id"] not in decided
-    ]
+    fold = _ApprovalFold(track_groups=False)
+    for event in events:
+        fold._step_approvals(event)
+    return fold.parked_list()
 
 
 def model_history(events: list[Event]) -> list[ModelMessage]:

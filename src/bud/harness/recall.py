@@ -13,7 +13,7 @@ import re
 import sqlite3
 import struct
 from collections.abc import Collection, Generator, Iterable, Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -25,6 +25,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai_harness import Memory
 
 from bud.config import Settings
+from bud.core import db as core_db
 from bud.core.events import Event
 from bud.workspace import list_workspace_files, read_workspace_text
 
@@ -234,7 +235,7 @@ class Recall:
 
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        with core_db.connect(self.path, timeout=5) as db:
             yield db
 
     async def _embed(self, texts: list[str]) -> list[list[float]] | None:

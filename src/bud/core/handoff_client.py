@@ -4,10 +4,9 @@ import argparse
 import hashlib
 import json
 import os
-import sqlite3
 import sys
 import time
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from getpass import getpass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,6 +15,7 @@ from uuid import uuid4
 import httpx
 
 from bud.config import LOCAL_URL, get_settings
+from bud.core import db as core_db
 from bud.core.auth import owner_token
 from bud.core.browser_delivery import BrowserForm
 from bud.core.browser_worker import browser_step, local_browser
@@ -86,17 +86,16 @@ def work_once(client: httpx.Client, state: Path, browser: httpx.Client | None = 
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if state.stat().st_mode & 0o077 or state.stat().st_uid != os.getuid():
         raise ValueError("The desktop receipt directory must be private and owned by you.")
-    with closing(sqlite3.connect(state / "receipts.db", timeout=45)) as db:
+    with core_db.transaction(state / "receipts.db", timeout=45) as db:
         db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY, sha256 TEXT)")
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            previous = db.execute("SELECT sha256 FROM receipts WHERE id = ?", (step,)).fetchone()
-            if previous:
-                digest = previous[0]
-            else:
-                file = client.get(f"{WORKER_PATH}/{step}/file").raise_for_status()
-                digest = hashlib.sha256(file.content).hexdigest()
-                db.execute("INSERT INTO receipts VALUES (?, ?)", (step, digest))
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute("SELECT sha256 FROM receipts WHERE id = ?", (step,)).fetchone()
+        if previous:
+            digest = previous[0]
+        else:
+            file = client.get(f"{WORKER_PATH}/{step}/file").raise_for_status()
+            digest = hashlib.sha256(file.content).hexdigest()
+            db.execute("INSERT INTO receipts VALUES (?, ?)", (step, digest))
     client.put(
         WORKER_PATH, json={"step_id": step, "sha256": digest, "platform": sys.platform}
     ).raise_for_status()
