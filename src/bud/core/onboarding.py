@@ -453,7 +453,6 @@ def onboarding_snapshot(
     chatgpt_login: ChatGPTLoginManager,
     *,
     has_model: bool,
-    simulate: bool,
     active_model: str | None,
 ) -> dict[str, Any]:
     """Return owner-safe setup status for the Mac onboarding and Settings views."""
@@ -470,7 +469,7 @@ def onboarding_snapshot(
         }
     return {
         "has_model": has_model,
-        "needs_onboarding": not simulate and not has_model,
+        "needs_onboarding": not has_model,
         "active_model": active_model,
         "config_path": str(resolve_config_env_path(settings)),
         "chatgpt": chatgpt_login.snapshot(),

@@ -355,7 +355,7 @@ async def test_http_endpoint_and_snapshot_parity_for_multiple_steers(tmp_path, m
         lambda *args, **kwargs: FunctionToolset([Tool(slow_step, takes_ctx=False)]),
     )
     monkeypatch.setattr(
-        "bud.core.server.load_policy",
+        "bud.composio.tools.policy",
         lambda: Policy(tools={"slow_step": "allow"}),
     )
     spec = ModelSpec(provider="openai", name="scripted", tier="fast", input=0, output=0, cached=0)
@@ -373,7 +373,7 @@ async def test_http_endpoint_and_snapshot_parity_for_multiple_steers(tmp_path, m
 
     monkeypatch.setattr("bud.core.server.Runner", make_runner)
     token = "test-token-12345678901234567890"
-    app = _create_app(settings, SecretStr(token), None, simulate=True, model_id=None)
+    app = _create_app(settings, SecretStr(token), None, model_id=None)
     headers = {"Authorization": f"Bearer {token}"}
     try:
         async with app.router.lifespan_context(app):

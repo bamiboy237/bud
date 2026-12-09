@@ -61,7 +61,6 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
     install_p.add_argument("--version", help="install a specific GitHub release tag")
     install_p.add_argument("--no-app", action="store_true", help="skip installing Bud.app")
     install_p.add_argument("--no-service", action="store_true", help="skip LaunchAgent setup")
-    install_p.add_argument("--tui", action="store_true", help="also build and bundle bud-tui")
 
     update_p = commands.add_parser("update", help="safely update daily-driver Bud with backup")
     update_p.add_argument("--check", action="store_true", help="check GitHub Releases only")
@@ -124,7 +123,6 @@ def _install(args: argparse.Namespace) -> None:
                 repo_source,
                 stage / "bundle",
                 build_app=not args.no_app and sys.platform == "darwin",
-                build_tui=args.tui,
             )
         else:
             release = fetch_github_release(args.repo, tag=args.version)

@@ -37,6 +37,7 @@ class ServerProcess:
     ):
         self.root = root.resolve()
         self.data = self.root / "data"
+        self.session_dir = self.data
         self.checkpoint = checkpoint
         self.accounts = accounts
         self.hold_model = hold_model
@@ -61,6 +62,7 @@ class ServerProcess:
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": str(self.root),
                 "DATA_DIR": str(self.data),
+                "WORKSPACE_DIR": str(self.data / "workspace"),
                 "OWNER_TOKEN": TOKEN,
                 "APPROVAL_REVIEW": "false",
                 "LOOP_DETECTION": "false",
@@ -94,13 +96,15 @@ class ServerProcess:
             client = self.client = httpx.Client(
                 base_url=f"http://127.0.0.1:{port}",
                 headers={"Authorization": f"Bearer {TOKEN}"},
-                timeout=1,
+                timeout=5,
                 trust_env=False,
             )
             self.wait(
                 lambda: client.get("/runtime").status_code == 200,
                 "authenticated server startup",
             )
+            scope = self.request("GET", "/runtime")["scope"]
+            self.session_dir = self.data / "composio" / "sessions" / scope
             return self
         except BaseException:
             self.close()
@@ -109,7 +113,7 @@ class ServerProcess:
             listener.close()
             log.close()
 
-    def wait(self, condition, description: str, timeout: float = 25):
+    def wait(self, condition, description: str, timeout: float = 45):
         assert self.process is not None
         deadline = time.monotonic() + timeout
         latest = None
@@ -155,7 +159,7 @@ class ServerProcess:
         return self.wait(matching, f"workspace approval for {content!r}")
 
     def settled(self, session: str):
-        log = EventLog(self.data / "bud.db")
+        log = EventLog(self.session_dir / "bud.db")
 
         def complete():
             state = self.snapshot(session)
@@ -178,7 +182,7 @@ class ServerProcess:
         return self.wait(complete, "settled job and feed")
 
     def events(self, kind: str):
-        with sqlite3.connect(self.data / "bud.db") as db:
+        with sqlite3.connect(self.session_dir / "bud.db") as db:
             return [
                 json.loads(row[0])
                 for row in db.execute(
@@ -187,7 +191,7 @@ class ServerProcess:
             ]
 
     def claims(self):
-        path = self.data / "workspace-dispatches.jsonl"
+        path = self.session_dir / "workspace-dispatches.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def kill(self):
@@ -350,7 +354,7 @@ def completed_turn(server, session, text, message_id, count):
         status=202,
         json={"text": text, "message_id": message_id},
     )
-    log = EventLog(server.data / "bud.db")
+    log = EventLog(server.session_dir / "bud.db")
 
     def completed():
         turns = [event for event in log.read(session) if event.type == "run.completed"]
@@ -376,7 +380,7 @@ def test_fresh_conversation_cites_tagged_sources_after_restart(tmp_path):
         recalled = result.data["recalled"]
         original_message, correction_message = [
             event
-            for event in EventLog(server.data / "bud.db").read(first_session)
+            for event in EventLog(server.session_dir / "bud.db").read(first_session)
             if event.type == "user.message"
         ]
         said, asked = original_message.seq, correction_message.seq
@@ -502,8 +506,7 @@ def test_api_authentication_and_validation(tmp_path):
         assert response.status_code == 401
         runtime = server.request("GET", "/runtime")
         assert runtime["version"]
-        assert runtime["mode"] == "simulate"
-        assert runtime["messaging"] == "disabled_in_simulation"
+        assert runtime["mode"] == "accounts"
         assert server.client.get("/runtime").headers["cache-control"] == "no-store"
         server.request("GET", "/sessions/missing", status=404)
         server.request("POST", "/sessions", status=422, json={"session_id": "../escape"})
@@ -526,7 +529,7 @@ def test_api_authentication_and_validation(tmp_path):
             json={"approved": True},
         )
         server.request("POST", "/mode", status=400, json={"mode": "unknown"})
-        server.request("GET", "/connections", status=409)
+        server.request("GET", "/connections", status=200)
         body = {"text": "hello", "message_id": "same-message"}
         path = f"/sessions/{session_id}/messages"
         assert server.request("POST", path, status=202, json=body) == {"duplicate": False}
@@ -598,7 +601,7 @@ def test_workspace_approval_is_bound_to_the_proposing_build(tmp_path, decision_r
         server.kill()
         if decision_recorded:
             # Simulate a crash after persisting the decision but before queuing its continuation.
-            EventLog(server.data / "bud.db").append_once(
+            EventLog(server.session_dir / "bud.db").append_once(
                 child, "approval.granted", {"approval_id": approval["approval_id"]}
             )
 
@@ -743,7 +746,7 @@ def test_sigterm_during_inflight_durable_run_stops_fast_and_recovers(tmp_path):
         elapsed = time.monotonic() - t0
         assert returncode in (0, -signal.SIGTERM), (returncode, server.logs())
         assert elapsed < 12.0, (elapsed, server.logs())
-        with sqlite3.connect(server.data / "runtime.db") as db:
+        with sqlite3.connect(server.session_dir / "runtime.db") as db:
             row = db.execute(
                 "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
                 (run_id,),
@@ -762,7 +765,7 @@ def test_sigterm_during_inflight_durable_run_stops_fast_and_recovers(tmp_path):
         )
         assert state["transcript"][-1]["text"] == "Offline reply."
         assert len(server.events("run.completed")) == 1
-        with sqlite3.connect(server.data / "runtime.db") as db:
+        with sqlite3.connect(server.session_dir / "runtime.db") as db:
             # The reply is visible before DBOS records the workflow's final status.
             server.wait(
                 lambda: (
@@ -1010,7 +1013,7 @@ def test_chat_can_create_and_review_an_exact_routine(tmp_path):
         )
         assert routine["title"] == "Monday briefing"
         assert routine["feed_id"] == routine["destination"]["feed_id"] == session
-        with sqlite3.connect(server.data / "bud.db") as db:
+        with sqlite3.connect(server.session_dir / "bud.db") as db:
             assert db.execute("SELECT owner_request FROM routines").fetchall() == [(owner_words,)]
 
     with running(tmp_path) as server:

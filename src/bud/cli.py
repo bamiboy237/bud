@@ -18,17 +18,13 @@ from bud.composio.binding import ConnectionError
 from bud.config import LOCAL_URL, get_settings
 from bud.core import handoff_client
 from bud.core.auth import OwnerAuthError
-from bud.core.client import chat
-from bud.evals.runner import evaluate
 from bud.gateway import Ledger, NoModelAvailable, build_gateway
 from bud.gateway.chatgpt import ChatGPTError, ChatGPTStore, login, refresh_models
 from bud.gateway.errors import error_summary
 from bud.gateway.registry import ModelConfigurationError, Tier, load_registry
-from bud.photon_config import PhotonSetupError
 from bud.release import ReleaseError
 from bud.release import commands as release_commands
 from bud.tracing import TracingSetupError
-from bud.world.store import World
 
 SHUTDOWN_SECONDS = 3
 
@@ -106,23 +102,6 @@ def costs() -> None:
         )
     print(f"\nMetered API total: ${sum(row.cost_usd for row in rows):.6f}")
     print("Subscription tokens use the ChatGPT plan; its subscription fee is not allocated here.")
-
-
-def world(action: str) -> None:
-    store = World(get_settings().data_dir / "world.db")
-    if action == "reset":
-        store.reset()
-        print("World reset to its seed.")
-        return
-    state = store.snapshot()
-    print(f"Now: {store.now}. {len(state['messages'])} messages, {len(state['events'])} events.")
-    print("\nSent or drafted by bud:")
-    for message in state["messages"]:
-        if message["id"].startswith(("t-", "draft-")):
-            print(f"  [{message['folder']}] to {message['recipients']}: {message['body'][:70]}")
-    print("\nCalendar:")
-    for event in state["events"]:
-        print(f"  {event['start']} to {event['end'][11:16]}  {event['title']}")
 
 
 def connect(toolkit: str, no_browser: bool) -> None:
@@ -222,8 +201,6 @@ def _main(argv: list[str] | None = None) -> None:
         help="use the saved ChatGPT catalog without acquiring its credential lease",
     )
     commands.add_parser("costs", help="print spend by day and model")
-    world_parser = commands.add_parser("world", help="inspect or reset the simulated world")
-    world_parser.add_argument("action", choices=["show", "reset"])
     connect_parser = commands.add_parser("connect", help="connect an account through Composio")
     connect_parser.add_argument("toolkit", choices=["gmail", "calendar"])
     connect_parser.add_argument(
@@ -236,32 +213,7 @@ def _main(argv: list[str] | None = None) -> None:
     grants_parser.add_argument("action", nargs="?", choices=["list", "revoke"], default="list")
     grants_parser.add_argument("tool", nargs="?", help="tool name to revoke")
     grants_parser.add_argument("--url", default=LOCAL_URL)
-    eval_parser = commands.add_parser("eval", help="run the task suite on the simulated world")
-    eval_parser.add_argument("--trials", type=int, default=3)
-    eval_parser.add_argument("--task", help="run one task by id")
-    eval_parser.add_argument(
-        "--mode",
-        choices=["strict", "auto"],
-        default="strict",
-        help="approval mode; auto reviews every write with the approval reviewer",
-    )
-    eval_parser.add_argument(
-        "--profile",
-        help="operating profile name or JSON path (defaults to the active profile)",
-    )
-    eval_parser.add_argument(
-        "--probe",
-        action="store_true",
-        help="test the approval reviewer directly on hand-written good and bad calls",
-    )
-    serve_parser = commands.add_parser(
-        "serve", help="run bud and its configured iMessage connection on localhost"
-    )
-    serve_parser.add_argument(
-        "--simulate",
-        action="store_true",
-        help="use the simulated inbox and calendar instead of real accounts",
-    )
+    serve_parser = commands.add_parser("serve", help="run bud on localhost")
     serve_parser.add_argument("--model", help="pin a model ID from `bud models`, without fallback")
     serve_parser.add_argument(
         "--profile",
@@ -270,10 +222,6 @@ def _main(argv: list[str] | None = None) -> None:
     serve_parser.add_argument("--host", help="bind host (defaults to BUD_HOST or 127.0.0.1)")
     serve_parser.add_argument("--port", type=int, help="bind port (defaults to BUD_PORT or 8420)")
     serve_parser.add_argument("--home", help="Bud home folder (defaults to checkout or ~/.bud)")
-    chat_parser = commands.add_parser("chat", help="open or attach to a session")
-    chat_parser.add_argument("session", nargs="?", help="session id to attach to")
-    chat_parser.add_argument("--new", action="store_true", help="start a separate conversation")
-    chat_parser.add_argument("--url", default=LOCAL_URL)
     handoff_client.arguments(commands)
     release_commands.add_parsers(commands)
     args = parser.parse_args(argv)
@@ -288,21 +236,12 @@ def _main(argv: list[str] | None = None) -> None:
         asyncio.run(models(cached=args.cached))
     elif args.command == "costs":
         costs()
-    elif args.command == "world":
-        world(args.action)
     elif args.command == "connect":
         connect("googlecalendar" if args.toolkit == "calendar" else args.toolkit, args.no_browser)
     elif args.command == "connections":
         connections()
     elif args.command == "grants":
         grants(args.action, args.tool, args.url)
-    elif args.command == "eval":
-        if args.probe:
-            from bud.evals.probe import probe
-
-            probe(args.trials)
-        else:
-            evaluate(args.trials, args.task, args.mode, profile_selector=args.profile)
     elif args.command == "serve":
         from bud.core.server import create_app
         from bud.harness.operating_profile import OperatingProfileStore, resolve_operating_profile
@@ -322,20 +261,15 @@ def _main(argv: list[str] | None = None) -> None:
             if args.profile is not None
             else None
         )
-        mode = "simulated tools" if args.simulate else "real accounts"
-        print(f"Starting bud with {mode} at http://{host}:{port}.", flush=True)
+        print(f"Starting bud at http://{host}:{port}.", flush=True)
         with tracing(settings):
-            app = create_app(simulate=args.simulate, model_id=args.model, operating_profile=profile)
-            # Event streams never end on their own; without a limit, one connected client (TUI,
-            # Mac app) keeps a stopped server alive forever, holding bud.lock.
+            app = create_app(model_id=args.model, operating_profile=profile)
+            # Event streams never end on their own; without a limit, one connected client
+            # keeps a stopped server alive forever, holding bud.lock.
             # Clients resume by seq.
             uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=SHUTDOWN_SECONDS)
     elif args.command == "desktop":
         handoff_client.main(args)
-    elif args.command == "chat":
-        if args.new and args.session:
-            parser.error("Use either a session ID or --new, not both.")
-        asyncio.run(chat(args.url, args.session, new=args.new))
     elif release_commands.handle_command(args):
         return
     else:
@@ -354,7 +288,6 @@ def main(argv: list[str] | None = None) -> None:
         NoModelAvailable,
         OwnerAuthError,
         ConnectionError,
-        PhotonSetupError,
         ModelConfigurationError,
         TracingSetupError,
         ReleaseError,

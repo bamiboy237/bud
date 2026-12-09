@@ -22,12 +22,6 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.14"
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: stable
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: tui
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: mac/.build
@@ -57,7 +51,6 @@ jobs:
               Path(sys.argv[1]),
               Path(sys.argv[2]),
               build_app=True,
-              build_tui=True,
           )
           PY
           version=$(uv run python -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/staging/bundle/manifest.json")

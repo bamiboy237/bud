@@ -303,7 +303,6 @@ def build_local_release(
     staging_dir: Path,
     *,
     build_app: bool = True,
-    build_tui: bool = False,
     app_path: Path | None = None,
 ) -> Path:
     """Build a release bundle directly from a local git checkout."""
@@ -349,21 +348,6 @@ def build_local_release(
         if not built_app.is_dir():
             raise UpdateError(f"Expected built app at {built_app}.")
         shutil.copytree(built_app, staging_dir / "Bud.app", symlinks=True)
-
-    tui_bin = repo / "tui" / "target" / "release" / "bud-tui"
-    if build_tui and (repo / "tui" / "Cargo.toml").is_file():
-        cargo = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / "cargo")
-        if os.access(cargo, os.X_OK):
-            code, _, stderr = _default_runner(
-                [cargo, "build", "--release", "--locked"], cwd=repo / "tui"
-            )
-            if code != 0:
-                raise UpdateError(f"Rust TUI build failed: {stderr.strip()}")
-    if tui_bin.is_file():
-        bin_dir = staging_dir / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(tui_bin, bin_dir / "bud-tui")
-        (bin_dir / "bud-tui").chmod(0o755)
 
     manifest = {
         "version": version,
@@ -431,11 +415,6 @@ def _populate_release_assets(
     bud_link = bin_dir / "bud"
     if venv_bud.exists() and not bud_link.exists() and not bud_link.is_symlink():
         os.symlink(Path("..") / "venv" / "bin" / "bud", bud_link)
-
-    bundle_tui = bundle_dir / "bin" / "bud-tui"
-    if bundle_tui.is_file():
-        shutil.copy2(bundle_tui, bin_dir / "bud-tui")
-        (bin_dir / "bud-tui").chmod(0o755)
 
     bundle_app = bundle_dir / "Bud.app"
     if bundle_app.is_dir():
@@ -764,11 +743,6 @@ def apply_update(
             _atomic_symlink(
                 home / "bin" / "bud",
                 Path("..") / "releases" / "current" / "bin" / "bud",
-            )
-        tui_bin = current_link / "bin" / "bud-tui"
-        if tui_bin.exists():
-            _atomic_symlink(
-                home / "bin" / "bud-tui", Path("..") / "releases" / "current" / "bin" / "bud-tui"
             )
 
         data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)

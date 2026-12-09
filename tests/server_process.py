@@ -223,7 +223,7 @@ def checkpoint_dispatch(stack: ExitStack, data_dir: Path, checkpoint: str) -> No
 
         @contextmanager
         def before_directory(path):
-            if path == data_dir:
+            if path.parent.name == "sessions" and path.parent.parent.name == "composio":
                 reached()
             with directory(path) as fd:
                 yield fd
@@ -231,12 +231,12 @@ def checkpoint_dispatch(stack: ExitStack, data_dir: Path, checkpoint: str) -> No
         stack.enter_context(patch.object(workspace, "_directory", before_directory))
     elif checkpoint == "after_claim":
         fsync = os.fsync
-        ledger = data_dir / "workspace-dispatches.jsonl"
 
         def after_fsync(fd):
             fsync(fd)
-            if ledger.exists():
-                actual, expected = os.fstat(fd), ledger.stat()
+            actual = os.fstat(fd)
+            for ledger in (data_dir / "composio" / "sessions").glob("*/workspace-dispatches.jsonl"):
+                expected = ledger.stat()
                 if (actual.st_dev, actual.st_ino) == (expected.st_dev, expected.st_ino):
                     reached()
 
@@ -327,7 +327,7 @@ def main() -> None:
         accounts = os.environ.get("BUD_TEST_ACCOUNTS") == "1"
         if accounts:
             stack.enter_context(patch.object(server, "Connections", fake_accounts))
-        app = server.create_app(simulate=not accounts)
+        app = server.create_app()
         if args.checkpoint:
             checkpoint_dispatch(stack, get_settings().data_dir, args.checkpoint)
         with socket.socket(fileno=args.fd) as listener:

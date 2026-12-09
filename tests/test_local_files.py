@@ -173,21 +173,6 @@ def test_every_local_read_asks_in_every_mode(mode):
         assert tool in policy.no_grants
 
 
-def test_imessage_asks_by_file_name():
-    from bud.photon_ui import action_preview
-
-    text = action_preview(
-        {
-            "approval_id": "a1",
-            "tool": "read_local_file",
-            "args": {"path": "~/Documents/plan.pdf"},
-            "review": {"details": "Opens /Users/me/Documents/plan.pdf"},
-        }
-    )
-    assert text.startswith("Can I read plan.pdf?")
-    assert "Opens /Users/me/Documents/plan.pdf" in text
-
-
 async def test_a_refused_path_is_denied_without_a_card_or_running(home, tools):
     from pydantic_ai import RunContext, Tool
     from pydantic_ai.models.test import TestModel

@@ -43,13 +43,12 @@ def never_reviewed(name: str) -> bool:
 
 
 def self_hosted_writes() -> frozenset[str]:
-    """Writes to bud's own workspace, memory, and the simulated world, minus sends."""
+    """Writes to bud's own workspace and memory, minus sends."""
     from bud.harness.memory import MEMORY_RULES
     from bud.workspace import WRITE_TOOLS as WORKSPACE_WRITE_TOOLS
-    from bud.world.tools import WRITE_TOOLS as WORLD_WRITE_TOOLS
 
     memory = {name for name, action in MEMORY_RULES.items() if action == "ask"}
-    return frozenset((WORLD_WRITE_TOOLS | WORKSPACE_WRITE_TOOLS | memory) - PROTECTED)
+    return frozenset((WORKSPACE_WRITE_TOOLS | memory) - PROTECTED)
 
 
 def workspace_writes() -> frozenset[str]:
@@ -78,18 +77,9 @@ def reviewable_tools() -> frozenset[str]:
 
 def consequential_tools() -> frozenset[str]:
     """Calls that reach outward, whose targets matter: sends and account writes, shell and
-    background commands, browser steps, network access, reminders, and the simulated world's
-    writes. The taint check (bud.harness.taint) looks at these; protected tools also match by
-    prefix (is_protected). A private note or memory is not here: its text has no target."""
+    background commands, browser steps, network access, and reminders."""
     from bud.browser import STEPS as BROWSER_STEPS
     from bud.core.background import STARTS as BACKGROUND_STARTS
     from bud.shell import NETWORK_COMMAND, NETWORK_TOOL
-    from bud.world.tools import WRITE_TOOLS as WORLD_WRITE_TOOLS
 
-    return (
-        PROTECTED
-        | {NETWORK_COMMAND, NETWORK_TOOL}
-        | BROWSER_STEPS
-        | BACKGROUND_STARTS
-        | WORLD_WRITE_TOOLS
-    )
+    return PROTECTED | {NETWORK_COMMAND, NETWORK_TOOL} | BROWSER_STEPS | BACKGROUND_STARTS

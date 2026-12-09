@@ -123,7 +123,7 @@ async def test_unconfigured_server_starts_and_hot_reloads_keys_in_place(
 
     monkeypatch.setattr("bud.core.server.Runner", non_durable_runner)
     token = "onboarding-test-" + "a" * 43
-    app = _create_app(settings, SecretStr(token), None, simulate=False, model_id=None)
+    app = _create_app(settings, SecretStr(token), None, model_id=None)
     runner = created[0]
 
     try:
@@ -311,7 +311,7 @@ async def test_chatgpt_login_manager_start_complete_and_logout(
 
     monkeypatch.setattr("bud.core.server.Runner", non_durable_runner)
     token = "chatgpt-test-" + "b" * 43
-    app = _create_app(settings, SecretStr(token), None, simulate=False, model_id=None)
+    app = _create_app(settings, SecretStr(token), None, model_id=None)
     runner = created[0]
 
     loop = asyncio.get_running_loop()

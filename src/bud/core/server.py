@@ -6,12 +6,11 @@ It creates sessions, accepts messages, and streams session events as server-sent
 import asyncio
 import contextlib
 import fcntl
-import hashlib
 import logging
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Lock
@@ -42,7 +41,7 @@ from bud.core.background import TOOLS as BACKGROUND_TOOLS
 from bud.core.background import Background
 from bud.core.browser_delivery import local_routes
 from bud.core.browser_view import BrowserView
-from bud.core.composition import compose_runner, compose_world_harness
+from bud.core.composition import compose_runner
 from bud.core.events import Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
@@ -64,6 +63,7 @@ from bud.core.projection import (
     parked_approvals,
     undecided_approvals,
 )
+from bud.core.redesign_api import register_redesign_routes
 from bud.core.routines import (
     DEFAULT_APPROVAL_EXPIRY_SECONDS,
     MissedRunPolicy,
@@ -90,7 +90,7 @@ from bud.core.setup import (
 from bud.core.workspace_home import display_path, workspace_home
 from bud.gateway import NoModelAvailable, build_gateway
 from bud.gateway.chatgpt import ChatGPTError
-from bud.harness.actions import Policy, load_policy
+from bud.harness.actions import Policy
 from bud.harness.agent import Harness
 from bud.harness.ask import MAX_QUESTIONS, AskAnswer
 from bud.harness.grants import Grants
@@ -105,7 +105,6 @@ from bud.harness.review import ToolReviewer, build_reviewer
 from bud.harness.taint import KnownAddresses
 from bud.limits import MAX_MESSAGE_CHARS
 from bud.logs import guard_logs
-from bud.photon_config import PhotonConfig
 from bud.shell import GUIDANCE as SHELL_GUIDANCE
 from bud.shell import NETWORK_TOOL, SHELL_TOOLS, NetworkGrants
 from bud.shell import available as shell_available
@@ -134,7 +133,6 @@ from bud.workspace import READ_TOOLS as WORKSPACE_READ_TOOLS
 from bud.workspace import WRITE_TOOLS as WORKSPACE_WRITE_TOOLS
 from bud.workspace import build_tools as build_workspace_tools
 from bud.workspace import read_capabilities as workspace_read_capabilities
-from bud.world.store import World
 
 logger = logging.getLogger(__name__)
 # Workspace reads that never ask: the harness FileSystem tools and read_document.
@@ -378,7 +376,6 @@ def allow_file_tools(policy: Policy) -> None:
 
 def create_app(
     *,
-    simulate: bool = False,
     model_id: str | None = None,
     operating_profile: OperatingProfile | None = None,
 ) -> FastAPI:
@@ -387,21 +384,17 @@ def create_app(
     settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     # This lock spans all account generations, before any live sessions, tools,
     # recovery or runners can be constructed. A scoped DB lock alone is too late.
-    live_lock = (
-        None if simulate else hold_single_server_lock(settings.data_dir / "live-server.lock")
-    )
+    live_lock = hold_single_server_lock(settings.data_dir / "live-server.lock")
     try:
         return _create_app(
             settings,
             token,
             live_lock,
-            simulate=simulate,
             model_id=model_id,
             operating_profile=operating_profile,
         )
     except BaseException:
-        if live_lock is not None:
-            live_lock.close()
+        live_lock.close()
         raise
 
 
@@ -410,19 +403,11 @@ def _create_app(
     token: SecretStr,
     live_lock: TextIO | None,
     *,
-    simulate: bool,
     model_id: str | None,
     operating_profile: OperatingProfile | None = None,
 ) -> FastAPI:
-    connections = None
-    binding = None
-    photon = None
     setup_journal = None
     setup: SetupRegistry | None = None
-    world: World | None = None
-    account_scope: str | None = None
-    # Bud's own Browse relay, and a `browse pair` waiting for the extension; the pairing
-    # stops when the server stops.
     bud_home = os.environ.get("BUD_HOME", "").strip()
     default_browse_home = Path(bud_home).expanduser() / "browse" if bud_home else browser.RELAY_HOME
     browse_home = (
@@ -434,16 +419,9 @@ def _create_app(
     pairing = browser.Pairing(relay)
     browser_view: BrowserView | None = None
 
-    # Set by the account branch: reloads the tool list after a new app connects.
-    refresh_tools: Callable[[], None] = _noop
     refresh_lock = Lock()
     loaded: dict[str, Any] = {}
-    account_toolset: (
-        Callable[[AccountBinding | None, Path | None], CombinedToolset[None]] | None
-    ) = None
 
-    # The approval mode applies to the harness policy after composition (the
-    # Harness unions memory/skill rules in), one seam for every tool class.
     profile_store = ProfileStore(settings.data_dir / "approval-mode.json")
     approval_mode = profile_store.load()
     active_profile = operating_profile or resolve_operating_profile(
@@ -455,202 +433,137 @@ def _create_app(
         if settings.tool_result_retention_hours != 24
         else None
     )
-    if not simulate and any(
-        (
-            settings.photon_api_key,
-            settings.photon_project_id,
-            settings.photon_owner_handle,
-            settings.photon_agent_handle,
-        )
-    ):
-        # Partial/invalid configuration fails before account construction/recovery.
-        photon = PhotonConfig.load(settings)
-    messaging_state = {
-        "status": "disabled_in_simulation"
-        if simulate
-        else "starting"
-        if photon
-        else "not_configured"
+    from bud.composio.tools import (
+        PROFILE,
+        READ_TOOLS,
+        build_toolset,
+        policy,
+    )
+
+    connections = Connections(settings)
+    binding = connections.capture_binding()
+    accounts = binding.accounts
+    # One session folder across account generations; approvals carry their generation.
+    account_scope = connections.store.session_scope(binding)
+    session_dir = connections.folder / "sessions" / account_scope
+    session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db_path = session_dir / "bud.db"
+    workspace = workspace_home(settings)
+    background = build_background(workspace, session_dir, private_folders(settings))
+    gateway = build_gateway(
+        settings,
+        providers={"openai-chatgpt", "openai", "meta", "mistral", "deepseek"},
+        model_id=model_id,
+    )
+    tools_policy = policy()
+    tools_policy.tools.update(dict.fromkeys(WEB_READ_TOOLS, "allow"))
+    allow_file_tools(tools_policy)
+    tools_policy.tools["setup_capability"] = "allow"
+    browsing = settings.browser_tools
+    consent = browser.Consent(settings.data_dir / "browser-consent.json")
+    if browsing:
+        browser_view = BrowserView(settings.data_dir / "browser-private", consent, relay)
+    setup = setup_registry(connections)
+    if browsing:
+        browser.allow_tools(tools_policy)
+        setup.register("browser", browser.setup_entry(pairing))
+    setup_journal = SetupJournal()
+    loaded = {
+        "binding": binding,
+        "accounts": frozenset(accounts),
+        "browse": browser.executable() if browsing else None,
     }
-    if not simulate:
-        from bud.composio.tools import (
-            PROFILE,
-            READ_TOOLS,
-            build_toolset,
-            policy,
-        )
 
-        connections = Connections(settings)
-        binding = connections.capture_binding()
-        accounts = binding.accounts
-        # One session folder across account generations; approvals carry their generation.
-        account_scope = connections.store.session_scope(binding)
-        session_dir = connections.folder / "sessions" / account_scope
-        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        db_path = session_dir / "bud.db"
-        workspace = workspace_home(settings)
-        background = build_background(workspace, session_dir, private_folders(settings))
-        gateway = build_gateway(
-            settings,
-            providers={"openai-chatgpt", "openai", "meta", "mistral", "deepseek"},
-            model_id=model_id,
-        )
-        tools_policy = policy()
-        tools_policy.tools.update(dict.fromkeys(WEB_READ_TOOLS, "allow"))
-        allow_file_tools(tools_policy)
-        tools_policy.tools["setup_capability"] = "allow"
-        browsing = settings.browser_tools
-        consent = browser.Consent(settings.data_dir / "browser-consent.json")
-        if browsing:
-            browser_view = BrowserView(settings.data_dir / "browser-private", consent, relay)
-        setup = setup_registry(connections)
-        if browsing:
-            browser.allow_tools(tools_policy)
-            setup.register("browser", browser.setup_entry(pairing))
-        setup_journal = SetupJournal()
-        loaded = {
-            "binding": binding,
-            "accounts": frozenset(accounts),
-            "browse": browser.executable() if browsing else None,
-        }
+    def browser_toolsets(browse: Path | None) -> list[AbstractToolset[None]]:
+        if browse is None:
+            return []
+        return [
+            browser.toolset(browse, consent, relay, browser_view),
+            FunctionToolset(browser.control_tools(consent, relay, view=browser_view)),
+        ]
 
-        def browser_toolsets(browse: Path | None) -> list[AbstractToolset[None]]:
-            if browse is None:
-                return []
-            return [
-                browser.toolset(browse, consent, relay, browser_view),
-                FunctionToolset(browser.control_tools(consent, relay, view=browser_view)),
-            ]
-
-        def _account_toolset(
-            binding: AccountBinding | None, browse: Path | None
-        ) -> CombinedToolset[None]:
-            return CombinedToolset(
-                [
-                    build_toolset(connections, binding, session_dir),
-                    build_web_tools(settings),
-                    workspace_tools(
-                        workspace,
-                        session_dir.expanduser().resolve(),
-                        lambda: harness.reviewer,
-                        private_folders(settings),
-                        background,
-                    ),
-                    build_setup_toolset(setup, setup_journal, refresh=refresh_tools),
-                    *browser_toolsets(browse),
-                ]
-            )
-
-        account_toolset = _account_toolset
-
-        def refresh_account_tools() -> None:
-            """Swap in the account tools after any change, in the same chat: a new app, a
-            reconnect, or a removal. The next message sees them; no restart is needed."""
-            with refresh_lock:
-                binding = connections.stored()
-                # Browse installed after Bud started, such as from the setup card, loads too.
-                browse = browser.executable() if browsing else None
-                if (
-                    binding == loaded["binding"] == connections.binding
-                    and browse == loaded["browse"]
-                ):
-                    return
-                # Build first and adopt last: if anything fails, nothing changed, and the next
-                # request tries again. Old tools keep refusing to dispatch meanwhile.
-                replacement = _account_toolset(binding, browse)
-                connections.adopt(binding)
-                harness.swap_tools(replacement)
-                previous = loaded["binding"]
-                loaded.update(binding=binding, browse=browse, accounts=frozenset(binding.accounts))
-                if previous is None or binding.generation != previous.generation:
-                    # After the swap, so a run resumed by a denial enters the new tools.
-                    deny_stale_approvals(binding.generation)
-
-        refresh_tools = refresh_account_tools
-        memory_path = session_dir / "memory.db"
-        memory = build_memory(memory_path, namespace="owner")
-        harness = Harness(
-            _account_toolset(binding, loaded["browse"]),
-            tools_policy,
-            gateway.registry,
-            PROFILE + "\nComposio is your library of app integrations. Use discover_tools to check "
-            "whether the library supports an app and whether it is connected. Use find_app_actions "
-            "to load only the actions you need from a connected app. When no app is needed, "
-            "answer without searching the library. To connect a supported app, call "
-            "setup_capability with its slug: the person gets a sign-in card in chat and "
-            "authorizes in their browser. Never send the person to a command line. The "
-            "connection is ready on the next message; no restart is needed."
-            + WEB_GUIDANCE
-            + file_guidance()
-            + (browser.GUIDANCE if browsing else "")
-            + f"Your workspace is the folder {display_path(workspace)} on the machine running "
-            "the Bud server. Local file paths resolve on that machine, even when the person "
-            "chats from another device.\n",
-            memory=memory,
-            preferences=PreferenceStore(memory_path, memory=memory),
-            state_dir=session_dir,
-            result_path=db_path,
-            read_tools=READ_TOOLS
-            | WEB_READ_TOOLS
-            | WORKSPACE_READ_TOOLS
-            | {DOCUMENT_TOOL, "current_time"},
-            result_retention=retention,
-            capabilities=workspace_read_capabilities(
-                workspace, deferred=active_profile.harness.defer_capabilities
-            ),
-            operating_profile=active_profile,
-        )
-        harness.known = KnownAddresses(session_dir / "known-addresses")
-        tools_policy = harness.policy
-        if browsing:
-            harness.describers.update(browser.describers(relay, view=browser_view))
-            harness.harmless.update(browser.harmless(consent))
-        harness.live_instructions.append(
-            lambda: (
-                "\nConnected apps: "
-                + (
-                    ", ".join(sorted(loaded["accounts"]))
-                    or "none yet; setup_capability can connect a supported app"
-                )
-            )
-        )
-    else:
-        db_path = settings.data_dir / "bud.db"
-        workspace = workspace_root(settings.data_dir)
-        background = build_background(workspace, settings.data_dir, private_folders(settings))
-        gateway = build_gateway(settings, model_id=model_id)
-        world = World(settings.data_dir / "world.db")
-        tools_policy = load_policy()
-        allow_file_tools(tools_policy)
-        harness_ref: list[Harness] = []
-        harness = compose_world_harness(
-            world,
-            gateway,
-            settings,
-            state_dir=settings.data_dir,
-            result_path=db_path,
-            memory_path=settings.data_dir / "world-memory.db",
-            operating_profile=active_profile,
-            extra_toolsets=[
+    def _account_toolset(
+        binding: AccountBinding | None, browse: Path | None
+    ) -> CombinedToolset[None]:
+        return CombinedToolset(
+            [
+                build_toolset(connections, binding, session_dir),
+                build_web_tools(settings),
                 workspace_tools(
                     workspace,
-                    settings.data_dir.expanduser().resolve(),
-                    lambda: harness_ref[0].reviewer,
+                    session_dir.expanduser().resolve(),
+                    lambda: harness.reviewer,
                     private_folders(settings),
                     background,
-                )
-            ],
-            policy=tools_policy,
-            extra_read_tools=FILE_READS,
-            prompt_suffix=WEB_GUIDANCE + file_guidance(),
-            result_retention=retention,
-            capabilities=workspace_read_capabilities(
-                workspace, deferred=active_profile.harness.defer_capabilities
-            ),
-            known_addresses=KnownAddresses(settings.data_dir / "known-addresses"),
+                ),
+                build_setup_toolset(setup, setup_journal, refresh=refresh_tools),
+                *browser_toolsets(browse),
+            ]
         )
-        harness_ref.append(harness)
-    # The card names the real file a local read opens, which a link cannot disguise.
+
+    def refresh_tools() -> None:
+        """Swap in the account tools after any change, in the same chat: a new app, a
+        reconnect, or a removal. The next message sees them; no restart is needed."""
+        with refresh_lock:
+            binding = connections.stored()
+            browse = browser.executable() if browsing else None
+            if binding == loaded["binding"] == connections.binding and browse == loaded["browse"]:
+                return
+            replacement = _account_toolset(binding, browse)
+            connections.adopt(binding)
+            harness.swap_tools(replacement)
+            previous = loaded["binding"]
+            loaded.update(binding=binding, browse=browse, accounts=frozenset(binding.accounts))
+            if previous is None or binding.generation != previous.generation:
+                deny_stale_approvals(binding.generation)
+
+    memory_path = session_dir / "memory.db"
+    memory = build_memory(memory_path, namespace="owner")
+    harness = Harness(
+        _account_toolset(binding, loaded["browse"]),
+        tools_policy,
+        gateway.registry,
+        PROFILE + "\nComposio is your library of app integrations. Use discover_tools to check "
+        "whether the library supports an app and whether it is connected. Use find_app_actions "
+        "to load only the actions you need from a connected app. When no app is needed, "
+        "answer without searching the library. To connect a supported app, call "
+        "setup_capability with its slug: the person gets a sign-in card in chat and "
+        "authorizes in their browser. Never send the person to a command line. The "
+        "connection is ready on the next message; no restart is needed."
+        + WEB_GUIDANCE
+        + file_guidance()
+        + (browser.GUIDANCE if browsing else "")
+        + f"Your workspace is the folder {display_path(workspace)} on the machine running "
+        "the Bud server. Local file paths resolve on that machine, even when the person "
+        "chats from another device.\n",
+        memory=memory,
+        preferences=PreferenceStore(memory_path, memory=memory),
+        state_dir=session_dir,
+        result_path=db_path,
+        read_tools=READ_TOOLS
+        | WEB_READ_TOOLS
+        | WORKSPACE_READ_TOOLS
+        | {DOCUMENT_TOOL, "current_time"},
+        result_retention=retention,
+        capabilities=workspace_read_capabilities(
+            workspace, deferred=active_profile.harness.defer_capabilities
+        ),
+        operating_profile=active_profile,
+    )
+    harness.known = KnownAddresses(session_dir / "known-addresses")
+    tools_policy = harness.policy
+    if browsing:
+        harness.describers.update(browser.describers(relay, view=browser_view))
+        harness.harmless.update(browser.harmless(consent))
+    harness.live_instructions.append(
+        lambda: (
+            "\nConnected apps: "
+            + (
+                ", ".join(sorted(loaded["accounts"]))
+                or "none yet; setup_capability can connect a supported app"
+            )
+        )
+    )
     harness.harmless[OPEN_IN_APP] = quiet_open
     outside = local_blocked(Path.home(), private_folders(settings), workspace)
     harness.describers.update(
@@ -661,11 +574,9 @@ def _create_app(
     )
     reviewer = build_reviewer(settings)
     has_reviewer = reviewer is not None
-    # Standing permissions the owner granted from an approval card. The policy reads them on
-    # every call, so a new grant or a revoke applies without a restart.
     grants = Grants(settings.data_dir / "grants.json")
     live_mode: dict[str, Mode] = {"mode": approval_mode}
-    allow_unconfigured = not simulate and model_id is None
+    allow_unconfigured = model_id is None
     if not allow_unconfigured:
         gateway.model(
             active_profile.model.tier,
@@ -691,7 +602,7 @@ def _create_app(
         log,
         settings,
         approval_mode=approval_mode,
-        recall_path=db_path.parent / ("world-recall.db" if world is not None else "recall.db"),
+        recall_path=db_path.parent / "recall.db",
         reviewer=reviewer,
         grants=grants.tools,
         durable=True,
@@ -711,9 +622,7 @@ def _create_app(
             gateway.close()
             new_gateway = build_gateway(
                 new_settings,
-                providers={"openai-chatgpt", "openai", "meta", "mistral", "deepseek"}
-                if not simulate
-                else None,
+                providers={"openai-chatgpt", "openai", "meta", "mistral", "deepseek"},
                 model_id=model_id,
             )
             new_reviewer = build_reviewer(new_settings)
@@ -723,10 +632,9 @@ def _create_app(
             config_env_path = resolve_config_env_path(new_settings)
             runner.reload_gateway(new_gateway, reviewer=new_reviewer)
             apply_mode(harness.policy, live_mode["mode"], reviewer=has_reviewer)
-            if connections is not None and account_toolset is not None:
-                connections.settings = new_settings
-                current_binding = connections.binding or connections.stored()
-                harness.swap_tools(account_toolset(current_binding, loaded.get("browse")))
+            connections.settings = new_settings
+            current_binding = connections.binding or connections.stored()
+            harness.swap_tools(_account_toolset(current_binding, loaded.get("browse")))
 
     chatgpt_login = ChatGPTLoginManager(
         settings.data_dir,
@@ -771,7 +679,6 @@ def _create_app(
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         lock = live_lock or hold_single_server_lock(db_path.with_suffix(".lock"))
         cleanup = None
-        services = AsyncExitStack()
         try:
             hub.bind_loop()
             DBOS(
@@ -785,60 +692,27 @@ def _create_app(
                     "log_level": "WARNING",
                 }
             )
-            guard_logs()  # after DBOS adds its handler; uvicorn's exist already
+            guard_logs()
             DBOS.launch()
-            if connections is not None and connections.restart_required():
+            if connections.restart_required():
                 raise ConnectionError("Account binding changed during startup. Restart bud.")
-            # Settle work from before the restart first, so a recovered run's new start is
-            # never mistaken for one the restart cut off.
             await background.resume()
             await runner.recover()
-            if connections is not None and connections.binding is not None:
-                # Cards asked under an account replaced while Bud was stopped close now. After
-                # recovery, so a run a denial resumes is launched once. A recovered run that
-                # reaches such a card meanwhile is refused at dispatch (stale_approval).
+            if connections.binding is not None:
                 deny_stale_approvals(connections.binding.generation)
-            if photon is not None:
-                from bud.photon_chat import messaging
-
-                try:
-                    await services.enter_async_context(
-                        messaging(
-                            settings,
-                            photon,
-                            app,
-                            token,
-                            {"scope": scope_id, "mode": "accounts"},
-                            messaging_events,
-                            lambda status: messaging_state.update(status=status),
-                        )
-                    )
-                except Exception:
-                    # Keep authenticated status/Stop available, but never advertise
-                    # a failed messaging connection as ready or restart uncertain sends.
-                    messaging_state["status"] = "failed"
-                    logger.error(
-                        "iMessage could not start. Inspect its configuration/state "
-                        "and restart bud. "
-                        "The authenticated core remains available; sends were not retried."
-                    )
             cleanup = asyncio.create_task(every_minute())
             yield
         finally:
             try:
-                try:
-                    await chatgpt_login.shutdown()
-                    # Stop accepting/sending messages before stopping core work.
-                    await services.aclose()
-                finally:
-                    if cleanup is not None:
-                        cleanup.cancel()
-                        await asyncio.gather(cleanup, return_exceptions=True)
-                    await background.close()
-                    if browser_view is not None:
-                        await browser_view.stop()
-                    await runner.stop()
-                    await asyncio.to_thread(DBOS.destroy, workflow_completion_timeout_sec=5)
+                await chatgpt_login.shutdown()
+                if cleanup is not None:
+                    cleanup.cancel()
+                    await asyncio.gather(cleanup, return_exceptions=True)
+                await background.close()
+                if browser_view is not None:
+                    await browser_view.stop()
+                await runner.stop()
+                await asyncio.to_thread(DBOS.destroy, workflow_completion_timeout_sec=5)
             finally:
                 try:
                     pairing.stop()
@@ -846,11 +720,6 @@ def _create_app(
                 finally:
                     lock.close()
 
-    scope_id = (
-        account_scope
-        if account_scope is not None
-        else hashlib.sha256(str(db_path.resolve()).encode()).hexdigest()
-    )
     app = FastAPI(title="bud core", lifespan=lifespan)
     app.state.chatgpt_login = chatgpt_login
     app.state.reload_runtime_config = reload_runtime_config
@@ -860,17 +729,8 @@ def _create_app(
     handoffs = DesktopHandoffs(db_path.with_suffix(".handoff.db"), workspace, hub)
     app.include_router(handoffs.routes())
     app.add_middleware(
-        OwnerAuthentication, token=token, scope_id=scope_id, desktop_worker=handoffs.authorized
+        OwnerAuthentication, token=token, scope_id=account_scope, desktop_worker=handoffs.authorized
     )
-
-    async def messaging_events(session_id: str, after: int) -> AsyncIterator[dict]:
-        # The server-owned adapter reads this scope's hub directly. ASGITransport
-        # is used for finite commands, not an indefinitely buffered SSE response.
-        if not log.exists(session_id):
-            raise RuntimeError("Saved iMessage conversation is unavailable.")
-        async for event in hub.subscribe(session_id, after=after):
-            if event is not None and not event.live:
-                yield event.model_dump(mode="json")
 
     @app.get("/runtime")
     def runtime() -> JSONResponse:
@@ -879,12 +739,11 @@ def _create_app(
         return JSONResponse(
             {
                 "version": __version__,
-                "mode": "simulate" if simulate else "accounts",
-                "scope": scope_id,
+                "mode": "accounts",
+                "scope": account_scope,
                 "has_model": has_model,
-                "needs_onboarding": not simulate and not has_model,
-                "restart_required": connections is not None and connections.restart_required(),
-                "messaging": messaging_state["status"],
+                "needs_onboarding": not has_model,
+                "restart_required": connections.restart_required(),
                 "approval_mode": profile_store.load(),
                 "operating_profile": active_profile.attribution(),
             },
@@ -899,7 +758,6 @@ def _create_app(
                 gateway,
                 manager,
                 has_model=runner.is_configured,
-                simulate=simulate,
                 active_model=runner.active_model_id,
             ),
             headers={"Cache-Control": "no-store"},
@@ -970,7 +828,7 @@ def _create_app(
 
     def live_connections() -> Connections:
         if connections is None:
-            raise HTTPException(409, "Account controls are disabled in --simulate mode.")
+            raise HTTPException(409, "Account controls are unavailable.")
         return connections
 
     @app.get("/connections")
@@ -1579,4 +1437,12 @@ def _create_app(
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
+    register_redesign_routes(
+        app,
+        settings=settings,
+        runner=runner,
+        connections=connections,
+        profiles=profile_store,
+        switch_mode=lambda mode: switch_mode(ModeRequest(mode=mode)),
+    )
     return app

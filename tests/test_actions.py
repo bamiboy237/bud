@@ -14,17 +14,89 @@ from bud.composio.tools import policy as account_policy
 from bud.core.profiles import apply_mode
 from bud.core.server import allow_file_tools
 from bud.harness.actions import ActionGateway, Policy, load_policy
+from bud.harness.memory import MEMORY_RULES
 from bud.harness.review import ToolReviewer
 from bud.harness.writes import self_hosted_writes, workspace_writes
 from bud.skills import RULES as SKILL_RULES
 from bud.skills import SkillStore
 from bud.workspace import READ_TOOLS, WRITE_TOOLS, build_tools
-from bud.world.describe import build_notifies_others
-from bud.world.store import World
-from bud.world.tools import build_tools as world_tools
 
 
-def titles(world: World) -> list[str]:
+class FakeWorld:
+    def __init__(self) -> None:
+        self.info = {"email": "owner@example.test"}
+        self._tasks: list[dict[str, str]] = [{"id": "task-1", "title": "existing task"}]
+        self._seen_calls: set[str] = set()
+        shared = ["owner@example.test", "guest@example.test"]
+        self._events: list[dict[str, str]] = [{"id": "evt-shared", "attendees": json.dumps(shared)}]
+
+    def snapshot(self) -> dict:
+        return {
+            "tasks": [dict(task) for task in self._tasks],
+            "events": [dict(event) for event in self._events],
+        }
+
+    def tools(self) -> list[Tool[None]]:
+        def add_task(title: str) -> str:
+            self._tasks.append({"id": f"task-{len(self._tasks) + 1}", "title": title})
+            return title
+
+        def write_memory(ctx: RunContext[None], title: str) -> str:
+            if ctx.tool_call_id and ctx.tool_call_id in self._seen_calls:
+                return title
+            if ctx.tool_call_id:
+                self._seen_calls.add(ctx.tool_call_id)
+            self._tasks.append({"id": f"task-{len(self._tasks) + 1}", "title": title})
+            return title
+
+        def send_email(to: str = "", subject: str = "", body: str = "") -> str:
+            return "sent"
+
+        def create_event(attendees: list[str] | None = None) -> str:
+            self._events.append({"id": "evt-new", "attendees": json.dumps(attendees or [])})
+            return "created"
+
+        def move_event(event_id: str) -> str:
+            return event_id
+
+        def delete_event(event_id: str) -> str:
+            return event_id
+
+        def search_email(query: str = "") -> str:
+            return "ok"
+
+        def GMAIL_FETCH_EMAILS(query: str = "") -> str:
+            return "ok"
+
+        return [
+            Tool(add_task),
+            Tool[None](write_memory),
+            Tool(send_email),
+            Tool(create_event),
+            Tool(move_event),
+            Tool(delete_event),
+            Tool(search_email),
+            Tool(GMAIL_FETCH_EMAILS),
+        ]
+
+    def notifies_others(self) -> dict:
+        def check_create(args: dict) -> bool:
+            return any(a != self.info["email"] for a in (args.get("attendees") or []))
+
+        def check_existing(args: dict) -> bool:
+            event = next((e for e in self._events if e["id"] == args.get("event_id")), None)
+            if event is None:
+                return False
+            return any(a != self.info["email"] for a in json.loads(event["attendees"]))
+
+        return {
+            "create_event": check_create,
+            "move_event": check_existing,
+            "delete_event": check_existing,
+        }
+
+
+def titles(world: FakeWorld) -> list[str]:
     """The to-do titles, sorted: a reviewed write's visible effect."""
     return sorted(task["title"] for task in world.snapshot()["tasks"])
 
@@ -52,7 +124,7 @@ async def actions(tmp_path, monkeypatch):
     monkeypatch.setattr(models, "ALLOW_MODEL_REQUESTS", False)
     root = tmp_path / "workspace"
     root.mkdir()
-    world = World(tmp_path / "world.sqlite")
+    world = FakeWorld()
     skills = SkillStore(tmp_path / "skills")
 
     def read_file(path: str) -> str:
@@ -61,11 +133,12 @@ async def actions(tmp_path, monkeypatch):
 
     toolset = FunctionToolset(
         build_tools(root, tmp_path / "claims.jsonl")
-        + world_tools(world)
+        + world.tools()
         + skills.tools()
         + [Tool(read_file)]
     )
     policy = load_policy()
+    policy.tools.update(MEMORY_RULES)
     policy.tools.update(dict.fromkeys(READ_TOOLS, "allow"))
     policy.tools.update(dict.fromkeys(WRITE_TOOLS, "ask"))
     policy.tools.update(Policy.model_validate({"tools": SKILL_RULES}).tools)
@@ -91,7 +164,7 @@ async def actions(tmp_path, monkeypatch):
         policy=policy,
         reviewer=reviewer,
         record=records.append,
-        notifies_others=build_notifies_others(world),
+        notifies_others=world.notifies_others(),
     )
     ctx = RunContext(
         deps=None,
@@ -183,7 +256,7 @@ async def test_auto_allow_records_decision_before_real_write_and_replay_is_once_
 
     gateway.record = record_before_write
     args = {"title": "auto-approved"}
-    await gateway.call_tool("add_task", args, ctx, tools["add_task"])
+    await gateway.call_tool("write_memory", args, ctx, tools["write_memory"])
     assert titles(world) == sorted([*before, "auto-approved"])
     assert records[-1]["rule"] == "auto-allow"
     assert records[-1]["review"]["verdict"] == "allow"
@@ -191,7 +264,7 @@ async def test_auto_allow_records_decision_before_real_write_and_replay_is_once_
 
     # The same dispatch replayed adds nothing.
     gateway.record = records.append
-    await gateway.call_tool("add_task", args, ctx, tools["add_task"])
+    await gateway.call_tool("write_memory", args, ctx, tools["write_memory"])
     assert titles(world) == sorted([*before, "auto-approved"])
 
 
@@ -244,10 +317,10 @@ async def test_reviewer_failures_hold_write_without_effects(actions, failure):
 
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             {"title": "held"},
             ctx,
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert titles(world) == before
     assert records[-1]["outcome"] == "asked"
@@ -263,10 +336,10 @@ async def test_auto_without_owner_request_does_not_review_or_write(actions, owne
     ctx = replace(ctx, metadata={"bud_request": owner_request})
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             {"title": "held"},
             ctx,
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert titles(world) == before
     assert records[-1]["outcome"] == "asked"
@@ -315,13 +388,13 @@ async def test_unknown_notification_status_asks_owner(actions):
     def unavailable(args):
         raise RuntimeError("cannot determine recipients")
 
-    gateway.notifies_others = {"add_task": unavailable}
+    gateway.notifies_others = {"write_memory": unavailable}
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             {"title": "held"},
             ctx,
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert titles(world) == before
     assert requests == []
@@ -350,18 +423,18 @@ async def test_mode_switch_applies_to_next_tool_call(actions):
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
     await gateway.call_tool(
-        "add_task",
+        "write_memory",
         {"title": "allowed"},
         ctx,
-        tools["add_task"],
+        tools["write_memory"],
     )
     apply_mode(gateway.policy, "strict", reviewer=True)
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             {"title": "held"},
             replace(ctx, tool_call_id="call-2"),
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert titles(world) == sorted([*before, "allowed"])
     assert len(requests) == 1
@@ -396,10 +469,10 @@ async def test_review_uses_owner_context_not_untrusted_tool_results(actions):
         ],
     )
     await gateway.call_tool(
-        "add_task",
+        "write_memory",
         {"title": "owner's note"},
         ctx,
-        tools["add_task"],
+        tools["write_memory"],
     )
     sent = json.dumps(requests)
     assert "Save my note" in sent
@@ -418,7 +491,7 @@ async def test_owner_approved_held_call_grants_only_exact_call_in_same_session(a
     response["body"] = {}
     args = {"title": "owner approved"}
     with pytest.raises(ApprovalRequired):
-        await gateway.call_tool("add_task", args, ctx, tools["add_task"])
+        await gateway.call_tool("write_memory", args, ctx, tools["write_memory"])
     held_review = records[-1]["review"]
 
     owner_ctx = replace(
@@ -426,12 +499,12 @@ async def test_owner_approved_held_call_grants_only_exact_call_in_same_session(a
         tool_call_approved=True,
         tool_call_metadata={"approval_id": "owner-approval", "review": held_review},
     )
-    await gateway.call_tool("add_task", args, owner_ctx, tools["add_task"])
+    await gateway.call_tool("write_memory", args, owner_ctx, tools["write_memory"])
     assert titles(world) == sorted([*before, "owner approved"])
 
     # The same requested write again, with a new dispatch identity, runs on the session grant.
     retry_ctx = replace(ctx, tool_call_id="call-2")
-    await gateway.call_tool("add_task", args, retry_ctx, tools["add_task"])
+    await gateway.call_tool("write_memory", args, retry_ctx, tools["write_memory"])
     assert titles(world) == sorted([*before, "owner approved", "owner approved"])
     assert records[-1]["review"]["tier"] == "session"
     assert len(requests) == 1
@@ -439,23 +512,23 @@ async def test_owner_approved_held_call_grants_only_exact_call_in_same_session(a
     # A different write is not covered by that grant.
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             {"title": "something else"},
             replace(ctx, tool_call_id="call-3"),
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert "something else" not in titles(world)
     assert len(requests) == 2
 
     with pytest.raises(ApprovalRequired):
         await gateway.call_tool(
-            "add_task",
+            "write_memory",
             args,
             replace(
                 ctx,
                 tool_call_id="call-4",
                 metadata={"bud_request": "Save my note", "bud_session_id": "session-2"},
             ),
-            tools["add_task"],
+            tools["write_memory"],
         )
     assert len(requests) == 3

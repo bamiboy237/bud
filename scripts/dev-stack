@@ -1,38 +1,33 @@
 #!/usr/bin/env -S uv run python
 """Run a private bud server and Mac app from this checkout, screenshot it, and tear it down.
 
-    scripts/dev-stack up              real accounts: snapshots your Composio bindings
-    scripts/dev-stack up --fresh      unconfigured setup with no account snapshot
-    scripts/dev-stack up --simulate   simulated inbox and calendar
-    scripts/dev-stack up --no-app     server only, no Mac build
-    scripts/dev-stack shot idle       full screen to data/tmp/dev-stack/shots/idle.png
-    scripts/dev-stack shot card --rect 1020,280,420,620
-    scripts/dev-stack status
-    scripts/dev-stack down            stops both and deletes the stack's data folder
-
-Each stack gets its own data folder and a free port, so it runs beside the live server on
-8420 and beside stacks in other checkouts. `down` stops only the processes it started.
-
-Real mode copies only the account bindings, never the live sessions or pending runs, so
-nothing the live server owes can run twice. It leaves out the ChatGPT login, since a copy
-that refreshed its token could sign out the live server, and uses the API keys in `.env`.
-iMessage (Photon) stays off, so owner messages keep going to the live server.
+scripts/dev-stack up              real accounts: snapshots your Composio bindings
+scripts/dev-stack up --fresh      unconfigured setup with no account snapshot
+scripts/dev-stack up --no-app     server only, no Mac build
+scripts/dev-stack shot idle       full screen to data/tmp/dev-stack/shots/idle.png
+scripts/dev-stack shot card --rect 1020,280,420,620
+scripts/dev-stack status
+scripts/dev-stack down            stops both and deletes the stack's data folder
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
-from bud.config import Settings
+import httpx
+
+from bud.config import HOST, Settings
 from bud.core.onboarding import MANAGED_KEYS
-from bud.evals.sim import launch_server, stop_process_group
 
 ROOT = Path(__file__).resolve().parent.parent
 STACK = ROOT / "data" / "tmp" / "dev-stack"
@@ -40,12 +35,58 @@ STATE = STACK / "state.json"
 DATA = STACK / "data"
 SHOTS = STACK / "shots"
 APP = ROOT / "mac" / "build" / "bud-dev.app" / "Contents" / "MacOS" / "bud-dev"
-NO_PHOTON = {
-    "PHOTON_API_KEY": "",
-    "PHOTON_PROJECT_ID": "",
-    "PHOTON_OWNER_HANDLE": "",
-    "PHOTON_AGENT_HANDLE": "",
-}
+
+
+def stop_process_group(pid: int) -> None:
+    """Stop the process group led by `pid` and return once it is gone."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            os.killpg(pid, 0)
+            time.sleep(0.2)
+        os.killpg(pid, signal.SIGKILL)
+
+
+def launch_server(data: Path, port: int, *, env: dict[str, str | None] | None = None) -> int:
+    """Run `create_app` in its own process group on `port` with its data and workspace in `data`."""
+    data.mkdir(parents=True, exist_ok=True)
+    log = os.fdopen(
+        os.open(data / "server.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a"
+    )
+    merged = {
+        **os.environ,
+        **(env or {}),
+        "DATA_DIR": str(data),
+        "WORKSPACE_DIR": str(data / "workspace"),
+        "PYDANTIC_AI_NO_BANNER": "1",
+    }
+    code = (
+        "import uvicorn; from bud.core.server import create_app; "
+        f"uvicorn.run(create_app(), host={HOST!r}, port={port}, "
+        "log_level='warning', timeout_graceful_shutdown=3)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code],
+        env={name: value for name, value in merged.items() if value is not None},
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+    log.close()
+    try:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=2) as client:
+            for _ in range(120):
+                if process.poll() is not None:
+                    sys.exit(f"Server exited; see {data / 'server.log'}")
+                with contextlib.suppress(httpx.HTTPError):
+                    if client.get(f"http://{HOST}:{port}/runtime").status_code == 401:
+                        return process.pid
+                time.sleep(0.5)
+        sys.exit(f"Server did not start; see {data / 'server.log'}")
+    except BaseException:
+        stop_process_group(process.pid)
+        raise
 
 
 def live_data_dir() -> Path:
@@ -63,7 +104,6 @@ def snapshot_bindings(target: Path) -> None:
     if not source.is_file():
         sys.exit(f"No Composio bindings at {source}. Connect accounts with `bud serve` first.")
     target.mkdir(mode=0o700)
-    # The backup API gives a consistent copy while the live server has the database open.
     with (
         closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as live,
         closing(sqlite3.connect(target / "connections.db")) as copy,
@@ -95,14 +135,14 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def up(simulate: bool, app: bool, *, fresh: bool = False) -> None:
+def up(app: bool, *, fresh: bool = False) -> None:
     state = load()
     if alive(state.get("server_pid")) or alive(state.get("app_pid")):
         sys.exit(f"A stack is running on port {state['port']}. Run `scripts/dev-stack down`.")
     if DATA.exists():
         shutil.rmtree(DATA)
     DATA.mkdir(parents=True, mode=0o700)
-    if not simulate and not fresh:
+    if not fresh:
         snapshot_bindings(DATA / "composio")
     if not fresh and (ROOT / ".env").is_file():
         config = DATA / "config.env"
@@ -114,14 +154,13 @@ def up(simulate: bool, app: bool, *, fresh: bool = False) -> None:
 
     port = free_port()
     server_env = {
-        **NO_PHOTON,
         **({key.env_name: None for key in MANAGED_KEYS} if fresh else {}),
         "BUD_HOME": str(DATA),
         "BUD_BROWSE_HOME": str(DATA / "browse"),
         "BUD_BROWSE_PORT": str(free_port()),
     }
-    server = launch_server(DATA, port, simulate=simulate, env=server_env)
-    mode = "fresh" if fresh else "simulate" if simulate else "real"
+    server = launch_server(DATA, port, env=server_env)
+    mode = "fresh" if fresh else "real"
     state = {"port": port, "server_pid": server, "mode": mode}
     save(state)
     print(f"up: {state['mode']} server on http://127.0.0.1:{port}, data {DATA}")
@@ -178,9 +217,9 @@ def main() -> None:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("up", help="build the app, start a private server, launch the app")
-    mode = start.add_mutually_exclusive_group()
-    mode.add_argument("--fresh", action="store_true", help="start with no keys or account snapshot")
-    mode.add_argument("--simulate", action="store_true", help="simulated inbox and calendar")
+    start.add_argument(
+        "--fresh", action="store_true", help="start with no keys or account snapshot"
+    )
     start.add_argument("--no-app", action="store_true", help="start the server only")
     capture = commands.add_parser("shot", help="save a screenshot under data/tmp/dev-stack/shots")
     capture.add_argument("name")
@@ -189,7 +228,7 @@ def main() -> None:
     commands.add_parser("down", help="stop the stack and delete its data folder")
     args = parser.parse_args()
     if args.command == "up":
-        up(args.simulate, not args.no_app, fresh=args.fresh)
+        up(not args.no_app, fresh=args.fresh)
     elif args.command == "shot":
         shot(args.name, args.rect)
     elif args.command == "status":

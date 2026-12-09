@@ -109,7 +109,7 @@ def guidance(mode: Mode, *, reviewer: bool = False) -> str:
         )
     return (
         "\nApproval mode is auto: files in your workspace save without asking. A reviewer "
-        "checks each memory, simulated-world, and browser write against the owner's request. "
+        "checks each memory and browser write against the owner's request. "
         "It either runs at once (journaled; say plainly what you did) or the owner is asked "
         "first; you cannot tell in advance, so call the "
         "tool without asking in text. Sending email, real Gmail/Calendar writes, and skill "

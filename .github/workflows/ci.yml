@@ -81,13 +81,11 @@ jobs:
           from bud.gateway.registry import load_registry
           from bud.harness.actions import load_policy
           from bud.harness.agent import load_system_prompt
-          from bud.world.store import load_seed
 
           assert bud.__version__, "package version missing"
           assert load_system_prompt().strip(), "system prompt resource missing"
           assert load_policy().tools, "policy resource missing"
           assert load_registry().models, "model registry resource missing"
-          assert load_seed()["world"], "world seed resource missing"
           print("resources ok", bud.__version__)
           PY
           for artifact in "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/*.tar.gz; do
@@ -105,25 +103,6 @@ jobs:
             "$venv/bin/bud" --help
             echo "::endgroup::"
           done
-
-  tui:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: tui
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
-        with:
-          toolchain: stable
-          components: clippy, rustfmt
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: tui
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
 
   # swift-markdown requires Swift 6.2 (Xcode 26). The release build compiles the
   # dependencies once and the tests reuse them, so tests and packaging share one job.
