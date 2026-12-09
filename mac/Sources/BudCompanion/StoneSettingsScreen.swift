@@ -31,8 +31,6 @@ struct StoneSettingsScreen: View {
         self.petVisible = petVisible
     }
 
-    // MARK: Layout
-
     var body: some View {
         let _ = AppearanceSettings.shared.revision
         ScrollView {
@@ -135,8 +133,6 @@ struct StoneSettingsScreen: View {
         }
     }
 
-    // MARK: Shared pieces
-
     private func section<Content: View>(
         _ title: String, @ViewBuilder content: () -> Content
     ) -> some View {
@@ -210,8 +206,6 @@ struct StoneSettingsScreen: View {
         }
     }
 
-    // MARK: Bindings
-
     private func synced<T>(_ keyPath: ReferenceWritableKeyPath<AppearanceSettings, T>) -> Binding<T> {
         Binding(
             get: { appearance[keyPath: keyPath] },
@@ -235,8 +229,6 @@ struct StoneSettingsScreen: View {
             get: { petVisible },
             set: { _ in onTogglePet?() })
     }
-
-    // MARK: General
 
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -297,8 +289,6 @@ struct StoneSettingsScreen: View {
         if ["127.0.0.1", "localhost", "::1"].contains(host) { return "This Mac" }
         return host
     }
-
-    // MARK: Appearance
 
     private var appearanceTab: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -421,8 +411,6 @@ struct StoneSettingsScreen: View {
         .accessibilityLabel(item.title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
-
-    // MARK: Models
 
     private var modelsTab: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -579,8 +567,6 @@ struct StoneSettingsScreen: View {
         }
     }
 
-    // MARK: Apps
-
     private var appsTab: some View {
         VStack(alignment: .leading, spacing: 22) {
             onboardingBanner
@@ -667,8 +653,6 @@ struct StoneSettingsScreen: View {
             }
         }
     }
-
-    // MARK: Computers
 
     private var computersTab: some View {
         VStack(alignment: .leading, spacing: 22) {

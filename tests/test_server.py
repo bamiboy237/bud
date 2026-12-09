@@ -751,7 +751,8 @@ def test_sigterm_during_inflight_durable_run_stops_fast_and_recovers(tmp_path):
                 "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
                 (run_id,),
             ).fetchone()
-            assert row is not None and row[0] != "ERROR", (row, server.logs())
+            assert row is not None
+            assert row[0] != "ERROR", (row, server.logs())
 
     with running(tmp_path) as server:
         state = server.wait(

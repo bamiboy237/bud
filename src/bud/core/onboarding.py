@@ -113,15 +113,9 @@ def _format_env_value(value: str) -> str:
     return value
 
 
-def write_env_updates(env_path: Path, updates: Mapping[str, str | None]) -> set[str]:
-    """Atomically apply managed key updates to ``env_path`` with 0600 permissions.
-
-    Existing comments, blank lines, and unrelated variables are preserved.
-    Passing ``None`` or an empty/whitespace string removes that key.
-    """
-    if env_path.is_symlink():
-        raise OnboardingError("Configuration file must not be a symbolic link.")
-
+def _validate_env_updates(
+    updates: Mapping[str, str | None],
+) -> tuple[dict[str, str | None], set[str]]:
     cleaned: dict[str, str | None] = {}
     cleared: set[str] = set()
     for raw_key, raw_value in updates.items():
@@ -141,13 +135,10 @@ def write_env_updates(env_path: Path, updates: Mapping[str, str | None]) -> set[
             cleared.add(raw_key)
         else:
             cleaned[raw_key] = trimmed
+    return cleaned, cleared
 
-    existing_lines: list[str] = []
-    if env_path.exists():
-        if not env_path.is_file():
-            raise OnboardingError("Configuration path is not a regular file.")
-        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
 
+def _merge_env_lines(existing_lines: list[str], cleaned: dict[str, str | None]) -> list[str]:
     handled: set[str] = set()
     out_lines: list[str] = []
     for line in existing_lines:
@@ -161,11 +152,27 @@ def write_env_updates(env_path: Path, updates: Mapping[str, str | None]) -> set[
                     out_lines.append(f"{key}={_format_env_value(new_val)}")
             continue
         out_lines.append(line)
-
     for key, new_val in cleaned.items():
         if key not in handled and new_val is not None:
             out_lines.append(f"{key}={_format_env_value(new_val)}")
+    return out_lines
 
+
+def write_env_updates(env_path: Path, updates: Mapping[str, str | None]) -> set[str]:
+    """Atomically apply managed key updates to ``env_path`` with 0600 permissions.
+
+    Existing comments, blank lines, and unrelated variables are preserved.
+    Passing ``None`` or an empty/whitespace string removes that key.
+    """
+    if env_path.is_symlink():
+        raise OnboardingError("Configuration file must not be a symbolic link.")
+    cleaned, cleared = _validate_env_updates(updates)
+    existing_lines: list[str] = []
+    if env_path.exists():
+        if not env_path.is_file():
+            raise OnboardingError("Configuration path is not a regular file.")
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+    out_lines = _merge_env_lines(existing_lines, cleaned)
     payload = "\n".join(out_lines) + ("\n" if out_lines else "")
     write_text_atomic(env_path, payload)
     return cleared
@@ -354,7 +361,7 @@ class ChatGPTLoginManager:
             self._status = "connected" if store.connected else "idle"
             self._url = None
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - capture any sign-in failure into onboarding status
             self._status = "error"
             self._error = (
                 str(exc)
@@ -389,7 +396,7 @@ class ChatGPTLoginManager:
             self._status = "connected"
             self._url = None
             self._error = None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - capture model refresh failure after sign-in
             self._status = "error"
             self._error = (
                 str(exc)

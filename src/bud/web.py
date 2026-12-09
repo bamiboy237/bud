@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 from pydantic import Field
 from pydantic_ai.mcp import MCPToolset
+from pydantic_ai.tools import Tool
 from pydantic_ai.toolsets import FunctionToolset
 
 from bud.config import Settings
@@ -112,7 +113,7 @@ def build_tools(settings: Settings, *, cassette: Cassette | None = None) -> Func
         try:
             async with remote:
                 return await remote.direct_call_tool(name, arguments)
-        except Exception:
+        except Exception:  # noqa: BLE001 - hide raw transport headers from model and logs
             # Transport errors can include headers. Do not expose their text to the model or log.
             return {
                 "available": False,
@@ -147,4 +148,4 @@ def build_tools(settings: Settings, *, cassette: Cassette | None = None) -> Func
             return {"available": False, "error": str(exc), "executed": False}
         return await call("web_fetch_exa", {"urls": urls, "maxCharacters": max_characters})
 
-    return FunctionToolset([search_web, read_webpage])
+    return FunctionToolset([Tool(search_web, takes_ctx=False), Tool(read_webpage, takes_ctx=False)])

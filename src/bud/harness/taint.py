@@ -428,8 +428,7 @@ def read_text(
             elif (
                 isinstance(part, SystemPromptPart)
                 or type(part).__name__.startswith("Instruction")
-                or isinstance(part, ToolReturnPart)
-                and part.tool_name == "ask_user"
+                or (isinstance(part, ToolReturnPart) and part.tool_name == "ask_user")
             ):
                 continue
             else:
@@ -455,13 +454,15 @@ def owner_prompt(part: UserPromptPart) -> str | None:
 
 def owner_text(messages: list[ModelMessage]) -> str:
     """The owner's own messages in this conversation, without the context Bud added."""
-    parts = []
+    parts: list[str] = []
     for message in messages:
         if not isinstance(message, ModelRequest):
             continue
-        for part in message.parts:
-            if isinstance(part, UserPromptPart) and (text := owner_prompt(part)) is not None:
-                parts.append(text)
+        parts.extend(
+            text
+            for part in message.parts
+            if isinstance(part, UserPromptPart) and (text := owner_prompt(part)) is not None
+        )
     return "\n".join(parts)
 
 

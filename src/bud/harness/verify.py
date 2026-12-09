@@ -128,7 +128,7 @@ class JobVerifier:
                 item: _distribution(answers[f"item_{index}"], CHOICES)["present"] >= PRESENT_FLOOR
                 for index, item in enumerate(items)
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - verification failure reports inconclusive (None)
             logger.warning("job verification failed: %s", type(exc).__name__)
             return None
 

@@ -1,11 +1,11 @@
 """Capability setup: the registry, the tool, and the events a setup card needs.
 
-Whatever a task needs but bud lacks — an account, a messaging feed, a provider
-sign-in — surfaces as a card the person can act on inside their conversation,
+Whatever a task needs but bud lacks (an account, a messaging feed, a provider
+sign-in) surfaces as a card the person can act on inside their conversation,
 never as a `run /connect` dead end (rubric §7). The registry maps a capability
 id to its initiation and status check; the model calls `setup_capability` and
 the journaled `capability.*` events render as cards on every interface. A
-future capability (messaging, skills source) is one `register` call — nothing
+future capability (messaging, skills source) is one `register` call, and nothing
 else learns about it.
 """
 
@@ -214,8 +214,8 @@ def setup_tool(
     def setup_capability(ctx: RunContext[None], capability: str) -> dict[str, Any]:
         """Start a capability setup the person finishes in place, or recheck one already waiting.
 
-        Call it the moment a missing or disconnected capability — an account,
-        messaging, a provider — blocks the task, instead of telling the person
+        Call it the moment a missing or disconnected capability (an account,
+        messaging, or a provider) blocks the task, instead of telling the person
         to run a command: their chat gets an actionable card with the sign-in
         link or the steps, and the person authorizes in their browser.
         Initiation is metadata only; no approval is requested. While the card
@@ -327,7 +327,7 @@ _UNAVAILABLE = "The {label} connection could not be checked."
 def _composio_entry(connections: Connections, toolkit: str, label: str) -> SetupEntry:
     """One account capability on the existing Connections surface.
 
-    The initiation opens the sign-in session only when actually called — the
+    The initiation opens the sign-in session only when actually called; the
     human authorizes in the browser, never in chat.
     """
 

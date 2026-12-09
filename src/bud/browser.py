@@ -294,7 +294,7 @@ class BrowseTools(AbstractToolset[None]):
         try:
             async with self._connect() as connection:
                 tools = await connection.get_tools(ctx)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - fail closed when Browse MCP server fails to start
             # browser_status cannot explain a Browse that will not start; the tools stay away.
             logger.warning("browse mcp did not list its tools: %s", type(exc).__name__)
             return {}
@@ -337,7 +337,7 @@ class BrowseTools(AbstractToolset[None]):
                 return result
         except ToolFailed:
             raise  # Browse's own error message, which the model sees and can act on
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - translate any MCP transport failure to safe message
             logger.warning("browse mcp failed during %s: %s", name, type(exc).__name__)
             return "Browse could not be reached, so nothing was done. Call browser_status."
 
@@ -527,56 +527,68 @@ def describe_element(found: dict[str, Any]) -> str:
     return words
 
 
+async def _describe_tab(
+    relay: Relay, find: Callable[[], Path | None], tool_args: dict[str, Any]
+) -> str:
+    tab = tool_args.get("tab")
+    if tab is None:
+        return "Opens a new tab."
+    path = find()
+    if path is None:
+        return "The tab could not be looked up."
+    for entry in await _tabs(path, relay):
+        if str(tab) in {str(entry[key]) for key in ("tab", "id") if entry.get(key)}:
+            return f"The tab shows {_site(entry.get('url'))}."
+    return "The tab is not one Browse knows."
+
+
+async def _describe_step(
+    relay: Relay, find: Callable[[], Path | None], tool_args: dict[str, Any]
+) -> str:
+    site = await _describe_tab(relay, find, tool_args)
+    ref, tab, path = tool_args.get("ref"), tool_args.get("tab"), find()
+    if (
+        not isinstance(ref, str)
+        or tab is None
+        or path is None
+        or not site.startswith("The tab shows")
+    ):
+        return site
+    element = await _element(path, relay, tab, ref)
+    if element is None:
+        return f"{site} The element could not be looked up."
+    return f"{site} It acts on: {element} (label and link read from the page)."
+
+
+async def _describe_tabs_action(
+    relay: Relay, find: Callable[[], Path | None], tool_args: dict[str, Any]
+) -> str:
+    action = tool_args.get("action")
+    if action == "close" and tool_args.get("tab") is not None:
+        return f"Closes a tab. {await _describe_tab(relay, find, tool_args)}"
+    if action == "close":
+        return "Closes tabs Bud opened."
+    if action == "new":
+        return "Opens a new tab."
+    return "Changes Bud's browser tabs."
+
+
 def describers(
     relay: Relay,
     find: Callable[[], Path | None] = executable,
     view: "BrowserView | None" = None,
 ) -> dict[str, Callable]:
-    """Facts for the reviewer that the model cannot fake: which site a tab really shows.
-    Nothing the model wrote is repeated here; the reviewer sees the arguments separately."""
-
-    async def where(tool_args: dict[str, Any]) -> str:
-        tab = tool_args.get("tab")
-        if tab is None:
-            return "Opens a new tab."
-        path = find()
-        if path is None:
-            return "The tab could not be looked up."
-        for entry in await _tabs(path, relay):
-            if str(tab) in {str(entry[key]) for key in ("tab", "id") if entry.get(key)}:
-                return f"The tab shows {_site(entry.get('url'))}."
-        return "The tab is not one Browse knows."
+    """Facts for the reviewer that the model cannot fake: which site a tab really shows."""
 
     async def step(tool_args: dict[str, Any]) -> str:
-        """Which site, and for a step on one element, what that element is."""
-        site = await where(tool_args)
-        ref, tab, path = tool_args.get("ref"), tool_args.get("tab"), find()
-        if (
-            not isinstance(ref, str)
-            or tab is None
-            or path is None
-            or not site.startswith("The tab shows")
-        ):
-            return site
-        element = await _element(path, relay, tab, ref)
-        if element is None:
-            return f"{site} The element could not be looked up."
-        return f"{site} It acts on: {element} (label and link read from the page)."
+        return await _describe_step(relay, find, tool_args)
 
     async def tabs(tool_args: dict[str, Any]) -> str:
-        action = tool_args.get("action")
-        if action == "close" and tool_args.get("tab") is not None:
-            return f"Closes a tab. {await where(tool_args)}"
-        if action == "close":
-            return "Closes tabs Bud opened."
-        if action == "new":
-            return "Opens a new tab."
-        return "Changes Bud's browser tabs."
+        return await _describe_tabs_action(relay, find, tool_args)
 
     def caution(tool_args: dict[str, Any]) -> str:
         return CAUTION
 
-    # Every client shows the caution, because it rides the approval as a looked-up fact.
     def guarded(call):
         async def read(tool_args):
             if view is None:

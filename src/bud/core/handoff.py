@@ -5,7 +5,7 @@ import secrets
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -98,271 +98,278 @@ class DesktopHandoffs:
             data["desktop_job_id"] = job
         self.hub.publish_once(session, "background.finished", data, key=key)
 
+    def _pair_desktop(self, pairing: PairDesktop) -> JSONResponse:
+        desktop_id, token = uuid4().hex, secrets.token_urlsafe(32)
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO handoff_desktops (id, label, token_hash) VALUES (?, ?, ?)",
+                (desktop_id, pairing.label, hashlib.sha256(token.encode()).hexdigest()),
+            )
+        return JSONResponse(
+            {"id": desktop_id, "token": token},
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _list_desktops(self) -> list[dict]:
+        with self.transaction() as db:
+            return [
+                dict(row)
+                for row in db.execute("SELECT id, label FROM handoff_desktops WHERE revoked = 0")
+            ]
+
+    def _revoke_desktop(self, desktop_id: Id) -> Response:
+        with self.transaction() as db:
+            db.execute("UPDATE handoff_desktops SET revoked = 1 WHERE id = ?", (desktop_id,))
+        return Response(status_code=204)
+
+    def _dispatch_job(self, session: Id, body: Dispatch) -> dict[str, str]:
+        if not self.hub.log.exists(session):
+            raise HTTPException(404, "Unknown conversation.")
+        if len(set(body.desktops)) != len(body.desktops):
+            raise HTTPException(422, "Choose distinct desktops.")
+        request = body.model_dump_json(exclude_none=True)
+        with self.transaction() as db:
+            existing = db.execute(
+                "SELECT session, request FROM handoff_jobs WHERE id = ?", (body.job_id,)
+            ).fetchone()
+            if existing is not None:
+                if tuple(existing) != (session, request):
+                    raise HTTPException(409, "This job ID belongs to a different request.")
+                return {"id": body.job_id}
+            if not all(
+                db.execute(
+                    "SELECT id FROM handoff_desktops WHERE id = ? AND revoked = 0", (desktop,)
+                ).fetchone()
+                for desktop in body.desktops
+            ):
+                raise HTTPException(422, "A selected desktop is unavailable.")
+            data = read_workspace_bytes(
+                self.workspace, body.file.path(session), limit=ATTACHMENT_BYTES
+            )
+            if data is None:
+                raise HTTPException(422, "The selected attachment is unavailable.")
+            digest = hashlib.sha256(data).hexdigest()
+            db.execute(
+                "INSERT INTO handoff_jobs VALUES (?, ?, ?, ?)",
+                (body.job_id, session, request, digest),
+            )
+            step_ids = [uuid4().hex for _ in body.desktops]
+            db.executemany(
+                "INSERT INTO handoff_steps (id, job, position, desktop) VALUES (?, ?, ?, ?)",
+                [
+                    (step_ids[position], body.job_id, position, desktop)
+                    for position, desktop in enumerate(body.desktops)
+                ],
+            )
+            if body.browser is not None:
+                db.execute("INSERT INTO handoff_browser VALUES (?, 'queued')", (step_ids[-1],))
+                self._publish(
+                    session,
+                    f"handoff:{body.job_id}:queued",
+                    f"Queued {body.file.name} for browser delivery to {body.browser.origin}.",
+                    job=body.job_id,
+                )
+        return {"id": body.job_id}
+
+    def _job_status(self, session: Id, job_id: Id) -> dict[str, Any]:
+        with self.transaction() as db:
+            steps = [
+                dict(row)
+                for row in db.execute(
+                    """SELECT s.id, d.label AS desktop, d.id AS desktop_id,
+                              d.revoked, s.platform,
+                              b.phase AS browser_state, j.request
+                       FROM handoff_steps s JOIN handoff_desktops d ON d.id = s.desktop
+                       JOIN handoff_jobs j ON j.id = s.job
+                       LEFT JOIN handoff_browser b ON b.step = s.id
+                       WHERE j.session = ? AND j.id = ? ORDER BY s.position""",
+                    (session, job_id),
+                )
+            ]
+        if not steps:
+            raise HTTPException(404, "Unknown desktop job.")
+        details = Dispatch.model_validate_json(steps[0]["request"])
+        for step in steps:
+            del step["request"]
+        return {
+            "id": job_id,
+            "steps": steps,
+            "complete": all(s["platform"] for s in steps),
+            "browser": details.browser.model_dump() if details.browser else None,
+            "file": details.file.model_dump(),
+        }
+
+    def _browser_row(self, db: sqlite3.Connection, session: Id, job_id: Id) -> sqlite3.Row:
+        found = db.execute(
+            """SELECT b.step, b.phase, s.desktop FROM handoff_browser b
+               JOIN handoff_steps s ON s.id = b.step
+               JOIN handoff_jobs j ON j.id = s.job
+               WHERE j.id = ? AND j.session = ?""",
+            (job_id, session),
+        ).fetchone()
+        if found is None:
+            raise HTTPException(404, "Unknown browser job.")
+        return found
+
+    def _retarget_browser(self, session: Id, job_id: Id, body: BrowserTarget) -> dict[str, str]:
+        with self.transaction() as db:
+            found = self._browser_row(db, session, job_id)
+            if found["phase"] not in ("queued", "sign_in", "ready"):
+                raise HTTPException(409, "The submission has already been approved.")
+            if (
+                db.execute(
+                    "SELECT id FROM handoff_desktops WHERE id = ? AND revoked = 0",
+                    (body.desktop,),
+                ).fetchone()
+                is None
+            ):
+                raise HTTPException(422, "The selected desktop is unavailable.")
+            if found["desktop"] != body.desktop:
+                db.execute(
+                    "UPDATE handoff_steps SET desktop = ? WHERE id = ?",
+                    (body.desktop, found["step"]),
+                )
+                db.execute(
+                    "UPDATE handoff_browser SET phase = 'queued' WHERE step = ?",
+                    (found["step"],),
+                )
+                return {"state": "queued"}
+            return {"state": found["phase"]}
+
+    def _decide_browser(
+        self,
+        session: Id,
+        job_id: Id,
+        decision: Literal["approve", "cancel", "verify"],
+        approval: BrowserTarget | None = None,
+    ) -> dict[str, str]:
+        with self.transaction() as db:
+            found = self._browser_row(db, session, job_id)
+            if decision == "approve" and (approval is None or approval.desktop != found["desktop"]):
+                raise HTTPException(409, "Review the current desktop before approving.")
+            current = found["phase"]
+            if decision == "approve" and current == "ready":
+                target = "approved"
+            elif decision == "verify" and current == "uncertain":
+                target = "sending"  # Read-only check, never another submit.
+            elif decision == "cancel" and current in ("queued", "sign_in", "ready", "approved"):
+                target = "cancelled"
+            elif (decision == "approve" and current in ("approved", "sending", "delivered")) or (
+                decision == "cancel" and current == "cancelled"
+            ):
+                return {"state": current}
+            else:
+                raise HTTPException(409, "That action is unavailable for this browser job.")
+            db.execute(
+                "UPDATE handoff_browser SET phase = ? WHERE step = ?", (target, found["step"])
+            )
+        return {"state": target}
+
+    def _next_worker_step(self, request: Request, browser: bool = False) -> dict[str, Any]:
+        with self.transaction() as db:
+            desktop = self._worker(db, request)
+            step = db.execute(
+                """SELECT s.id, s.job, j.request, j.sha256, b.phase
+                   FROM handoff_steps s JOIN handoff_jobs j ON j.id = s.job
+                   LEFT JOIN handoff_browser b ON b.step = s.id
+                   WHERE s.desktop = ? AND s.platform IS NULL
+                   AND (b.phase IS NULL OR (
+                       ? AND b.phase IN ('queued','sign_in','approved','sending')
+                   ))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM handoff_steps p WHERE p.job = s.job
+                       AND p.position < s.position AND p.platform IS NULL
+                   ) ORDER BY s.rowid LIMIT 1""",
+                (desktop, browser),
+            ).fetchone()
+        if step is not None and step["phase"] is not None:
+            body = Dispatch.model_validate_json(step["request"])
+            assert body.browser is not None
+            return {
+                "step_id": step["id"],
+                "phase": step["phase"],
+                "form": body.browser.model_dump(),
+                "file": body.file.model_dump(),
+                "sha256": step["sha256"],
+            }
+        return {"step_id": step["id"] if step else None}
+
+    def _download_worker_file(self, step_id: Id, request: Request) -> Response:
+        with self.transaction() as db:
+            step = self._step(db, request, step_id)
+            if step["platform"] is not None:
+                raise HTTPException(409, "This step is complete.")
+            if step["phase"] is not None and step["phase"] != "sending":
+                raise HTTPException(409, "Wait for the submission approval.")
+            file = Dispatch.model_validate_json(step["request"]).file
+            data = read_workspace_bytes(
+                self.workspace, file.path(step["session"]), limit=ATTACHMENT_BYTES
+            )
+        if data is None or hashlib.sha256(data).hexdigest() != step["sha256"]:
+            raise HTTPException(409, "The selected attachment changed.")
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    def _complete_worker_step(self, receipt: Receipt | BrowserUpdate, request: Request) -> dict:
+        with self.transaction() as db:
+            step = self._step(db, request, receipt.step_id)
+            if isinstance(receipt, BrowserUpdate):
+                return self._browser_update(db, step, receipt)
+            if step["phase"] is not None:
+                raise HTTPException(409, "This step requires a browser result.")
+            if step["sha256"] != receipt.sha256 or step["platform"] not in (
+                None,
+                receipt.platform,
+            ):
+                raise HTTPException(409, "The desktop receipt does not match this step.")
+            if step["platform"] is None:
+                self._publish(
+                    step["session"],
+                    f"handoff:{receipt.step_id}:complete",
+                    f"{step['label']} ({receipt.platform}) verified the selected file. "
+                    f"SHA-256: {receipt.sha256}",
+                )
+                db.execute(
+                    "UPDATE handoff_steps SET platform = ? WHERE id = ?",
+                    (receipt.platform, receipt.step_id),
+                )
+        return {"accepted": True}
+
     def routes(self) -> APIRouter:
         router = APIRouter()
-
-        @router.post("/desktops", status_code=201)
-        def pair(pairing: PairDesktop):
-            desktop_id, token = uuid4().hex, secrets.token_urlsafe(32)
-            with self.transaction() as db:
-                db.execute(
-                    "INSERT INTO handoff_desktops (id, label, token_hash) VALUES (?, ?, ?)",
-                    (desktop_id, pairing.label, hashlib.sha256(token.encode()).hexdigest()),
-                )
-            return JSONResponse(
-                {"id": desktop_id, "token": token},
-                status_code=201,
-                headers={"Cache-Control": "no-store"},
-            )
-
-        @router.get("/desktops")
-        def desktops():
-            with self.transaction() as db:
-                return [
-                    dict(row)
-                    for row in db.execute(
-                        "SELECT id, label FROM handoff_desktops WHERE revoked = 0"
-                    )
-                ]
-
-        @router.delete("/desktops/{desktop_id}", status_code=204)
-        def revoke(desktop_id: Id):
-            with self.transaction() as db:
-                db.execute("UPDATE handoff_desktops SET revoked = 1 WHERE id = ?", (desktop_id,))
-            return Response(status_code=204)
-
-        @router.post("/sessions/{session}/desktop-jobs", status_code=202)
-        def dispatch(session: Id, body: Dispatch):
-            if not self.hub.log.exists(session):
-                raise HTTPException(404, "Unknown conversation.")
-            if len(set(body.desktops)) != len(body.desktops):
-                raise HTTPException(422, "Choose distinct desktops.")
-            request = body.model_dump_json(exclude_none=True)
-            with self.transaction() as db:
-                existing = db.execute(
-                    "SELECT session, request FROM handoff_jobs WHERE id = ?", (body.job_id,)
-                ).fetchone()
-                if existing is not None:
-                    if tuple(existing) != (session, request):
-                        raise HTTPException(409, "This job ID belongs to a different request.")
-                    return {"id": body.job_id}
-                if not all(
-                    db.execute(
-                        "SELECT id FROM handoff_desktops WHERE id = ? AND revoked = 0", (desktop,)
-                    ).fetchone()
-                    for desktop in body.desktops
-                ):
-                    raise HTTPException(422, "A selected desktop is unavailable.")
-                data = read_workspace_bytes(
-                    self.workspace, body.file.path(session), limit=ATTACHMENT_BYTES
-                )
-                if data is None:
-                    raise HTTPException(422, "The selected attachment is unavailable.")
-                digest = hashlib.sha256(data).hexdigest()
-                db.execute(
-                    "INSERT INTO handoff_jobs VALUES (?, ?, ?, ?)",
-                    (body.job_id, session, request, digest),
-                )
-                step_ids = [uuid4().hex for _ in body.desktops]
-                db.executemany(
-                    """INSERT INTO handoff_steps (id, job, position, desktop)
-                       VALUES (?, ?, ?, ?)""",
-                    [
-                        (step_ids[position], body.job_id, position, desktop)
-                        for position, desktop in enumerate(body.desktops)
-                    ],
-                )
-                if body.browser is not None:
-                    db.execute("INSERT INTO handoff_browser VALUES (?, 'queued')", (step_ids[-1],))
-                    self._publish(
-                        session,
-                        f"handoff:{body.job_id}:queued",
-                        f"Queued {body.file.name} for browser delivery to {body.browser.origin}.",
-                        job=body.job_id,
-                    )
-            return {"id": body.job_id}
-
-        @router.get("/sessions/{session}/desktop-jobs/{job_id}")
-        def status(session: Id, job_id: Id):
-            with self.transaction() as db:
-                steps = [
-                    dict(row)
-                    for row in db.execute(
-                        """SELECT s.id, d.label AS desktop, d.id AS desktop_id,
-                                  d.revoked, s.platform,
-                                  b.phase AS browser_state, j.request
-                           FROM handoff_steps s JOIN handoff_desktops d ON d.id = s.desktop
-                           JOIN handoff_jobs j ON j.id = s.job
-                           LEFT JOIN handoff_browser b ON b.step = s.id
-                           WHERE j.session = ? AND j.id = ? ORDER BY s.position""",
-                        (session, job_id),
-                    )
-                ]
-            if not steps:
-                raise HTTPException(404, "Unknown desktop job.")
-            details = Dispatch.model_validate_json(steps[0]["request"])
-            for step in steps:
-                del step["request"]
-            return {
-                "id": job_id,
-                "steps": steps,
-                "complete": all(s["platform"] for s in steps),
-                "browser": details.browser.model_dump() if details.browser else None,
-                "file": details.file.model_dump(),
-            }
-
-        @router.post("/sessions/{session}/desktop-jobs/{job_id}/browser/retarget")
-        def retarget(session: Id, job_id: Id, body: BrowserTarget):
-            with self.transaction() as db:
-                found = db.execute(
-                    """SELECT b.step, b.phase, s.desktop FROM handoff_browser b
-                       JOIN handoff_steps s ON s.id = b.step
-                       JOIN handoff_jobs j ON j.id = s.job
-                       WHERE j.id = ? AND j.session = ?""",
-                    (job_id, session),
-                ).fetchone()
-                if found is None:
-                    raise HTTPException(404, "Unknown browser job.")
-                if found["phase"] not in ("queued", "sign_in", "ready"):
-                    raise HTTPException(409, "The submission has already been approved.")
-                if (
-                    db.execute(
-                        "SELECT id FROM handoff_desktops WHERE id = ? AND revoked = 0",
-                        (body.desktop,),
-                    ).fetchone()
-                    is None
-                ):
-                    raise HTTPException(422, "The selected desktop is unavailable.")
-                if found["desktop"] != body.desktop:
-                    db.execute(
-                        "UPDATE handoff_steps SET desktop = ? WHERE id = ?",
-                        (body.desktop, found["step"]),
-                    )
-                    db.execute(
-                        "UPDATE handoff_browser SET phase = 'queued' WHERE step = ?",
-                        (found["step"],),
-                    )
-                    return {"state": "queued"}
-                return {"state": found["phase"]}
-
-        @router.post("/sessions/{session}/desktop-jobs/{job_id}/browser/{decision}")
-        def decide_browser(
-            session: Id,
-            job_id: Id,
-            decision: Literal["approve", "cancel", "verify"],
-            approval: BrowserTarget | None = None,
-        ):
-            with self.transaction() as db:
-                found = db.execute(
-                    """SELECT b.step, b.phase, s.desktop FROM handoff_browser b
-                       JOIN handoff_steps s ON s.id = b.step
-                       JOIN handoff_jobs j ON j.id = s.job
-                       WHERE j.id = ? AND j.session = ?""",
-                    (job_id, session),
-                ).fetchone()
-                if found is None:
-                    raise HTTPException(404, "Unknown browser job.")
-                if decision == "approve" and (
-                    approval is None or approval.desktop != found["desktop"]
-                ):
-                    raise HTTPException(409, "Review the current desktop before approving.")
-                current = found["phase"]
-                if decision == "approve" and current == "ready":
-                    target = "approved"
-                elif decision == "verify" and current == "uncertain":
-                    target = "sending"  # Read-only check, never another submit.
-                elif decision == "cancel" and current in ("queued", "sign_in", "ready", "approved"):
-                    target = "cancelled"
-                elif (
-                    decision == "approve"
-                    and current in ("approved", "sending", "delivered")
-                    or decision == "cancel"
-                    and current == "cancelled"
-                ):
-                    return {"state": current}
-                else:
-                    raise HTTPException(409, "That action is unavailable for this browser job.")
-                db.execute(
-                    "UPDATE handoff_browser SET phase = ? WHERE step = ?", (target, found["step"])
-                )
-            return {"state": target}
-
-        @router.get(WORKER_PATH)
-        def next_step(request: Request, browser: bool = False):
-            with self.transaction() as db:
-                desktop = self._worker(db, request)
-                step = db.execute(
-                    """SELECT s.id, s.job, j.request, j.sha256, b.phase
-                       FROM handoff_steps s JOIN handoff_jobs j ON j.id = s.job
-                       LEFT JOIN handoff_browser b ON b.step = s.id
-                       WHERE s.desktop = ? AND s.platform IS NULL
-                       AND (b.phase IS NULL OR (
-                           ? AND b.phase IN ('queued','sign_in','approved','sending')
-                       ))
-                       AND NOT EXISTS (
-                           SELECT 1 FROM handoff_steps p WHERE p.job = s.job
-                           AND p.position < s.position AND p.platform IS NULL
-                       ) ORDER BY s.rowid LIMIT 1""",
-                    (desktop, browser),
-                ).fetchone()
-            if step is not None and step["phase"] is not None:
-                body = Dispatch.model_validate_json(step["request"])
-                assert body.browser is not None
-                return {
-                    "step_id": step["id"],
-                    "phase": step["phase"],
-                    "form": body.browser.model_dump(),
-                    "file": body.file.model_dump(),
-                    "sha256": step["sha256"],
-                }
-            return {"step_id": step["id"] if step else None}
-
-        @router.get(WORKER_PATH + "/{step_id}/file")
-        def download(step_id: Id, request: Request):
-            with self.transaction() as db:
-                step = self._step(db, request, step_id)
-                if step["platform"] is not None:
-                    raise HTTPException(409, "This step is complete.")
-                if step["phase"] is not None and step["phase"] != "sending":
-                    raise HTTPException(409, "Wait for the submission approval.")
-                file = Dispatch.model_validate_json(step["request"]).file
-                data = read_workspace_bytes(
-                    self.workspace, file.path(step["session"]), limit=ATTACHMENT_BYTES
-                )
-            if data is None or hashlib.sha256(data).hexdigest() != step["sha256"]:
-                raise HTTPException(409, "The selected attachment changed.")
-            return Response(
-                data,
-                media_type="application/octet-stream",
-                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
-            )
-
-        @router.put(WORKER_PATH)
-        def complete(receipt: Receipt | BrowserUpdate, request: Request):
-            with self.transaction() as db:
-                step = self._step(db, request, receipt.step_id)
-                if isinstance(receipt, BrowserUpdate):
-                    return self._browser_update(db, step, receipt)
-                if step["phase"] is not None:
-                    raise HTTPException(409, "This step requires a browser result.")
-                if step["sha256"] != receipt.sha256 or step["platform"] not in (
-                    None,
-                    receipt.platform,
-                ):
-                    raise HTTPException(409, "The desktop receipt does not match this step.")
-                if step["platform"] is None:
-                    self._publish(
-                        step["session"],
-                        f"handoff:{receipt.step_id}:complete",
-                        f"{step['label']} ({receipt.platform}) verified the selected file. "
-                        f"SHA-256: {receipt.sha256}",
-                    )
-                    db.execute(
-                        "UPDATE handoff_steps SET platform = ? WHERE id = ?",
-                        (receipt.platform, receipt.step_id),
-                    )
-            return {"accepted": True}
-
+        router.add_api_route("/desktops", self._pair_desktop, methods=["POST"], status_code=201)
+        router.add_api_route("/desktops", self._list_desktops, methods=["GET"])
+        router.add_api_route(
+            "/desktops/{desktop_id}", self._revoke_desktop, methods=["DELETE"], status_code=204
+        )
+        router.add_api_route(
+            "/sessions/{session}/desktop-jobs",
+            self._dispatch_job,
+            methods=["POST"],
+            status_code=202,
+        )
+        router.add_api_route(
+            "/sessions/{session}/desktop-jobs/{job_id}", self._job_status, methods=["GET"]
+        )
+        router.add_api_route(
+            "/sessions/{session}/desktop-jobs/{job_id}/browser/retarget",
+            self._retarget_browser,
+            methods=["POST"],
+        )
+        router.add_api_route(
+            "/sessions/{session}/desktop-jobs/{job_id}/browser/{decision}",
+            self._decide_browser,
+            methods=["POST"],
+        )
+        router.add_api_route(WORKER_PATH, self._next_worker_step, methods=["GET"])
+        router.add_api_route(
+            f"{WORKER_PATH}/{{step_id}}/file", self._download_worker_file, methods=["GET"]
+        )
+        router.add_api_route(WORKER_PATH, self._complete_worker_step, methods=["PUT"])
         return router
 
     def _worker(self, db: sqlite3.Connection, request: Request) -> str:

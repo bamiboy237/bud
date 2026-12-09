@@ -1372,17 +1372,17 @@ class RoutineStore:
             if occ.execution_status != "awaiting_approval":
                 continue
             events = self.log.read(occ.session_id)
-            for req in undecided_approvals(events):
-                pending.append(
-                    PendingApproval.model_validate(
-                        {
-                            **req,
-                            "routine_id": routine.routine_id,
-                            "occurrence_id": occ.occurrence_id,
-                            "reference": refs.get(req["approval_id"]),
-                        }
-                    )
+            pending.extend(
+                PendingApproval.model_validate(
+                    {
+                        **req,
+                        "routine_id": routine.routine_id,
+                        "occurrence_id": occ.occurrence_id,
+                        "reference": refs.get(req["approval_id"]),
+                    }
                 )
+                for req in undecided_approvals(events)
+            )
         return RoutineView(
             routine_id=routine.routine_id,
             routine_seq=routine.routine_seq,

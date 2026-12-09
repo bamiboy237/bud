@@ -192,8 +192,6 @@ struct BudConnection: Sendable {
         return values
     }
 
-    // MARK: Requests
-
     func request(
         _ method: String, _ path: String, json: [String: Any]? = nil,
         queryItems: [URLQueryItem] = []

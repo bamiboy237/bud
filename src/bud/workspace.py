@@ -229,6 +229,168 @@ def _safe(call, *, passthrough: tuple[type[Exception], ...] = ()) -> dict[str, A
         return {"ok": False, "error": "Workspace operation refused or unavailable."}
 
 
+def _validate_write_request(
+    root: Path,
+    ctx: RunContext[None],
+    path: str,
+    content: str,
+    expected_revision: str | None,
+) -> tuple[list[str], bytes, str, str]:
+    metadata = ctx.tool_call_metadata
+    approval = metadata.get("approval_id") if isinstance(metadata, dict) else None
+    if (
+        ctx.tool_call_approved is not True
+        or not isinstance(approval, str)
+        or not (1 <= len(approval) <= 256 and approval.strip())
+    ):
+        raise _Refused("An approved call with an approval_id is required.")
+    parts = _parts(path)
+    if parts[0] == "attachments":
+        raise _Refused("Save a working copy outside the attachments folder.")
+    data = content.encode("utf-8")
+    if len(data) > _MAX_BYTES or "\x00" in content:
+        raise _Refused("Content must be UTF-8 text of at most 128 KiB.")
+    if expected_revision is not None and not re.fullmatch(
+        "[0-9a-f]{12}|[0-9a-f]{64}", expected_revision
+    ):
+        raise _Refused("Expected revision must be the content hash from read_file.")
+    claim = _revision(approval.encode())
+    fingerprint = _revision(
+        json.dumps(
+            [str(root), path, expected_revision, _revision(data)], ensure_ascii=True
+        ).encode()
+    )
+    return parts, data, claim, fingerprint
+
+
+def _claim_or_replay(
+    ledger: int,
+    ledger_parent: int,
+    root: Path,
+    path: str,
+    data: bytes,
+    expected_revision: str | None,
+    claim: str,
+    fingerprint: str,
+) -> dict[str, Any] | None:
+    with os.fdopen(os.dup(ledger), "r", encoding="ascii") as records:
+        for line in records:
+            record = json.loads(line)
+            if not isinstance(record, dict) or not all(
+                isinstance(record.get(key), str) for key in ("claim", "request")
+            ):
+                raise _Refused("Invalid dispatch ledger; inspect claim storage.")
+            if record["claim"] == claim:
+                if record["request"] == fingerprint:
+                    saved = _confirm(root, path, data, expected_revision)
+                    if saved is not None:
+                        return saved
+                return {
+                    "ok": False,
+                    "error": "Approval already consumed; inspect "
+                    "the file before requesting fresh approval.",
+                    "same_request": record["request"] == fingerprint,
+                }
+    raw = (json.dumps({"claim": claim, "request": fingerprint}) + "\n").encode("ascii")
+    os.lseek(ledger, 0, os.SEEK_END)
+    if os.write(ledger, raw) != len(raw):
+        raise _Refused("Incomplete dispatch claim; inspect claim storage.")
+    os.fsync(ledger)
+    os.fsync(ledger_parent)
+    return None
+
+
+def _write_atomically(
+    root: Path,
+    parts: list[str],
+    data: bytes,
+    expected_revision: str | None,
+) -> None:
+    with _parent(root, parts[:-1], create=expected_revision is None) as fd:
+        previous = None
+        if expected_revision is not None:
+            old, previous = _read(fd, parts[-1])
+            if not _matches(old, expected_revision):
+                raise _Refused("Revision conflict; read again and request approval.")
+        temporary = ".bud-write-" + uuid.uuid4().hex
+        temp_fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=fd,
+        )
+        try:
+            with os.fdopen(temp_fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if previous is None:
+                os.link(
+                    temporary,
+                    parts[-1],
+                    src_dir_fd=fd,
+                    dst_dir_fd=fd,
+                    follow_symlinks=False,
+                )
+            else:
+                current, info = _read(fd, parts[-1])
+                if _identity(previous) != _identity(info) or (
+                    not _matches(current, expected_revision)
+                ):
+                    raise _Refused("Revision conflict; file changed before save.")
+                os.replace(temporary, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            with suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=fd)
+
+
+def _execute_write(
+    root: Path,
+    dispatch_path: Path,
+    ctx: RunContext[None],
+    path: str,
+    content: str,
+    expected_revision: str | None,
+) -> dict[str, Any] | ToolReturn:
+    def run() -> dict[str, Any]:
+        parts, data, claim, fingerprint = _validate_write_request(
+            root, ctx, path, content, expected_revision
+        )
+        with _directory(dispatch_path.parent) as ledger_parent:
+            ledger = os.open(
+                dispatch_path.name,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=ledger_parent,
+            )
+            try:
+                _regular(ledger)
+                fcntl.flock(ledger, fcntl.LOCK_EX)
+                replayed = _claim_or_replay(
+                    ledger,
+                    ledger_parent,
+                    root,
+                    path,
+                    data,
+                    expected_revision,
+                    claim,
+                    fingerprint,
+                )
+                if replayed is not None:
+                    return replayed
+                _write_atomically(root, parts, data, expected_revision)
+                return _saved(path, data, expected_revision)
+            finally:
+                os.close(ledger)
+
+    result = _safe(run)
+    if result.get("ok") is not True:
+        return result
+    artifact = {key: result[key] for key in ("path", "revision", "operation")}
+    return ToolReturn(result, metadata={"artifact": artifact})
+
+
 def build_tools(root: Path, dispatch_path: Path) -> list[Tool[None]]:
     """Build the two write tools; provision root/ledger parent first.
 
@@ -240,131 +402,17 @@ def build_tools(root: Path, dispatch_path: Path) -> list[Tool[None]]:
     with _directory(root), _directory(dispatch_path.parent):
         pass
 
-    def write(
-        ctx: RunContext[None], path: str, content: str, expected_revision: str | None
-    ) -> dict[str, Any] | ToolReturn:
-        def run():
-            metadata = ctx.tool_call_metadata
-            approval = metadata.get("approval_id") if isinstance(metadata, dict) else None
-            if (
-                ctx.tool_call_approved is not True
-                or not isinstance(approval, str)
-                or not (1 <= len(approval) <= 256 and approval.strip())
-            ):
-                raise _Refused("An approved call with an approval_id is required.")
-            parts = _parts(path)
-            if parts[0] == "attachments":
-                raise _Refused("Save a working copy outside the attachments folder.")
-            data = content.encode("utf-8")
-            if len(data) > _MAX_BYTES or "\x00" in content:
-                raise _Refused("Content must be UTF-8 text of at most 128 KiB.")
-            if expected_revision is not None and not re.fullmatch(
-                "[0-9a-f]{12}|[0-9a-f]{64}", expected_revision
-            ):
-                raise _Refused("Expected revision must be the content hash from read_file.")
-            claim = _revision(approval.encode())
-            fingerprint = _revision(
-                json.dumps(
-                    [str(root), path, expected_revision, _revision(data)], ensure_ascii=True
-                ).encode()
-            )
-            with _directory(dispatch_path.parent) as ledger_parent:
-                ledger = os.open(
-                    dispatch_path.name,
-                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    0o600,
-                    dir_fd=ledger_parent,
-                )
-                try:
-                    _regular(ledger)
-                    fcntl.flock(ledger, fcntl.LOCK_EX)
-                    with os.fdopen(os.dup(ledger), "r", encoding="ascii") as records:
-                        for line in records:
-                            record = json.loads(line)
-                            if not isinstance(record, dict) or not all(
-                                isinstance(record.get(key), str) for key in ("claim", "request")
-                            ):
-                                raise _Refused("Invalid dispatch ledger; inspect claim storage.")
-                            if record["claim"] == claim:
-                                if record["request"] == fingerprint:
-                                    saved = _confirm(root, path, data, expected_revision)
-                                    if saved is not None:
-                                        return saved
-                                return {
-                                    "ok": False,
-                                    "error": "Approval already consumed; inspect "
-                                    "the file before requesting fresh approval.",
-                                    "same_request": record["request"] == fingerprint,
-                                }
-                    record = json.dumps({"claim": claim, "request": fingerprint}) + "\n"
-                    os.lseek(ledger, 0, os.SEEK_END)
-                    raw = record.encode("ascii")
-                    if os.write(ledger, raw) != len(raw):
-                        raise _Refused("Incomplete dispatch claim; inspect claim storage.")
-                    os.fsync(ledger)
-                    os.fsync(ledger_parent)
-                    with _parent(root, parts[:-1], create=expected_revision is None) as fd:
-                        previous = None
-                        if expected_revision is not None:
-                            old, previous = _read(fd, parts[-1])
-                            if not _matches(old, expected_revision):
-                                raise _Refused(
-                                    "Revision conflict; read again and request approval."
-                                )
-                        temporary = ".bud-write-" + uuid.uuid4().hex
-                        temp_fd = os.open(
-                            temporary,
-                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                            0o600,
-                            dir_fd=fd,
-                        )
-                        try:
-                            with os.fdopen(temp_fd, "wb") as stream:
-                                stream.write(data)
-                                stream.flush()
-                                os.fsync(stream.fileno())
-                            if previous is None:
-                                # link is atomic and fails if ANY destination already exists.
-                                os.link(
-                                    temporary,
-                                    parts[-1],
-                                    src_dir_fd=fd,
-                                    dst_dir_fd=fd,
-                                    follow_symlinks=False,
-                                )
-                            else:
-                                current, info = _read(fd, parts[-1])
-                                if _identity(previous) != _identity(info) or (
-                                    not _matches(current, expected_revision)
-                                ):
-                                    raise _Refused("Revision conflict; file changed before save.")
-                                os.replace(temporary, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
-                            os.fsync(fd)
-                        finally:
-                            with suppress(FileNotFoundError):
-                                os.unlink(temporary, dir_fd=fd)
-                    return _saved(path, data, expected_revision)
-                finally:
-                    os.close(ledger)
-
-        result = _safe(run)
-        if result.get("ok") is not True:
-            return result
-        # The runner reads saved files from metadata; the model only sees the result.
-        artifact = {key: result[key] for key in ("path", "revision", "operation")}
-        return ToolReturn(result, metadata={"artifact": artifact})
-
     def workspace_create(
         ctx: RunContext[None], path: str, content: str
     ) -> dict[str, Any] | ToolReturn:
         """Create a new text file in the workspace. Rejects paths that already exist."""
-        return write(ctx, path, content, None)
+        return _execute_write(root, dispatch_path, ctx, path, content, None)
 
     def workspace_update(
         ctx: RunContext[None], path: str, content: str, expected_revision: str
     ) -> dict[str, Any] | ToolReturn:
         """Replace a text file in the workspace, only if its content hash still matches."""
-        return write(ctx, path, content, expected_revision)
+        return _execute_write(root, dispatch_path, ctx, path, content, expected_revision)
 
     return [Tool[None](workspace_create), Tool[None](workspace_update)]
 

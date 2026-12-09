@@ -147,12 +147,12 @@ def test_workspace_root_must_not_be_a_symlink(tmp_path):
     actual.mkdir()
     linked = tmp_path / "linked"
     linked.symlink_to(actual, target_is_directory=True)
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match=r"Not a directory|symbolic|symlink|loop"):
         build_tools(linked, tmp_path / "claims.jsonl")
 
 
 @pytest.mark.parametrize(
-    "metadata, is_approved",
+    ("metadata", "is_approved"),
     [(None, False), ({"approval_id": "id"}, False), ({}, True), ({"approval_id": " "}, True)],
 )
 def test_writes_require_both_approval_and_nonempty_id(workspace, metadata, is_approved):

@@ -1,54 +1,32 @@
 ---
 name: checks
-description: 'Run the checks CI enforces for Python, the Rust TUI, and the macOS companion. Use after editing src/, tests/, tui/, or mac/, or when asked to verify, lint, type-check, or run the tests.'
+description: 'Run the checks CI enforces for Python and the macOS companion. Use after editing src/, tests/, or mac/, or when asked to verify, lint, type-check, or run the tests.'
 ---
 # Project checks
 
-Run these from the repository root. They match `.github/workflows/ci.yml`.
+Run these from the repository root via `scripts/check`. They match `.github/workflows/ci.yml`.
 
-## Python
-
-```sh
-uv sync --locked
-uv run ruff check src tests
-uv run ruff format --check src tests
-uv run ty check
-uv run pytest
-```
-
-- `--locked` fails when `uv.lock` is stale. Regenerate it with `uv lock`; do not drop the flag.
-- ruff covers `src` and `tests`, with line length 100 and the rules E, F, I, B, UP, SIM
-  from `pyproject.toml`. Apply fixes with `uv run ruff check --fix src tests` and
-  `uv run ruff format src tests`.
-- `ty` suppresses the diagnostics recorded in `.ty/baseline.json`. A new diagnostic fails the
-  check. Fix the code. Only regenerate the baseline with `uv run ty check --update-baseline`
-  when the user asks for it.
-- `pytest` runs the offline behavior suite. Run one file while iterating:
-  `uv run pytest tests/test_server.py -x`. The suite needs no keys and no network; a test that
-  reaches a model or account API is a bug. Configuration lives in `[tool.pytest.ini_options]`:
-  `asyncio_mode = "auto"`, a 120 s per-test timeout, and strict markers and config.
-  Register a new marker in `pyproject.toml` before using it.
-- CI adds `--junitxml=test-results/junit.xml` to `pytest` and uploads that file when a job
-  fails. The test selection is the same as the command above.
-
-## Rust (tui/)
-
-CI runs these when `tui/Cargo.toml` exists. Run them when `cargo` is on `PATH`:
+## Quick commands
 
 ```sh
-cargo fmt --check --manifest-path tui/Cargo.toml
-cargo clippy --locked --all-targets --manifest-path tui/Cargo.toml -- -D warnings
-cargo test --locked --manifest-path tui/Cargo.toml
+scripts/check fast         # ruff check + format, ty check, and tests/test_repo_invariants.py
+scripts/check python       # fast checks + full offline pytest suite (-n 2)
+scripts/check mac          # swift test -c release (handles Apple CLT macro plugin automatically)
+scripts/check mac-package  # builds and verifies signed mac/build/bud.app + bundled assets
+scripts/check all          # python + mac (on macOS)
 ```
 
-When `cargo` is not installed, say that the Rust checks did not run and that CI covers them.
+## Python rules
+
+- `uv sync --locked` fails when `uv.lock` is stale; regenerate it with `uv lock`.
+- Ruff covers `src`, `tests`, and `scripts/dev-stack`, with line length `100`, `max-complexity = 15`, and rules `E, F, I, B, UP, SIM, BLE, C90, PERF, RUF, S110, S112, T20, PT` in `pyproject.toml`.
+- `ty check` runs with a zero-diagnostic baseline (`.ty/baseline.json`). Fix underlying types instead of adding `# type: ignore`, `cast(Any, ...)`, or updating the baseline.
+- `pytest` runs offline (`asyncio_mode = "auto"`, 120 s per-test timeout, strict markers). Iterate on one file with `.venv/bin/pytest tests/test_server.py -x`.
 
 ## macOS companion
 
-On macOS, run the native tests and packaged-art checks in
-[mac/Tests/README.md](../../../mac/Tests/README.md). These match the macOS CI job.
+Run `scripts/check mac` for Swift tests or `scripts/check mac-package` for full app bundling. Test notes live in [mac/Tests/README.md](../../../mac/Tests/README.md).
 
 ## Report
 
-Name each command and whether it passed. Give the pytest pass/fail counts. Name any check you
-did not run and why.
+Name each command run (`scripts/check ...`) and whether it passed, including exact pass/fail counts. Name any check not run and why.

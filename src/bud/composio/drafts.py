@@ -74,50 +74,45 @@ class _ReplyHTML(HTMLParser):
             self.unsupported = True
 
 
-def verify_reply_body(requested: str, message: dict[str, Any]) -> dict[str, Any]:
-    """Compare supported, complete MIME bodies, never a preview or prefix alone.
+def _decode_mime_body(message: dict[str, Any]) -> tuple[str, str]:
+    payload = message["payload"]
+    mime = payload["mimeType"]
+    if mime not in {"text/plain", "text/html"} or payload.get("parts"):
+        raise ValueError("Unsupported MIME body")
+    if payload.get("filename") or payload["body"].get("attachmentId"):
+        raise ValueError("Not a complete inline reply body")
+    headers = Message()
+    for header in payload.get("headers", []):
+        headers[header["name"]] = header["value"]
+    if len(headers.get_all("Content-Type", [])) != 1 or headers.get_content_type() != mime:
+        raise ValueError("Missing or inconsistent MIME type")
+    dispositions = headers.get_all("Content-Disposition", [])
+    if len(dispositions) > 1 or (dispositions and headers.get_content_disposition() != "inline"):
+        raise ValueError("Not an inline reply")
+    charset = headers.get_content_charset() or "utf-8"
+    if charset.lower() not in {"utf-8", "us-ascii"}:
+        raise ValueError("Unsupported character set")
+    encoded = payload["body"]["data"]
+    if not isinstance(encoded, str) or not re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", encoded):
+        raise ValueError("Not base64url")
+    raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
+    if base64.urlsafe_b64encode(raw).decode().rstrip("=") != encoded.rstrip("="):
+        raise ValueError("Not canonical base64url")
+    size = payload["body"]["size"]
+    if type(size) is not int or size != len(raw):
+        raise ValueError("Incomplete MIME body")
+    return mime, raw.decode(charset)
 
-    Quoting is accepted only as the connector's final top-level gmail_quote div,
-    separated by exactly two generated newlines, with at most one final newline.
-    Quote contents are opaque untrusted history, not HTML whose validity we certify.
-    Strip the separator, not arbitrary whitespace: intentional reply newlines matter.
-    Unknown MIME/HTML shapes fail closed and require inspection, not another write.
-    """
+
+def verify_reply_body(requested: str, message: dict[str, Any]) -> dict[str, Any]:
+    """Compare supported, complete MIME bodies, never a preview or prefix alone."""
     result: dict[str, Any] = {
         "reply_body_matched": False,
         "whole_body_matched": False,
         "quoted_history_included": False,
     }
     try:
-        payload = message["payload"]
-        mime = payload["mimeType"]
-        if mime not in {"text/plain", "text/html"} or payload.get("parts"):
-            raise ValueError("Unsupported MIME body")
-        if payload.get("filename") or payload["body"].get("attachmentId"):
-            raise ValueError("Not a complete inline reply body")
-        headers = Message()
-        for header in payload.get("headers", []):
-            headers[header["name"]] = header["value"]
-        if len(headers.get_all("Content-Type", [])) != 1 or headers.get_content_type() != mime:
-            raise ValueError("Missing or inconsistent MIME type")
-        dispositions = headers.get_all("Content-Disposition", [])
-        if len(dispositions) > 1 or (
-            dispositions and headers.get_content_disposition() != "inline"
-        ):
-            raise ValueError("Not an inline reply")
-        charset = headers.get_content_charset() or "utf-8"
-        if charset.lower() not in {"utf-8", "us-ascii"}:
-            raise ValueError("Unsupported character set")
-        encoded = payload["body"]["data"]
-        if not isinstance(encoded, str) or not re.fullmatch(r"[A-Za-z0-9_-]*={0,2}", encoded):
-            raise ValueError("Not base64url")
-        raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True)
-        if base64.urlsafe_b64encode(raw).decode().rstrip("=") != encoded.rstrip("="):
-            raise ValueError("Not canonical base64url")
-        size = payload["body"]["size"]
-        if type(size) is not int or size != len(raw):
-            raise ValueError("Incomplete MIME body")
-        original = raw.decode(charset)
+        mime, original = _decode_mime_body(message)
         source = original.replace("\r\n", "\n")
         expected = requested.replace("\r\n", "\n")
         if mime == "text/plain":

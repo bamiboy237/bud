@@ -90,7 +90,7 @@ class PreferenceRecord(BaseModel, frozen=True):
 
 
 def norm_text(text: str) -> str:
-    return " ".join(text.casefold().replace("’", "'").split())
+    return " ".join(text.casefold().replace("\u2019", "'").split())
 
 
 def normalize_scope(scope: str | None) -> str:

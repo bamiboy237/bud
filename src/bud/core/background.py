@@ -268,7 +268,8 @@ class Background:
         self._publish(item, "done", text)
 
     async def _run(self, item: Item) -> None:
-        assert self.run_shell is not None and item.command is not None
+        assert self.run_shell is not None
+        assert item.command is not None
         result = await self.run_shell(item.command, item.timeout or 0, item.request)
         log = self._save_log(item, result)
         code = result.get("exit_code")
@@ -365,25 +366,74 @@ class Background:
 
     # The model's tools
 
+    @staticmethod
+    def _tool_session(ctx: RunContext[None]) -> str | None:
+        metadata = ctx.metadata or {}
+        if metadata.get("bud_task_id") is not None:
+            return None  # a job's own session is not where the owner reads
+        found = metadata.get("bud_session_id")
+        return found if isinstance(found, str) and found else None
+
+    @staticmethod
+    def _owner_words(ctx: RunContext[None]) -> str | None:
+        """The owner's own request for this turn."""
+        found = (ctx.metadata or {}).get("bud_request")
+        return found if isinstance(found, str) and found.strip() else None
+
+    @staticmethod
+    def _tool_source(ctx: RunContext[None]) -> str:
+        return str(uuid5(NAMESPACE_URL, f"bud:background:{ctx.run_id}:{ctx.tool_call_id}"))
+
+    def _schedule_reminder(
+        self,
+        ctx: RunContext[None],
+        text: str,
+        minutes_from_now: float | None,
+        at: str | None,
+    ) -> dict[str, Any]:
+        where = self._tool_session(ctx)
+        if where is None:
+            return {"error": "Set reminders from the main conversation, not from a job."}
+        if self._owner_words(ctx) is None:
+            return {"error": "Only the person can ask for a reminder."}
+        if (minutes_from_now is None) == (at is None):
+            return {"error": "Give exactly one of minutes_from_now or at."}
+        now = self.now()
+        if at is not None:
+            try:
+                due = datetime.fromisoformat(at)
+            except ValueError:
+                return {"error": "Give `at` as an ISO time with its offset."}
+            if due.tzinfo is None:
+                return {"error": "Give `at` with its UTC offset, such as -06:00."}
+        else:
+            due = now + timedelta(minutes=minutes_from_now or 0)
+        if due <= now:
+            return {"error": "That time has already passed."}
+        if due - now > LONGEST_WAIT:
+            return {"error": "Reminders can be at most 30 days away."}
+        item = self.remind(where, text, due, self._tool_source(ctx))
+        return {"scheduled": item.view()}
+
+    def _start_background_command(
+        self, ctx: RunContext[None], title: str, command: str, timeout_minutes: int
+    ) -> dict[str, Any]:
+        where = self._tool_session(ctx)
+        if where is None:
+            return {"error": "Start background commands from the main conversation."}
+        request = self._owner_words(ctx)
+        if request is None:
+            return {"error": "Only the person can ask for a background command."}
+        try:
+            item = self.start(
+                where, title, command, timeout_minutes * 60, request, self._tool_source(ctx)
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+        return {"started": item.view()}
+
     def tools(self) -> list[Tool[None]]:
         background = self
-
-        def session(ctx: RunContext[None]) -> str | None:
-            metadata = ctx.metadata or {}
-            if metadata.get("bud_task_id") is not None:
-                return None  # a job's own session is not where the owner reads
-            found = metadata.get("bud_session_id")
-            return found if isinstance(found, str) and found else None
-
-        def owner_words(ctx: RunContext[None]) -> str | None:
-            """The owner's own request for this turn. A job report or other turn the owner
-            did not write has none, and cannot start background work."""
-            found = (ctx.metadata or {}).get("bud_request")
-            return found if isinstance(found, str) and found.strip() else None
-
-        def source(ctx: RunContext[None]) -> str:
-            # The same tool call replayed after a crash maps to the same item.
-            return str(uuid5(NAMESPACE_URL, f"bud:background:{ctx.run_id}:{ctx.tool_call_id}"))
 
         async def remind_me(
             ctx: RunContext[None],
@@ -398,29 +448,7 @@ class Background:
                 minutes_from_now: Minutes until the reminder. Give this or `at`.
                 at: The time, with its UTC offset, such as 2026-11-21T09:00:00-06:00.
             """
-            where = session(ctx)
-            if where is None:
-                return {"error": "Set reminders from the main conversation, not from a job."}
-            if owner_words(ctx) is None:
-                return {"error": "Only the person can ask for a reminder."}
-            if (minutes_from_now is None) == (at is None):
-                return {"error": "Give exactly one of minutes_from_now or at."}
-            now = background.now()
-            if at is not None:
-                try:
-                    due = datetime.fromisoformat(at)
-                except ValueError:
-                    return {"error": "Give `at` as an ISO time with its offset."}
-                if due.tzinfo is None:
-                    return {"error": "Give `at` with its UTC offset, such as -06:00."}
-            else:
-                due = now + timedelta(minutes=minutes_from_now or 0)
-            if due <= now:
-                return {"error": "That time has already passed."}
-            if due - now > LONGEST_WAIT:
-                return {"error": "Reminders can be at most 30 days away."}
-            item = background.remind(where, text, due, source(ctx))
-            return {"scheduled": item.view()}
+            return background._schedule_reminder(ctx, text, minutes_from_now, at)
 
         async def run_in_background(
             ctx: RunContext[None],
@@ -439,23 +467,11 @@ class Background:
                 command: The command line, run from the workspace folder.
                 timeout_minutes: Minutes before the command is stopped, from 1 to 360.
             """
-            where = session(ctx)
-            if where is None:
-                return {"error": "Start background commands from the main conversation."}
-            request = owner_words(ctx)
-            if request is None:
-                return {"error": "Only the person can ask for a background command."}
-            try:
-                item = background.start(
-                    where, title, command, timeout_minutes * 60, request, source(ctx)
-                )
-            except ValueError as exc:
-                return {"error": str(exc)}
-            return {"started": item.view()}
+            return background._start_background_command(ctx, title, command, timeout_minutes)
 
         async def list_background(ctx: RunContext[None]) -> dict[str, Any]:
             """List this chat's waiting reminders and running background commands."""
-            where = session(ctx)
+            where = background._tool_session(ctx)
             return {"items": [item.view() for item in background.items(where)] if where else []}
 
         async def cancel_background(ctx: RunContext[None], id: int) -> dict[str, Any]:
@@ -464,7 +480,7 @@ class Background:
             Args:
                 id: The id from remind_me, run_in_background, or list_background.
             """
-            where = session(ctx)
+            where = background._tool_session(ctx)
             if where is None or not background.cancel(where, id):
                 return {"error": f"Nothing waiting or running has id {id} in this chat."}
             return {"cancelled": id}

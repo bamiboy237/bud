@@ -178,8 +178,6 @@ final class Voice {
         }
     }
 
-    // MARK: Talking
-
     func press() {
         switch state {
         case .ready:

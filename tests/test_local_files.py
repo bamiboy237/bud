@@ -34,7 +34,8 @@ def test_reads_a_named_text_file(home, tools):
     read, _, _ = tools
     (home / "Documents" / "plan.txt").write_text("Ship on Friday.\n")
     result = read(str(home / "Documents" / "plan.txt"))  # type: ignore[call-arg]
-    assert result["ok"] and result["content"] == "Ship on Friday.\n"
+    assert result["ok"]
+    assert result["content"] == "Ship on Friday.\n"
     assert result["path"] == os.path.realpath(home / "Documents" / "plan.txt")
 
 
@@ -42,16 +43,20 @@ def test_long_text_comes_in_pieces(home, tools):
     read, _, _ = tools
     (home / "Documents" / "long.txt").write_text("a" * 20_000)
     first = read(str(home / "Documents" / "long.txt"))  # type: ignore[call-arg]
-    assert len(first["content"]) == 16_000 and first["next_offset"] == 16_000
+    assert len(first["content"]) == 16_000
+    assert first["next_offset"] == 16_000
     rest = read(str(home / "Documents" / "long.txt"), offset=16_000)  # type: ignore[call-arg]
-    assert len(rest["content"]) == 4_000 and "next_offset" not in rest
+    assert len(rest["content"]) == 4_000
+    assert "next_offset" not in rest
 
 
 def test_a_csv_comes_back_as_markdown(home, tools):
     read, _, _ = tools
     (home / "Documents" / "budget.csv").write_text("item,cost\nrent,1200\n")
     result = read(str(home / "Documents" / "budget.csv"))  # type: ignore[call-arg]
-    assert result["ok"] and "rent" in result["content"] and "|" in result["content"]
+    assert result["ok"]
+    assert "rent" in result["content"]
+    assert "|" in result["content"]
 
 
 @pytest.mark.parametrize(
@@ -160,7 +165,8 @@ def test_macos_refusal_is_explained(home, tools):
         result = read(str(locked))  # type: ignore[call-arg]
     finally:
         locked.chmod(0o600)
-    assert not result["ok"] and "System Settings" in result["error"]
+    assert not result["ok"]
+    assert "System Settings" in result["error"]
 
 
 @pytest.mark.parametrize("mode", ["strict", "auto"])

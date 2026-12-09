@@ -22,10 +22,10 @@ dedicated external tools.
 """
 
 
-class ReadOnlyCodeMode(CodeMode):
+class ReadOnlyCodeMode(CodeMode[Any]):
     async def wrap_tool_execute(
         self,
-        ctx: RunContext[None],
+        ctx: RunContext[Any],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,

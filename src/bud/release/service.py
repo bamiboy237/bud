@@ -249,7 +249,7 @@ class ServiceManager:
         while time.monotonic() < deadline:
             try:
                 payload = poll(url, token)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - retry polling loop across transient connection errors
                 last_error = exc
                 time.sleep(0.4)
                 continue

@@ -247,7 +247,7 @@ def test_an_unverifiable_pending_sign_in_does_not_fence_the_chat(connections):
 
 
 def test_a_rejected_key_is_not_hidden_behind_a_pending_sign_in(connections, monkeypatch):
-    found, remote = connections
+    found, _ = connections
     attempt = found.store.begin_connect("gmail")
     found.store.save_pending(attempt, "gmail", "acct-gmail")
 
@@ -267,10 +267,11 @@ def test_a_rejected_key_is_not_hidden_behind_a_pending_sign_in(connections, monk
 
 
 def test_two_sign_ins_for_one_app_cannot_take_each_others_place(connections):
-    found, remote = connections
+    found, _ = connections
     first = found.store.begin_connect("gmail")
     second = found.store.begin_connect("gmail")
-    assert first.binding == second.binding and first.token != second.token
+    assert first.binding == second.binding
+    assert first.token != second.token
 
     with pytest.raises(ConnectionError, match="changed during sign-in"):
         found.store.save_pending(first, "gmail", "acct-1")

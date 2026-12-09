@@ -133,8 +133,6 @@ struct PetView: View {
     }
 }
 
-// MARK: Pet
-
 private struct PetButton: View {
     let companion: Companion
     let action: () -> Void
@@ -219,8 +217,6 @@ private struct PetButton: View {
         return companion.status.label
     }
 }
-
-// MARK: Mini Kid Pup
 
 /// A mini kid/pup sub-agent sprite representing a background job working beside Bud.
 struct ChildPupView: View {
@@ -501,8 +497,6 @@ struct RecoveryBar: View {
     }
 }
 
-// MARK: Bubble
-
 private struct Bubble: View {
     @Bindable var companion: Companion
 
@@ -745,8 +739,6 @@ private struct Bubble: View {
     }
 }
 
-// MARK: Steps
-
 /// bud's steps as rows: ticked when done, the current one shimmering. Long runs show the
 /// latest few, with a count of the earlier ones, so the bubble doesn't grow without end.
 struct StepList: View {
@@ -877,8 +869,6 @@ private struct StepsSummary: View {
         .animation(.spring(duration: 0.25, bounce: 0), value: companion.stepsExpanded)
     }
 }
-
-// MARK: Approval card
 
 /// What bud wants to do, in plain words, with what you'd check before saying yes, and the
 /// buttons to decide. A question shows its options instead, plus a way to answer in your words.
@@ -1324,8 +1314,6 @@ private struct Shimmer: ViewModifier {
     }
 }
 
-// MARK: Input
-
 /// Quiet 11pt mono keybind chip on recessed paper with a 0.5pt hairline border.
 struct KeybindChip: View {
     let key: String
@@ -1434,8 +1422,6 @@ private struct InputField: View {
         }
     }
 }
-
-// MARK: Settings
 
 /// Opens a finished job's saved report in the app the owner uses for that file type.
 struct OpenReport: View {

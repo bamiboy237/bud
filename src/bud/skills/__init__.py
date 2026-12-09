@@ -6,11 +6,12 @@ import json
 import re
 import sqlite3
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path, PurePosixPath
+from typing import Literal
 from uuid import uuid4
 
 from pydantic_ai import RunContext, Tool
@@ -23,7 +24,7 @@ from bud.skills.installer import Installer, SkillError
 
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 VERSION = re.compile(r"^[a-f0-9]{64}$")
-RULES = {
+RULES: dict[str, Literal["allow", "ask", "deny", "review"]] = {
     "load_capability": "allow",
     "list_skills": "allow",
     "find_skills": "allow",
@@ -140,7 +141,7 @@ class SkillStore:
                 )
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self) -> Generator[sqlite3.Connection]:
         with core_db.connect(self.path, timeout=10) as db:
             yield db
 
@@ -346,25 +347,22 @@ class SkillStore:
         except UnicodeError:
             raise SkillError("This resource is not UTF-8 text.") from None
 
-    def tools(self) -> list[Tool]:
+    def tools(self) -> list[Tool[None]]:
         return [
-            Tool(method)
-            for method in (
-                self.list_skills,
-                self.find_skills,
-                self.prepare_skill,
-                self.install_skill,
-                self.disable_skill,
-                self.read_skill_reference,
-                self.read_prepared_skill,
-            )
+            Tool(self.list_skills, takes_ctx=False),
+            Tool(self.find_skills, takes_ctx=False),
+            Tool(self.prepare_skill, takes_ctx=False),
+            Tool(self.install_skill, takes_ctx=True),
+            Tool(self.disable_skill, takes_ctx=True),
+            Tool(self.read_skill_reference, takes_ctx=True),
+            Tool(self.read_prepared_skill, takes_ctx=False),
         ]
 
 
 @dataclass(kw_only=True)
 class SkillMethods(AbstractCapability):
     store: SkillStore
-    id: str = "bud_skill_methods"
+    id: str | None = "bud_skill_methods"
 
     async def for_run(self, ctx: RunContext) -> AbstractCapability:
         versions = (ctx.metadata or {}).get("bud_skills")

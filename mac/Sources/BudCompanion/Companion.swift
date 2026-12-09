@@ -718,8 +718,6 @@ final class Companion {
         }
     }
 
-    // MARK: Actions
-
     /// Opens a cited message or a workspace file. Returns false for other links.
     func openSource(_ url: URL) -> Bool {
         guard let target = Citations.target(url) else { return false }
@@ -1229,8 +1227,6 @@ final class Companion {
         }
     }
 
-    // MARK: The pet's body language
-
     /// What the pet is doing, as facts; the sprite turns them into a frame, since only it
     /// knows how long each animation lasts.
     var pose: PetPose {
@@ -1463,8 +1459,6 @@ final class Companion {
         return true
     }
 
-    // MARK: Diagnostics
-
     func diagnosticsSnapshot(
         settings: BudSettings = BudSettings.load(),
         voice: Voice = .shared,
@@ -1578,8 +1572,6 @@ final class Companion {
             }
         }
     }
-
-    // MARK: Events
 
     private func clearRecovery() {
         recoveryReason = nil

@@ -4,7 +4,6 @@ import Testing
 @testable import BudCompanion
 
 struct ReliabilityTests {
-    // MARK: - ConnectionMachine & ReconnectBackoff
 
     @Test
     func connectionMachineExponentialBackoffScheduleAndReset() {
@@ -116,8 +115,6 @@ struct ReliabilityTests {
         #expect(retryAfterFatal.isEmpty)
     }
 
-    // MARK: - ScrollFollowMachine
-
     @Test
     func scrollFollowMachineThresholdsAndJumpSuppressionWindow() {
         var machine = ScrollFollowMachine()
@@ -180,8 +177,6 @@ struct ReliabilityTests {
         #expect(!machine.atBottom)
         #expect(machine.showsJumpButton)
     }
-
-    // MARK: - ApprovalDeckMachine
 
     @Test
     func approvalDeckMachineIdempotencyBatchLockAndClamping() {
@@ -279,8 +274,6 @@ struct ReliabilityTests {
         #expect(movedAfter)
         #expect(deck.safeIndex == 1)
     }
-
-    // MARK: - DiagnosticsFormatter & Copy Diagnostics
 
     @Test
     func diagnosticsFormatterStructuresSnapshotAndRedactsSecrets() {

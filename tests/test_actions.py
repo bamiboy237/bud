@@ -210,9 +210,9 @@ def test_modes_keep_hard_rules_and_reads_unchanged(mode, has_reviewer):
     assert policy.decide("unclassified_tool") == "deny"
 
 
-@pytest.mark.parametrize("mode, has_reviewer", [("strict", True), ("auto", False)])
+@pytest.mark.parametrize(("mode", "has_reviewer"), [("strict", True), ("auto", False)])
 async def test_writes_pause_without_review_or_file_effects(actions, mode, has_reviewer):
-    gateway, ctx, tools, root, world, _, requests, _ = actions
+    gateway, ctx, tools, _, world, _, requests, _ = actions
     apply_mode(gateway.policy, mode, reviewer=has_reviewer)
     if not has_reviewer:
         gateway.reviewer = None
@@ -246,7 +246,7 @@ async def test_exact_owner_approval_runs_strict_write_without_reviewer(actions):
 
 
 async def test_auto_allow_records_decision_before_real_write_and_replay_is_once_only(actions):
-    gateway, ctx, tools, root, world, records, requests, _ = actions
+    gateway, ctx, tools, _, world, records, requests, _ = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
 
@@ -301,7 +301,7 @@ async def test_strict_mode_asks_before_a_workspace_file_even_with_a_reviewer(act
 
 @pytest.mark.parametrize("failure", ["refusal", "malformed", "timeout", "concern"])
 async def test_reviewer_failures_hold_write_without_effects(actions, failure):
-    gateway, ctx, tools, root, world, records, requests, response = actions
+    gateway, ctx, tools, _, world, records, requests, response = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
     if failure == "timeout":
@@ -330,7 +330,7 @@ async def test_reviewer_failures_hold_write_without_effects(actions, failure):
 
 @pytest.mark.parametrize("owner_request", [None, "", "   ", 123])
 async def test_auto_without_owner_request_does_not_review_or_write(actions, owner_request):
-    gateway, ctx, tools, root, world, records, requests, _ = actions
+    gateway, ctx, tools, _, world, records, requests, _ = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
     ctx = replace(ctx, metadata={"bud_request": owner_request})
@@ -381,7 +381,7 @@ async def test_calendar_changes_notifying_others_always_ask(actions, name):
 
 
 async def test_unknown_notification_status_asks_owner(actions):
-    gateway, ctx, tools, root, world, _, requests, _ = actions
+    gateway, ctx, tools, _, world, _, requests, _ = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
 
@@ -419,7 +419,7 @@ async def test_denied_call_cannot_use_owner_approval_to_bypass_policy(actions):
 
 
 async def test_mode_switch_applies_to_next_tool_call(actions):
-    gateway, ctx, tools, root, world, _, requests, _ = actions
+    gateway, ctx, tools, _, world, _, requests, _ = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
     await gateway.call_tool(
@@ -452,7 +452,7 @@ async def test_reads_run_without_approval_or_reviewer(actions, mode):
 
 
 async def test_review_uses_owner_context_not_untrusted_tool_results(actions):
-    gateway, ctx, tools, root, world, _, requests, _ = actions
+    gateway, ctx, tools, _, world, _, requests, _ = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     ctx = replace(
         ctx,
@@ -485,7 +485,7 @@ async def test_review_uses_owner_context_not_untrusted_tool_results(actions):
 
 
 async def test_owner_approved_held_call_grants_only_exact_call_in_same_session(actions):
-    gateway, ctx, tools, root, world, records, requests, response = actions
+    gateway, ctx, tools, _, world, records, requests, response = actions
     apply_mode(gateway.policy, "auto", reviewer=True)
     before = titles(world)
     response["body"] = {}

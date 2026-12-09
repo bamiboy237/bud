@@ -198,7 +198,7 @@ class ActionGateway(WrapperToolset[None]):
         try:
             details = describe(tool_args)
             return await details if inspect.isawaitable(details) else details
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail safely when describer cannot resolve target
             return "The target could not be resolved from bud's records."
 
     def _request(
@@ -263,7 +263,7 @@ class ActionGateway(WrapperToolset[None]):
             # calls, and not a job's brief, which the model wrote.
             given = read_text(ctx.messages, ctx.tool_call_id, model=False)
             return tainted(tool.name, tool_args, "\n".join(said), read, given)
-        except Exception:
+        except Exception:  # noqa: BLE001 - fail to empty taint list so base policy still runs
             return []  # unsure: the call keeps its policy
 
     async def _unknown(
@@ -316,7 +316,7 @@ class ActionGateway(WrapperToolset[None]):
                     {"name": "bud.known_address", "retries_allowed": False}, check
                 )
             return await check()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - treat failed address lookup as unknown (ask owner)
             logger.warning("Known address check failed (%s)", type(exc).__name__)
             return False
 
@@ -326,7 +326,7 @@ class ActionGateway(WrapperToolset[None]):
             return None
         try:
             reason = check(tool_args)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - refusal hook isolation boundary
             logger.warning("Refusal hook failed for %s (%s)", name, type(exc).__name__)
             return None
         return reason if isinstance(reason, str) and reason else None
@@ -337,7 +337,7 @@ class ActionGateway(WrapperToolset[None]):
             return False
         try:
             return check(tool_args) is True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - harmless hook fails closed to False
             logger.warning("Harmless hook failed for %s (%s)", name, type(exc).__name__)
             return False
 
@@ -347,7 +347,7 @@ class ActionGateway(WrapperToolset[None]):
             return False
         try:
             return check(tool_args)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - notification hook fails closed to True
             logger.warning("Notification check failed for %s (%s)", name, type(exc).__name__)
             return True
 
@@ -383,60 +383,43 @@ class ActionGateway(WrapperToolset[None]):
             )
         return await self.reviewer.review(request)
 
-    async def call_tool(
+    def _resolve_action(
         self,
         name: str,
         tool_args: dict[str, Any],
         ctx: RunContext[None],
         tool: ToolsetTool[None],
-    ) -> Any:
+        found: list[str],
+    ) -> tuple[str, str | None]:
         action = self.policy.decide_tool(tool.tool_def)
         refusal = self._refusal(name, tool_args)
         if refusal is not None:
-            action = "deny"
+            return "deny", refusal
         if action in ("ask", "review") and self._harmless(name, tool_args):
             action = "allow"
-        found = (
-            self._tainted(tool.tool_def, tool_args, ctx)
-            if action != "deny" and not ctx.tool_call_approved
-            else []
-        )
-        found = await self._unknown(name, tool_args, found, ctx) if found else found
         if found and action in ("allow", "review"):
             action = "ask"  # a target came from what Bud read, not from the owner
-        if action == "review" and self._notifies_others(name, tool_args):
-            action = "ask"  # hard rule: other people would be notified
-        if action == "review" and too_long_to_review(tool_args):
-            action = "ask"  # the reviewer would see only part of the call
-        rule: str = action
-        outcome = "refused" if action == "deny" else "allowed"
-        # An owner-approved call already showed its facts; it runs without looking them up again.
-        details = (
-            await self._describe(name, tool_args)
-            if action in ("ask", "review") and not ctx.tool_call_approved
-            else None
-        )
-        if found:
-            details = "\n".join(part for part in (details, taint_note(found)) if part)
-        review: dict[str, Any] | None = None
-        # Recipients the owner approved, remembered once the call has gone through.
-        learned: set[str] = set()
-        if ctx.tool_call_approved and action != "deny" and self._checks_targets(tool.tool_def):
-            # A call whose rule is "allow" was held only by the target check, so running it
-            # now is an owner approval too.
-            if action == "allow":
-                rule, outcome = "ask", "approved"
-            if "draft" not in name.lower():
-                learned = recipients(name, tool_args)
+        if action == "review" and (
+            self._notifies_others(name, tool_args) or too_long_to_review(tool_args)
+        ):
+            action = "ask"
+        return action, None
+
+    async def _enforce_gate(
+        self,
+        action: str,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[None],
+        tool: ToolsetTool[None],
+        details: str | None,
+    ) -> tuple[str, dict[str, Any] | None]:
         if action in ("ask", "review") and ctx.tool_call_approved:
-            rule, outcome = "ask", "approved"  # the owner already approved this exact call
             held_review = (ctx.tool_call_metadata or {}).get("review")
-            if isinstance(held_review, dict):
-                review = held_review
+            review = held_review if isinstance(held_review, dict) else None
+            if review is not None:
                 session = (ctx.metadata or {}).get("bud_session_id")
                 request = self._request(name, tool_args, ctx, tool, details)
-                # A tool that offers no standing grant gets no session grant either: a
-                # browser step approved on one page must not replay on another.
                 if (
                     action == "review"
                     and name not in self.policy.no_grants
@@ -444,9 +427,10 @@ class ActionGateway(WrapperToolset[None]):
                     and request is not None
                 ):
                     self.grants.remember(session, request)
-        elif action == "ask":
+            return "ask", review
+        if action == "ask":
             raise ApprovalRequired(metadata=await self._presentation(name, tool_args, ctx, details))
-        elif action == "review":
+        if action == "review":
             result = await self._review(name, tool_args, ctx, tool, details)
             review = result.public()
             if not result.allowed:
@@ -459,28 +443,55 @@ class ActionGateway(WrapperToolset[None]):
                         "review": review,
                     }
                 )
-                # The runner stores this beside the approval request and hands it back when
-                # the owner decides, so a denial can carry the reviewer's concern.
                 raise ApprovalRequired(
                     metadata={
                         **review,
                         **await self._presentation(name, tool_args, ctx, details),
                     }
                 )
-            rule = "auto-allow"
+            return "auto-allow", review
+        return action, None
+
+    async def call_tool(
+        self,
+        name: str,
+        tool_args: dict[str, Any],
+        ctx: RunContext[None],
+        tool: ToolsetTool[None],
+    ) -> Any:
+        initial = self.policy.decide_tool(tool.tool_def)
+        found = (
+            self._tainted(tool.tool_def, tool_args, ctx)
+            if initial != "deny" and not ctx.tool_call_approved
+            else []
+        )
+        found = await self._unknown(name, tool_args, found, ctx) if found else found
+        action, refusal = self._resolve_action(name, tool_args, ctx, tool, found)
+        outcome = "refused" if action == "deny" else "allowed"
+        details = (
+            await self._describe(name, tool_args)
+            if action in ("ask", "review") and not ctx.tool_call_approved
+            else None
+        )
+        if found:
+            details = "\n".join(part for part in (details, taint_note(found)) if part)
+        learned: set[str] = set()
+        target_checked = (
+            ctx.tool_call_approved and action != "deny" and self._checks_targets(tool.tool_def)
+        )
+        if target_checked and "draft" not in name.lower():
+            learned = recipients(name, tool_args)
+        rule, review = await self._enforce_gate(action, name, tool_args, ctx, tool, details)
+        if target_checked and action == "allow":
+            rule, outcome = "ask", "approved"
+        elif action in ("ask", "review") and ctx.tool_call_approved:
+            outcome = "approved"
         if action != "deny" and not ctx.tool_call_approved and name in self_hosted_writes():
-            # The world and workspace writes refuse to run without an approval id, which they
-            # use as a once-only key. A write the policy lets through gets a stable one, so a
-            # replayed step cannot apply it twice.
             ctx = replace(
                 ctx,
                 tool_call_approved=True,
                 tool_call_metadata={"approval_id": f"auto:{ctx.run_id}:{ctx.tool_call_id}"},
             )
-
-        # Check before recording this attempt: if a prior crash happened mid-tool after
-        # recording permission, DBOS step replay enters `_dispatch` only when the step never
-        # recorded an output, so we inspect and refuse rather than repeating the side effect.
         session_id = (ctx.metadata or {}).get("bud_session_id")
         prior_uncertain = (
             self.prior_dispatch(session_id, ctx.run_id, ctx.tool_call_id)
@@ -494,8 +505,6 @@ class ActionGateway(WrapperToolset[None]):
             and (self._checks_targets(tool.tool_def) or name in consequential_tools())
             else None
         )
-
-        # The record comes first, so no tool can act without leaving a trace.
         record: dict[str, Any] = {
             "call_id": ctx.tool_call_id,
             "tool": name,
@@ -520,8 +529,6 @@ class ActionGateway(WrapperToolset[None]):
             )
         else:
             result = await _dispatch()
-        # Only after the tool ran: an approval the account tools refused (another account,
-        # a stale card) raises above and teaches nothing.
         if learned and self.known is not None and not _failed(result):
             with contextlib.suppress(OSError):
                 self.known.add(learned, ACCOUNT_GENERATION.get())
@@ -541,7 +548,7 @@ class ActionGateway(WrapperToolset[None]):
         try:
             async with asyncio.timeout(10):
                 preview = await email_preview(name, args, read)
-        except Exception:
+        except Exception:  # noqa: BLE001 - presentation failure must not suppress exact approval
             # Presentation failure must not suppress the exact approval or expose connector errors.
             preview = unavailable_email_preview(name, args)
         shown: dict[str, Any] = {"email_preview": preview.model_dump()} if preview else {}

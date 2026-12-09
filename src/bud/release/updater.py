@@ -694,6 +694,58 @@ def _healthcheck_credentials(bud_home: Path, *, port: int) -> tuple[str, str]:
     return f"http://{HOST}:{port}", token
 
 
+def _rollback_failed_update(
+    home: Path,
+    svc: ServiceManager,
+    current_link: Path,
+    previous_release: Path | None,
+    backup_dir: Path,
+    data_dir: Path,
+    target_app: Path,
+    stash_app: Path,
+    app_swapped: bool,
+    manage_service: bool,
+    port: int,
+    previous_version: str | None,
+    health_timeout: float,
+    fetcher: RuntimeFetcher | None,
+    new_version: str,
+    exc: Exception,
+) -> None:
+    rollback_ok = False
+    with suppress(Exception):
+        if manage_service:
+            svc.stop(timeout=15.0)
+    with suppress(Exception):
+        if previous_release is not None:
+            _atomic_symlink(current_link, previous_release)
+        elif current_link.is_symlink():
+            current_link.unlink(missing_ok=True)
+    if app_swapped:
+        with suppress(Exception):
+            _restore_app_bundle(target_app, stash_app)
+    try:
+        restore_backup(backup_dir, data_dir)
+        if manage_service and previous_release is not None:
+            svc.install(current_link / "bin" / "bud", port=port, start=True)
+            url, token = _healthcheck_credentials(home, port=port)
+            svc.wait_healthy(
+                url,
+                token,
+                expected_version=previous_version,
+                timeout=health_timeout,
+                fetcher=fetcher,
+            )
+        rollback_ok = True
+    except Exception:  # noqa: BLE001 - preserve rollback_ok status without masking original error
+        rollback_ok = False
+    raise UpdateRollbackError(
+        f"Update to v{new_version} failed ({exc}); rollback "
+        f"{'succeeded' if rollback_ok else 'failed'}.",
+        rollback_ok=rollback_ok,
+    ) from exc
+
+
 def apply_update(
     new_version: str,
     new_release_dir: Path,
@@ -762,41 +814,29 @@ def apply_update(
                 timeout=health_timeout,
                 fetcher=fetcher,
             )
-    except Exception as exc:
-        rollback_ok = False
-        with suppress(Exception):
-            if manage_service:
-                svc.stop(timeout=15.0)
-        with suppress(Exception):
-            if previous_release is not None:
-                _atomic_symlink(current_link, previous_release)
-            elif current_link.is_symlink():
-                current_link.unlink(missing_ok=True)
-        if app_swapped:
-            with suppress(Exception):
-                _restore_app_bundle(target_app, stash_app)
+    except Exception as exc:  # noqa: BLE001 - trigger rollback on any release activation failure
         try:
-            restore_backup(backup_dir, data_dir)
-            if manage_service and previous_release is not None:
-                svc.install(current_link / "bin" / "bud", port=port, start=True)
-                url, token = _healthcheck_credentials(home, port=port)
-                svc.wait_healthy(
-                    url,
-                    token,
-                    expected_version=previous_version,
-                    timeout=health_timeout,
-                    fetcher=fetcher,
-                )
-            rollback_ok = True
-        except Exception:
-            rollback_ok = False
-        if app_was_running:
-            _reopen_app(target_app)
-        raise UpdateRollbackError(
-            f"Update to v{new_version} failed ({exc}); rollback "
-            f"{'succeeded' if rollback_ok else 'failed'}.",
-            rollback_ok=rollback_ok,
-        ) from exc
+            _rollback_failed_update(
+                home,
+                svc,
+                current_link,
+                previous_release,
+                backup_dir,
+                data_dir,
+                target_app,
+                stash_app,
+                app_swapped,
+                manage_service,
+                port,
+                previous_version,
+                health_timeout,
+                fetcher,
+                new_version,
+                exc,
+            )
+        finally:
+            if app_was_running:
+                _reopen_app(target_app)
 
     if stash_app.exists():
         shutil.rmtree(stash_app, ignore_errors=True)

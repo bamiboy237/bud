@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from pydantic_ai.exceptions import (
     ModelConnectionError,
@@ -52,7 +53,7 @@ class EndpointProvider(OpenAIProvider):
             supports_document_input=False,
             supports_audio_file_input=False,
             openai_supports_strict_tool_definition=False,
-            tool_deferral_mode="none",
+            tool_deferral_mode=None,
             tool_addition_mode="with_definitions",
         )
 
@@ -71,70 +72,74 @@ def should_fall_back(exc: Exception, *, subscription: bool = False) -> bool:
     )
 
 
+def _make_provider(spec: ModelSpec, settings: Settings, chatgpt: ChatGPTStore) -> Any | None:
+    if spec.base_url:
+        secret = settings.model_api_keys.get(spec.provider)
+        if spec.billing == "api" and secret is None:
+            return None
+        return EndpointProvider(
+            base_url=spec.base_url,
+            api_key=secret.get_secret_value() if secret else "local-no-key",
+        )
+    if spec.provider == "openai-chatgpt":
+        if not chatgpt.connected:
+            return None
+        chatgpt.acquire()
+        return OpenAIChatGPTProvider(credential_source=chatgpt)
+    if spec.provider == "mistral":
+        if not settings.mistral_api_key:
+            return None
+        return EndpointProvider(
+            base_url="https://api.mistral.ai/v1",
+            api_key=settings.mistral_api_key.get_secret_value(),
+        )
+    keyed = {
+        "deepseek": (settings.deepseek_api_key, DeepSeekProvider),
+        "openai": (settings.openai_api_key, OpenAIProvider),
+        "meta": (settings.muse_api_key, MetaProvider),
+    }
+    entry = keyed.get(spec.provider)
+    if entry is None:
+        raise ValueError(f"unknown provider in registry: {spec.provider}")
+    secret_key, provider_cls = entry
+    return provider_cls(api_key=secret_key.get_secret_value()) if secret_key else None
+
+
+def _build_model_options_and_profile(
+    spec: ModelSpec,
+) -> tuple[OpenAIChatModelSettings, OpenAIModelProfile]:
+    options = OpenAIChatModelSettings(timeout=REQUEST_TIMEOUT_SECONDS)
+    if spec.max_tokens is not None:
+        options["max_tokens"] = spec.max_tokens
+    if spec.reasoning_effort is not None:
+        options["thinking"] = False if spec.reasoning_effort == "none" else spec.reasoning_effort
+    if spec.service_tier is not None:
+        options["openai_service_tier"] = spec.service_tier
+    profile = OpenAIModelProfile()
+    if spec.supports_tools is not None:
+        profile["supports_tools"] = spec.supports_tools
+    if spec.supports_image_input is not None:
+        profile["supports_image_input"] = spec.supports_image_input
+    if spec.context_window is not None:
+        profile["context_window"] = spec.context_window
+    return options, profile
+
+
 def provider_model_factory(settings: Settings, chatgpt: ChatGPTStore) -> ModelFactory:
-    providers = {}
+    providers: dict[tuple[str, str | None], Any] = {}
 
     def build(spec: ModelSpec) -> Model | None:
         key = (spec.provider, spec.base_url)
         if key not in providers:
-            if spec.base_url:
-                secret = settings.model_api_keys.get(spec.provider)
-                if spec.billing == "api" and secret is None:
-                    return None
-                providers[key] = EndpointProvider(
-                    base_url=spec.base_url,
-                    api_key=secret.get_secret_value() if secret else "local-no-key",
-                )
-            elif spec.provider == "openai-chatgpt":
-                if not chatgpt.connected:
-                    return None
-                chatgpt.acquire()
-                providers[key] = OpenAIChatGPTProvider(credential_source=chatgpt)
-            elif spec.provider == "deepseek":
-                if not settings.deepseek_api_key:
-                    return None
-                providers[key] = DeepSeekProvider(
-                    api_key=settings.deepseek_api_key.get_secret_value()
-                )
-            elif spec.provider == "openai":
-                if not settings.openai_api_key:
-                    return None
-                providers[key] = OpenAIProvider(api_key=settings.openai_api_key.get_secret_value())
-            elif spec.provider == "meta":
-                if not settings.muse_api_key:
-                    return None
-                providers[key] = MetaProvider(api_key=settings.muse_api_key.get_secret_value())
-            elif spec.provider == "mistral":
-                if not settings.mistral_api_key:
-                    return None
-                providers[key] = EndpointProvider(
-                    base_url="https://api.mistral.ai/v1",
-                    api_key=settings.mistral_api_key.get_secret_value(),
-                )
-            else:
-                raise ValueError(f"unknown provider in registry: {spec.provider}")
+            provider = _make_provider(spec, settings, chatgpt)
+            if provider is None:
+                return None
+            providers[key] = provider
         protocol = spec.protocol or (
             "chat" if spec.provider in {"deepseek", "mistral"} else "responses"
         )
         model_type = OpenAIChatModel if protocol == "chat" else OpenAIResponsesModel
-        options = OpenAIChatModelSettings(timeout=REQUEST_TIMEOUT_SECONDS)
-        if spec.max_tokens is not None:
-            options["max_tokens"] = spec.max_tokens
-        if spec.reasoning_effort is not None:
-            # The unified setting: pydantic-ai maps it to the closest effort this model's
-            # profile accepts (or sends none), where a raw provider field could be rejected.
-            options["thinking"] = (
-                False if spec.reasoning_effort == "none" else spec.reasoning_effort
-            )
-        if spec.service_tier is not None:
-            options["openai_service_tier"] = spec.service_tier
-        profile = OpenAIModelProfile()
-        if spec.supports_tools is not None:
-            profile["supports_tools"] = spec.supports_tools
-        if spec.supports_image_input is not None:
-            profile["supports_image_input"] = spec.supports_image_input
-        if spec.context_window is not None:
-            profile["context_window"] = spec.context_window
+        options, profile = _build_model_options_and_profile(spec)
         return model_type(
             spec.name, provider=providers[key], settings=options, profile=profile or None
         )

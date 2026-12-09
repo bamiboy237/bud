@@ -5,7 +5,7 @@ Ledger write errors are logged, so the ledger may not contain every request.
 
 import logging
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -99,7 +99,7 @@ class Ledger:
             db.execute("CREATE INDEX IF NOT EXISTS model_requests_by_run ON model_requests(run_id)")
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self) -> Generator[sqlite3.Connection]:
         with core_db.connect(self.path, timeout=5) as db:
             yield db
 

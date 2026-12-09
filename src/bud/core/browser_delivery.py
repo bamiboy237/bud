@@ -127,99 +127,110 @@ async def _inspect_existing(view: BrowserView, path: Path, tab: str, body: Local
         return "unavailable"
 
 
+async def _prepare_delivery_tab(
+    view: BrowserView, path: Path, tab: str, body: LocalBrowserStep
+) -> dict:
+    try:
+        browsers = (await view._inventory(path))["browsers"]
+    except HTTPException:
+        return {"state": "unavailable"}
+    if len(browsers) != 1:
+        return {"state": "unavailable"}
+    params = {
+        "action": "new",
+        "id": tab,
+        "browser": browsers[0]["id"],
+        "url": body.form.url,
+        "keepOpen": True,
+        "allowedOrigins": [body.form.origin],
+    }
+    try:
+        await view._command(path, "tabs", "--json", json.dumps(params), timeout=30)
+    except (OSError, RuntimeError, TimeoutError):
+        return {"state": "unavailable"}
+    state = await _inspect_existing(view, path, tab, body)
+    if state in ("sign_in", "other_page"):
+        view.enter()
+        view.handoff = asyncio.create_task(view.bring_forward(path, tab))
+        return {"state": "sign_in"}
+    return {"state": state}
+
+
+async def _submit_delivery_file(
+    view: BrowserView, path: Path, tab: str, body: LocalBrowserStep
+) -> dict:
+    if body.data is None or body.file is None or body.sha256 is None:
+        raise HTTPException(422, "Expected the selected file.")
+    try:
+        data = base64.b64decode(body.data, validate=True)
+    except binascii.Error:
+        raise HTTPException(422, "Invalid file encoding.") from None
+    if len(data) > ATTACHMENT_BYTES or hashlib.sha256(data).hexdigest() != body.sha256:
+        raise HTTPException(422, "The file does not match the approved copy.")
+    state = await _inspect_existing(view, path, tab, body)
+    if state != "ready":
+        return {"state": "delivered" if state == "delivered" else "uncertain"}
+    try:
+        with TemporaryDirectory(
+            dir="/tmp" if os.name == "posix" else None, prefix="bud-delivery-"
+        ) as folder:
+            copy = Path(folder) / body.file.name
+            if copy.parent != Path(folder) or body.file.name in {".", ".."}:
+                raise HTTPException(422, "Invalid file name.")
+            copy.write_bytes(data)
+            await view._tab_command(
+                path,
+                "fill",
+                tab,
+                selector=f"#{body.form.reference_input}",
+                value=body.step,
+                timeout=12,
+            )
+            state = await _inspect_existing(view, path, tab, body)
+            if state != "ready":
+                return {"state": "delivered" if state == "delivered" else "uncertain"}
+            await view._tab_command(
+                path,
+                "upload",
+                tab,
+                selector=f"#{body.form.file_input}",
+                files=str(copy),
+                timeout=30,
+            )
+            if await _inspect_existing(view, path, tab, body) == "ready":
+                await view._tab_command(
+                    path,
+                    "click",
+                    tab,
+                    selector=f"#{body.form.submit_button}",
+                    timeout=18,
+                )
+    except (OSError, RuntimeError, TimeoutError):
+        pass
+    state = await _inspect_existing(view, path, tab, body)
+    return {"state": "delivered" if state == "delivered" else "uncertain"}
+
+
+async def _handle_local_step(view: BrowserView, body: LocalBrowserStep) -> dict:
+    path = view._enabled_path()
+    tab = f"delivery-{body.step}"
+    async with view.lock:
+        if view.private:
+            return {"state": "sign_in"}
+        if body.action == "check":
+            state = await _inspect_existing(view, path, tab, body)
+            return {"state": "delivered" if state == "delivered" else "uncertain"}
+        if body.action == "prepare":
+            return await _prepare_delivery_tab(view, path, tab, body)
+        return await _submit_delivery_file(view, path, tab, body)
+
+
 def local_routes(view: BrowserView) -> APIRouter:
     router = APIRouter()
 
     @router.post("/browser/desktop-delivery")
     async def local_step(body: LocalBrowserStep):
         """The local worker calls its own Bud server using the local owner credential."""
-        path = view._enabled_path()
-        tab = f"delivery-{body.step}"
-        async with view.lock:
-            if view.private:
-                return {"state": "sign_in"}
-            if body.action == "check":
-                state = await _inspect_existing(view, path, tab, body)
-                return {"state": "delivered" if state == "delivered" else "uncertain"}
-            if body.action == "prepare":
-                try:
-                    browsers = (await view._inventory(path))["browsers"]
-                except HTTPException:
-                    return {"state": "unavailable"}
-                if len(browsers) != 1:
-                    return {"state": "unavailable"}
-                # Reopening this ID keeps the existing tab and its unsaved form.
-                params = {
-                    "action": "new",
-                    "id": tab,
-                    "browser": browsers[0]["id"],
-                    "url": body.form.url,
-                    "keepOpen": True,
-                    "allowedOrigins": [body.form.origin],
-                }
-                try:
-                    await view._command(path, "tabs", "--json", json.dumps(params), timeout=30)
-                except (OSError, RuntimeError, TimeoutError):
-                    return {"state": "unavailable"}
-                state = await _inspect_existing(view, path, tab, body)
-                if state in ("sign_in", "other_page"):
-                    view.enter()
-                    # Alternate sign-in pages can be opened by the owner in another tab
-                    # on this profile. No sign-in inputs go through the worker.
-                    view.handoff = asyncio.create_task(view.bring_forward(path, tab))
-                    return {"state": "sign_in"}
-                return {"state": state}
-            if body.data is None or body.file is None or body.sha256 is None:
-                raise HTTPException(422, "Expected the selected file.")
-            try:
-                data = base64.b64decode(body.data, validate=True)
-            except binascii.Error:
-                raise HTTPException(422, "Invalid file encoding.") from None
-            if len(data) > ATTACHMENT_BYTES or hashlib.sha256(data).hexdigest() != body.sha256:
-                raise HTTPException(422, "The file does not match the approved copy.")
-            state = await _inspect_existing(view, path, tab, body)
-            if state != "ready":
-                return {"state": "delivered" if state == "delivered" else "uncertain"}
-            try:
-                # Browse includes /tmp on Unix, even if Bud and the relay use different TMPDIRs.
-                with TemporaryDirectory(
-                    dir="/tmp" if os.name == "posix" else None, prefix="bud-delivery-"
-                ) as folder:
-                    copy = Path(folder) / body.file.name
-                    if copy.parent != Path(folder) or body.file.name in {".", ".."}:
-                        raise HTTPException(422, "Invalid file name.")
-                    copy.write_bytes(data)
-                    await view._tab_command(
-                        path,
-                        "fill",
-                        tab,
-                        selector=f"#{body.form.reference_input}",
-                        value=body.step,
-                        timeout=12,
-                    )
-                    state = await _inspect_existing(view, path, tab, body)
-                    if state != "ready":
-                        return {"state": "delivered" if state == "delivered" else "uncertain"}
-                    await view._tab_command(
-                        path,
-                        "upload",
-                        tab,
-                        selector=f"#{body.form.file_input}",
-                        files=str(copy),
-                        timeout=30,
-                    )
-                    # Do not click if the form changed or a receipt already appeared.
-                    if await _inspect_existing(view, path, tab, body) == "ready":
-                        await view._tab_command(
-                            path,
-                            "click",
-                            tab,
-                            selector=f"#{body.form.submit_button}",
-                            timeout=18,
-                        )
-            except (OSError, RuntimeError, TimeoutError):
-                pass
-            state = await _inspect_existing(view, path, tab, body)
-            return {"state": "delivered" if state == "delivered" else "uncertain"}
+        return await _handle_local_step(view, body)
 
     return router

@@ -1,8 +1,6 @@
 import CoreGraphics
 import Foundation
 
-// MARK: - Reconnect Backoff
-
 /// Exponential reconnect schedule (`1s -> 2s -> 4s -> 8s -> 15s` cap) with bounded jitter.
 /// Keeps reconnects calm during an outage instead of hammering `1s` forever, and resets on
 /// a successful connection or received event.
@@ -54,8 +52,6 @@ struct ReconnectBackoff: Equatable, Sendable {
         lastDelay = nil
     }
 }
-
-// MARK: - Connection Machine
 
 /// Pure, deterministic connection lifecycle state machine with monotonic `attempt` fencing.
 /// Any async callback carrying a stale `attempt` ID is ignored so overlapping reconnects,
@@ -183,8 +179,6 @@ struct ConnectionMachine: Equatable, Sendable {
     }
 }
 
-// MARK: - Scroll Follow Machine
-
 /// Pure state machine for conversation pin-to-bottom tracking and `JumpButton` visibility.
 /// Shows the jump pill only when content meaningfully overflows (`contentHeight > containerHeight + 80`)
 /// and the viewport is scrolled up (`distanceFromBottom > 140`), and dismisses immediately on
@@ -270,8 +264,6 @@ struct ScrollFollowMachine: Equatable, Sendable {
         }
     }
 }
-
-// MARK: - Approval Deck Machine
 
 /// Pure state machine for the approval card deck: index clamping on arrivals/removals,
 /// single-click idempotency via in-flight `deciding` + monotonic attempt IDs, batch-approval

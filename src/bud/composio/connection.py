@@ -1,6 +1,6 @@
 """Hosted sign-in and local account references. OAuth tokens stay with Composio."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
@@ -17,12 +17,12 @@ from bud.config import Settings
 
 
 @contextmanager
-def safe_errors(message: str) -> Iterator[None]:
+def safe_errors(message: str) -> Generator[None]:
     try:
         yield
     except ConnectionError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Composio SDK errors can leak auth headers
         if getattr(exc, "status_code", None) == 401:
             message = "The Composio key isn't valid. Update it in Settings → Integrations."
         # SDK exceptions can contain request headers or credential-bearing URLs.

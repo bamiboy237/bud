@@ -57,6 +57,7 @@ class TrackedModel(WrapperModel):
         session_id: str | None = None,
         steer_signal: Callable[[str, str | None], Any] | None = None,
         workspace: Path | None = None,
+        stream_wrapper: Callable[..., Any] | None = None,
     ) -> None:
         super().__init__(wrapped)
         self.spec = spec
@@ -64,6 +65,7 @@ class TrackedModel(WrapperModel):
         self.session_id = session_id
         self.steer_signal = steer_signal
         self.workspace = workspace
+        self.stream_wrapper = stream_wrapper
 
     async def _render_attachments(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         if self.workspace is None:
@@ -111,33 +113,28 @@ class TrackedModel(WrapperModel):
             )
             if sid:
                 signal = self.steer_signal(sid, rid)
-        if signal is not None:
-            from bud.harness.steering import in_steerable_stream, wrap_steerable_stream
-
-            if in_steerable_stream():
-                signal = None
-        if signal is not None:
-            from bud.harness.steering import wrap_steerable_stream
+        if signal is not None and self.stream_wrapper is not None:
 
             def open_inner():
                 return super(TrackedModel, self).request_stream(
                     messages, model_settings, model_request_parameters, run_context
                 )
 
-            stream = wrap_steerable_stream(
+            stream = self.stream_wrapper(
                 open_inner,
                 model_request_parameters=model_request_parameters,
                 signal=signal,
                 fallback_model_name=self.model_name,
             )
-            try:
-                stream.metadata = (stream.metadata or {}) | {"bud_model_id": self.spec.id}
-                yield stream
-            except BaseException as exc:
-                await self._record_failure(exc, started)
-                raise
-            await self._record_usage(stream.usage, started)
-            return
+            if stream is not None:
+                try:
+                    stream.metadata = (stream.metadata or {}) | {"bud_model_id": self.spec.id}
+                    yield stream
+                except BaseException as exc:
+                    await self._record_failure(exc, started)
+                    raise
+                await self._record_usage(stream.usage, started)
+                return
         try:
             async with super().request_stream(
                 messages, model_settings, model_request_parameters, run_context

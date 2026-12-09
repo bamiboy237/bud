@@ -87,8 +87,6 @@ final class PetSprite {
 
     var displaySize: CGSize { PetPanel.pet }
 
-    // MARK: Choosing the frame
-
     /// The frame for this moment. In order: being carried, listening, a reaction still
     /// playing, then the status pose. A status animation that plays once (a thumbs-up when
     /// done, a sigh when it failed) plays when it's first seen and then holds its last frame
@@ -132,8 +130,6 @@ final class PetSprite {
         guard let rect = actions[.idle]?.frames.first, let cut = sheet.cropping(to: rect) else { return nil }
         return NSImage(cgImage: cut, size: NSSize(width: height * rect.width / rect.height, height: height))
     }
-
-    // MARK: Loading
 
     private static func folders(_ id: String) -> [URL] {
         var found: [URL] = []

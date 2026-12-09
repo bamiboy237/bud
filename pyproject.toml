@@ -35,7 +35,17 @@ line-length = 100
 target-version = "py312"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "SIM"]
+select = ["E", "F", "I", "B", "UP", "SIM", "BLE", "C90", "PERF", "RUF", "S110", "S112", "T20", "PT"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.per-file-ignores]
+"src/bud/cli.py" = ["T201"]
+"src/bud/core/handoff_client.py" = ["T201"]
+"src/bud/gateway/chatgpt.py" = ["T201"]
+"src/bud/release/commands.py" = ["T201"]
+"scripts/dev-stack" = ["T201"]
 
 [dependency-groups]
 dev = [

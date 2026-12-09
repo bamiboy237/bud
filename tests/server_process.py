@@ -10,6 +10,7 @@ import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock, patch
 
 import uvicorn
@@ -39,9 +40,8 @@ REVISED = "Revised and approved.\n"
 FILENAME = "report.md"
 
 
-def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-    parts = [part for message in messages for part in message.parts]
-    if any(
+def _png_inspection_response(parts: list[Any]) -> ModelResponse | None:
+    if not any(
         isinstance(part, UserPromptPart)
         and (
             part.content == "Inspect the attached PNG."
@@ -49,18 +49,18 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
         )
         for part in parts
     ):
-        images = [
-            item
-            for part in parts
-            if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
-            for item in part.content
-            if isinstance(item, BinaryContent) and item.media_type == "image/png"
-        ]
-        return ModelResponse(parts=[TextPart(f"Visible PNG images: {len(images)}")])
-    tools = {tool.name for tool in info.function_tools}
-    outputs = {tool.name for tool in info.output_tools}
-    if not tools and not outputs:
-        return ModelResponse(parts=[TextPart('{"lessons": []}')])
+        return None
+    images = [
+        item
+        for part in parts
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+        for item in part.content
+        if isinstance(item, BinaryContent) and item.media_type == "image/png"
+    ]
+    return ModelResponse(parts=[TextPart(f"Visible PNG images: {len(images)}")])
+
+
+def _latest_prompt(parts: list[Any]) -> tuple[str, list[ToolReturnPart]]:
     prompt_index, prompt = next(
         (
             (index, part.content)
@@ -72,19 +72,36 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
         (-1, ""),
     )
     current = parts[prompt_index + 1 :]
-    returns = [part for part in current if isinstance(part, ToolReturnPart)]
+    return prompt, [part for part in current if isinstance(part, ToolReturnPart)]
 
-    def call(name: str, args: dict) -> ModelResponse:
-        return ModelResponse(
-            parts=[ToolCallPart(name, args, tool_call_id=f"script-{name}-{len(parts)}")]
+
+def _finish_job_response(
+    prompt: str, tools: set[str], returns: list[ToolReturnPart], call: Any
+) -> ModelResponse:
+    written = next(
+        (part for part in reversed(returns) if part.tool_name == "workspace_create"), None
+    )
+    if written is not None or "workspace_create" not in tools:
+        result = written.content if written is not None else {}
+        success = isinstance(result, dict) and result.get("ok") is True
+        return call(
+            "finish_job",
+            {
+                "summary": "Saved report.md." if success else "No file was saved.",
+                "missing": [] if success else ["The write was denied or replaced."],
+            },
         )
+    return call(
+        "workspace_create",
+        {"path": FILENAME, "content": REVISED if "revised" in prompt.lower() else DRAFT},
+    )
 
-    # A reply cites every recalled excerpt it was shown, plus one tag it made up.
-    cited = "".join(f" [{tag}]" for tag in re.findall(r"^- \[(S\d+)\]", prompt, re.M))
+
+def _slack_or_routine_response(
+    prompt: str, cited: str, tools: set[str], returns: list[ToolReturnPart], call: Any
+) -> ModelResponse | None:
     if prompt.startswith("When is the Marigold review?"):
         return ModelResponse(parts=[TextPart(f"Tuesday.{cited} [S99]")])
-
-    # Recall may append earlier context after the request itself.
     if prompt.startswith("Send hello on Slack") or "Send hello on Slack" in prompt:
         if any(part.tool_name == "SLACK_SEND_MESSAGE" for part in returns):
             return ModelResponse(parts=[TextPart(f"Sent to Slack.{cited}")])
@@ -94,7 +111,6 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
         if previous is not None:
             raise AssertionError(f"Slack action not exposed after discovery: {previous!r}")
         return call("find_app_actions", {"app": "slack", "query": "send message"})
-
     if prompt.startswith("Schedule the Monday briefing"):
         if any(part.tool_name == "create_routine" for part in returns):
             return ModelResponse(parts=[TextPart("Monday briefing scheduled.")])
@@ -108,7 +124,6 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
                 "timezone": "America/Chicago",
             },
         )
-
     if prompt.startswith("List my routines"):
         recalled_routines = next(
             (part for part in returns if part.tool_name == "list_routines"), None
@@ -119,7 +134,12 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
             titles = ", ".join(RoutineView.model_validate(routine).title for routine in routines)
             return ModelResponse(parts=[TextPart(titles or "No routines in this chat.")])
         return call("list_routines", {})
+    return None
 
+
+def _scripted_routine_turn(
+    prompt: str, returns: list[ToolReturnPart], call: Any
+) -> ModelResponse | None:
     if prompt.startswith("<routine ") and "Save note" in prompt:
         written = next(
             (part for part in reversed(returns) if part.tool_name == "workspace_create"), None
@@ -129,25 +149,31 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
         return call("workspace_create", {"path": FILENAME, "content": DRAFT})
     if prompt.startswith("<routine "):
         return ModelResponse(parts=[TextPart("Routine briefing ready.")])
+    return None
 
+
+def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+    parts = [part for message in messages for part in message.parts]
+    if (png := _png_inspection_response(parts)) is not None:
+        return png
+    tools = {tool.name for tool in info.function_tools}
+    outputs = {tool.name for tool in info.output_tools}
+    if not tools and not outputs:
+        return ModelResponse(parts=[TextPart('{"lessons": []}')])
+    prompt, returns = _latest_prompt(parts)
+
+    def call(name: str, args: dict) -> ModelResponse:
+        return ModelResponse(
+            parts=[ToolCallPart(name, args, tool_call_id=f"script-{name}-{len(parts)}")]
+        )
+
+    cited = "".join(f" [{tag}]" for tag in re.findall(r"^- \[(S\d+)\]", prompt, re.M))
+    if (handled := _slack_or_routine_response(prompt, cited, tools, returns, call)) is not None:
+        return handled
+    if (routine_reply := _scripted_routine_turn(prompt, returns, call)) is not None:
+        return routine_reply
     if "finish_job" in outputs:
-        written = next(
-            (part for part in reversed(returns) if part.tool_name == "workspace_create"), None
-        )
-        if written is not None or "workspace_create" not in tools:
-            result = written.content if written is not None else {}
-            success = isinstance(result, dict) and result.get("ok") is True
-            return call(
-                "finish_job",
-                {
-                    "summary": "Saved report.md." if success else "No file was saved.",
-                    "missing": [] if success else ["The write was denied or replaced."],
-                },
-            )
-        return call(
-            "workspace_create",
-            {"path": FILENAME, "content": REVISED if "revised" in prompt.lower() else DRAFT},
-        )
+        return _finish_job_response(prompt, tools, returns, call)
     if returns:
         return ModelResponse(parts=[TextPart("Job 1 is ready for your review.")])
     if prompt.startswith("Save"):

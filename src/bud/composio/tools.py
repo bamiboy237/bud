@@ -616,7 +616,7 @@ class ComposioTools(WrapperToolset[None]):
                 **body_check,
                 "read_back": saved,
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - post-create draft read-back boundary
             verification = {
                 "matched": False,
                 "error": "Draft creation was confirmed, but read-back was unavailable. "

@@ -591,7 +591,7 @@ class ToolReviewer:
             body = response.json()
             tokens = int((body.get("usage") or {}).get("input_tokens", 0))
             risk, authorization, concern, sensitive = parse_answers(body)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - reviewer failure yields Verdict.ERROR for owner decision
             logger.warning("approval review failed for %s: %s", request.tool, type(exc).__name__)
             result = ReviewResult(
                 verdict=Verdict.ERROR,
@@ -656,7 +656,7 @@ class SessionGrants:
 
 # A describer renders what a call's ids point to, from bud's own store.
 # A describer may be async, such as one that asks another program.
-Describer = Callable[[dict[str, Any]], str | None | Awaitable[str | None]]
+Describer = Callable[[dict[str, Any]], str | Awaitable[str | None] | None]
 
 
 def build_reviewer(settings: "Settings | None" = None) -> ToolReviewer | None:

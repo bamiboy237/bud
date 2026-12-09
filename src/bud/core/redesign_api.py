@@ -371,7 +371,7 @@ class _CompanionContext:
                 if "googlecalendar" in self.connections.accounts():
                     events.extend(_google_events(self.connections, begin, end))
                     source = "google"
-            except Exception as exc:
+            except (ConnectionError, RuntimeError, KeyError, ValueError) as exc:
                 logger.warning("Connected calendar unavailable (%s)", type(exc).__name__)
         return sorted(events, key=lambda event: _instant(event["start_iso"])), source
 
@@ -424,6 +424,218 @@ class _CompanionContext:
             "expires_in_seconds": min(600, int(self.pairing_deadline - now + 0.999)),
         }
 
+    def get_calendar_payload(self, day: date | None) -> JSON:
+        resolved_day = day or datetime.now().astimezone().date()
+        events, source = self.day_events(resolved_day, live=True)
+        return {
+            "date": resolved_day.isoformat(),
+            "calendar_name": "All calendars",
+            "connected": source != "not_connected",
+            "events": events,
+            "source": source,
+        }
+
+    def add_calendar_event(self, body: CalendarInput) -> JSON:
+        start, end = body.start_iso, body.end_iso
+        if (
+            not body.title.strip()
+            or start.utcoffset() is None
+            or end.utcoffset() is None
+            or end <= start
+        ):
+            raise HTTPException(422, "Enter a title and an increasing range with timezone offsets.")
+        event = {
+            **body.model_dump(mode="json"),
+            "title": body.title.strip(),
+            "id": f"local:{uuid4().hex}",
+            "start_iso": start.astimezone().isoformat(),
+            "end_iso": end.astimezone().isoformat(),
+        }
+        events = _read(self.calendar_path).get("events", [])
+        _write(self.calendar_path, {"events": [*events, event]})
+        return event
+
+    def home_payload(self) -> JSON:
+        now = datetime.now().astimezone()
+        name = _owner_name(self.settings_view())
+        if (
+            not name
+            and (owner := self.preferences.get("global", "owner_name"))
+            and owner.status == "active"
+        ):
+            name = owner.value or ""
+        period = "morning" if now.hour < 12 else "afternoon" if now.hour < 18 else "evening"
+        snap = self.runner.snapshot(self.log.primary_session())
+        attention: list[JSON] = [
+            {
+                "id": f"{'question' if item.tool == 'ask_user' else 'approval'}:{item.approval_id}",
+                "kind": "question" if item.tool == "ask_user" else "approval",
+                "ref_id": item.approval_id,
+                "title": (
+                    "Bud has a question"
+                    if item.tool == "ask_user"
+                    else item.tool.replace("_", " ").capitalize()
+                ),
+                "subtitle": _question_subtitle(item),
+                "icon": "envelope" if item.preview else "exclamationmark.circle",
+            }
+            for item in snap.pending_approvals
+        ]
+        attention.extend(
+            {
+                "id": f"setup:{item.capability}",
+                "kind": "setup",
+                "ref_id": item.capability,
+                "title": item.label,
+                "subtitle": item.reason,
+                "icon": "exclamationmark.circle",
+            }
+            for item in snap.pending_setup
+        )
+        events, _ = self.day_events(now.date(), live=False)
+        return {
+            "owner_name": name,
+            "greeting": f"Good {period}, {name}." if name else "Good afternoon.",
+            "now_iso": now.isoformat(),
+            "needs_you": attention,
+            "next_event": next(
+                (item for item in events if _instant(item["start_iso"]) >= now), None
+            ),
+            "suggested": [
+                *_STATIC_HOME_SUGGESTIONS,
+                *[
+                    {"id": f"routine:{item.routine_id}", "title": item.title, "prompt": item.prompt}
+                    for item in self.active_routines()
+                ],
+            ],
+        }
+
+    async def get_memory_payload(self) -> JSON:
+        async with self.memory_lock:
+            history = _read(self.memory_path)
+            active = await self.active_memory(history)
+            return {
+                "items": [item for item, _, _ in active.values()]
+                + [
+                    item
+                    for key, item in history.items()
+                    if key not in active and item["status"] == "retracted"
+                ]
+            }
+
+    async def add_memory_note(self, body: MemoryInput) -> JSON:
+        title, content = body.title.strip(), body.body.strip()
+        if not title or not content or len(title.splitlines()) != 1:
+            raise HTTPException(422, "Enter a single-line title and a note.")
+        if body.scope not in ("global", "fact") and not re.fullmatch(
+            r"skill:[a-z0-9-]{1,64}", body.scope
+        ):
+            raise HTTPException(422, "Unknown memory scope.")
+        text = f"# {title}\n\n{content}"
+        if (
+            self.memory.scanner
+            and self.memory.scanner.scan(text, source="memory:about-you").findings
+        ):
+            raise HTTPException(422, "The note did not pass Bud's memory scan.")
+        async with self.memory_lock:
+            history = _read(self.memory_path)
+            path = f"{self.preferences.memory_scope}/about-you-{uuid4().hex}.md"
+            item_id = f"fact:{sha256(path.encode()).hexdigest()[:32]}"
+            await self.store.write(path, text, expected_version=None)
+            item = _memory_item(item_id, title, content, body.scope, "Memory note", "", history)
+            return _record_memory(self.memory_path, history, item, "saved")
+
+    async def delete_memory_note(self, item_id: str) -> JSON:
+        async with self.memory_lock:
+            history = _read(self.memory_path)
+            active = await self.active_memory(history)
+            if item_id in active:
+                item, key, version = active[item_id]
+                try:
+                    if item_id.startswith("pref:"):
+                        await self.preferences.forget(key, version)
+                    elif key == self.preferences.memory_path:
+                        note = await self.store.read(key, max_chars=MAX_MEMORY_CHARS)
+                        if note is None or note.version != version or note.truncated:
+                            raise MemoryConflictError("Memory changed.")
+                        records = self.preferences.list_preferences(include_forgotten=True)
+                        retained = render_memory_document(
+                            [rec for rec in records if rec.status == "active"],
+                            [rec for rec in records if rec.status == "forgotten"],
+                            [],
+                        )
+                        await self.store.write(key, retained, expected_version=version)
+                    else:
+                        await self.store.delete(key, expected_version=version)
+                except MemoryConflictError:
+                    raise HTTPException(409, "Memory changed. Refresh and try again.") from None
+                _record_memory(self.memory_path, history, item, "retracted")
+            elif history.get(item_id, {}).get("status") != "retracted":
+                raise HTTPException(404, "Unknown memory item.")
+            return {"status": "retracted", "id": item_id}
+
+    async def suggest_intents(self, q: str) -> JSON:
+        query = q.strip().casefold()
+        suggestions = [_suggestion("action", label, icon) for label, icon in _STATIC_INTENTS]
+        suggestions.extend(
+            _suggestion("routine", r.title, "clock", r.prompt, r.routine_id)
+            for r in self.active_routines()
+        )
+        suggestions.extend(
+            _suggestion("time", label, "calendar") for label in ("Today", "Tomorrow", "Next week")
+        )
+        slot = query.rsplit(maxsplit=1)[-1] if query else ""
+        people_slot = slot in {"with", "to"}
+        time_slot = slot in {"at", "on", "when"}
+        if slot:
+            prefix = self.preferences.memory_scope + "/contacts/"
+            for path in await self.store.list_paths(prefix, limit=20):
+                note = await self.store.read(path, max_chars=1000)
+                if note and (address := re.search(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", note.content)):
+                    label = Path(path).stem.replace("-", " ")
+                    suggestions.append(
+                        _suggestion("person", label, "person", address[0], address[0])
+                    )
+        matches = [
+            item
+            for item in suggestions
+            if query in item["label"].casefold()
+            or (slot and slot in f"{item['label']} {item['detail']}".casefold())
+            or (people_slot and item["kind"] in {"person", "time"})
+            or (time_slot and item["kind"] == "time")
+        ]
+        return {
+            "query": q,
+            "slots": ["WHO?", "WHEN?"] if people_slot else ["WHEN?"] if time_slot else [],
+            "suggestions": matches[:12],
+        }
+
+    def computers_payload(self, request: Request) -> JSON:
+        host, port = request.scope.get("server") or (self.settings.host, self.settings.port)
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return {
+            "machines": [
+                {
+                    "id": "this-mac",
+                    "name": _mac_name(),
+                    "subtitle": socket.gethostname(),
+                    "kind": "mac",
+                    "connected": True,
+                },
+                {
+                    "id": "local-browser",
+                    "name": "Browser on this Mac",
+                    "subtitle": "Browse helper",
+                    "kind": "browser",
+                    "connected": browser.executable() is not None,
+                },
+            ],
+            "pairing": self.pairing(),
+            "relay_address": urlunsplit(("http", f"{host}:{port}", "", "", "")),
+            "data_dir": str(self.settings.data_dir),
+        }
+
 
 def register_redesign_routes(
     app: FastAPI,
@@ -453,220 +665,35 @@ def register_redesign_routes(
 
     @app.get("/calendar/events")
     def get_calendar(date: date | None = None) -> JSON:
-        day = date or datetime.now().astimezone().date()
-        events, source = ctx.day_events(day, live=True)
-        return {
-            "date": day.isoformat(),
-            "calendar_name": "All calendars",
-            "connected": source != "not_connected",
-            "events": events,
-            "source": source,
-        }
+        return ctx.get_calendar_payload(date)
 
     @app.post("/calendar/events", status_code=201)
     async def add_calendar(body: CalendarInput) -> JSON:
-        start, end = body.start_iso, body.end_iso
-        if (
-            not body.title.strip()
-            or start.utcoffset() is None
-            or end.utcoffset() is None
-            or end <= start
-        ):
-            raise HTTPException(422, "Enter a title and an increasing range with timezone offsets.")
-        event = {
-            **body.model_dump(mode="json"),
-            "title": body.title.strip(),
-            "id": f"local:{uuid4().hex}",
-            "start_iso": start.astimezone().isoformat(),
-            "end_iso": end.astimezone().isoformat(),
-        }
-        events = _read(ctx.calendar_path).get("events", [])
-        _write(ctx.calendar_path, {"events": [*events, event]})
-        return event
+        return ctx.add_calendar_event(body)
 
     @app.get("/home")
     def home() -> JSON:
-        now = datetime.now().astimezone()
-        name = _owner_name(ctx.settings_view())
-        if (
-            not name
-            and (owner := ctx.preferences.get("global", "owner_name"))
-            and owner.status == "active"
-        ):
-            name = owner.value or ""
-        period = "morning" if now.hour < 12 else "afternoon" if now.hour < 18 else "evening"
-        snap = ctx.runner.snapshot(ctx.log.primary_session())
-        attention: list[JSON] = [
-            {
-                "id": f"{'question' if item.tool == 'ask_user' else 'approval'}:{item.approval_id}",
-                "kind": "question" if item.tool == "ask_user" else "approval",
-                "ref_id": item.approval_id,
-                "title": (
-                    "Bud has a question"
-                    if item.tool == "ask_user"
-                    else item.tool.replace("_", " ").capitalize()
-                ),
-                "subtitle": _question_subtitle(item),
-                "icon": "envelope" if item.preview else "exclamationmark.circle",
-            }
-            for item in snap.pending_approvals
-        ]
-        attention.extend(
-            {
-                "id": f"setup:{item.capability}",
-                "kind": "setup",
-                "ref_id": item.capability,
-                "title": item.label,
-                "subtitle": item.reason,
-                "icon": "exclamationmark.circle",
-            }
-            for item in snap.pending_setup
-        )
-        events, _ = ctx.day_events(now.date(), live=False)
-        return {
-            "owner_name": name,
-            "greeting": f"Good {period}, {name}." if name else "Good afternoon.",
-            "now_iso": now.isoformat(),
-            "needs_you": attention,
-            "next_event": next(
-                (item for item in events if _instant(item["start_iso"]) >= now), None
-            ),
-            "suggested": [
-                *_STATIC_HOME_SUGGESTIONS,
-                *[
-                    {"id": f"routine:{item.routine_id}", "title": item.title, "prompt": item.prompt}
-                    for item in ctx.active_routines()
-                ],
-            ],
-        }
+        return ctx.home_payload()
 
     @app.get("/memory")
     async def get_memory() -> JSON:
-        async with ctx.memory_lock:
-            history = _read(ctx.memory_path)
-            active = await ctx.active_memory(history)
-            return {
-                "items": [item for item, _, _ in active.values()]
-                + [
-                    item
-                    for key, item in history.items()
-                    if key not in active and item["status"] == "retracted"
-                ]
-            }
+        return await ctx.get_memory_payload()
 
     @app.post("/memory", status_code=201)
     async def add_memory(body: MemoryInput) -> JSON:
-        title, content = body.title.strip(), body.body.strip()
-        if not title or not content or len(title.splitlines()) != 1:
-            raise HTTPException(422, "Enter a single-line title and a note.")
-        if body.scope not in ("global", "fact") and not re.fullmatch(
-            r"skill:[a-z0-9-]{1,64}", body.scope
-        ):
-            raise HTTPException(422, "Unknown memory scope.")
-        text = f"# {title}\n\n{content}"
-        if ctx.memory.scanner and ctx.memory.scanner.scan(text, source="memory:about-you").findings:
-            raise HTTPException(422, "The note did not pass Bud's memory scan.")
-        async with ctx.memory_lock:
-            history = _read(ctx.memory_path)
-            path = f"{ctx.preferences.memory_scope}/about-you-{uuid4().hex}.md"
-            item_id = f"fact:{sha256(path.encode()).hexdigest()[:32]}"
-            await ctx.store.write(path, text, expected_version=None)
-            item = _memory_item(item_id, title, content, body.scope, "Memory note", "", history)
-            return _record_memory(ctx.memory_path, history, item, "saved")
+        return await ctx.add_memory_note(body)
 
     @app.delete("/memory/{item_id}")
     async def delete_memory(item_id: str) -> JSON:
-        async with ctx.memory_lock:
-            history = _read(ctx.memory_path)
-            active = await ctx.active_memory(history)
-            if item_id in active:
-                item, key, version = active[item_id]
-                try:
-                    if item_id.startswith("pref:"):
-                        await ctx.preferences.forget(key, version)
-                    elif key == ctx.preferences.memory_path:
-                        note = await ctx.store.read(key, max_chars=MAX_MEMORY_CHARS)
-                        if note is None or note.version != version or note.truncated:
-                            raise MemoryConflictError("Memory changed.")
-                        records = ctx.preferences.list_preferences(include_forgotten=True)
-                        retained = render_memory_document(
-                            [rec for rec in records if rec.status == "active"],
-                            [rec for rec in records if rec.status == "forgotten"],
-                            [],
-                        )
-                        await ctx.store.write(key, retained, expected_version=version)
-                    else:
-                        await ctx.store.delete(key, expected_version=version)
-                except MemoryConflictError:
-                    raise HTTPException(409, "Memory changed. Refresh and try again.") from None
-                _record_memory(ctx.memory_path, history, item, "retracted")
-            elif history.get(item_id, {}).get("status") != "retracted":
-                raise HTTPException(404, "Unknown memory item.")
-            return {"status": "retracted", "id": item_id}
+        return await ctx.delete_memory_note(item_id)
 
     @app.get("/intent/suggest")
     async def suggest(q: str = "") -> JSON:
-        query = q.strip().casefold()
-        suggestions = [_suggestion("action", label, icon) for label, icon in _STATIC_INTENTS]
-        suggestions.extend(
-            _suggestion("routine", r.title, "clock", r.prompt, r.routine_id)
-            for r in ctx.active_routines()
-        )
-        suggestions.extend(
-            _suggestion("time", label, "calendar") for label in ("Today", "Tomorrow", "Next week")
-        )
-        slot = query.rsplit(maxsplit=1)[-1] if query else ""
-        people_slot = slot in {"with", "to"}
-        time_slot = slot in {"at", "on", "when"}
-        if slot:
-            prefix = ctx.preferences.memory_scope + "/contacts/"
-            for path in await ctx.store.list_paths(prefix, limit=20):
-                note = await ctx.store.read(path, max_chars=1000)
-                if note and (address := re.search(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}", note.content)):
-                    label = Path(path).stem.replace("-", " ")
-                    suggestions.append(
-                        _suggestion("person", label, "person", address[0], address[0])
-                    )
-        matches = [
-            item
-            for item in suggestions
-            if query in item["label"].casefold()
-            or (slot and slot in f"{item['label']} {item['detail']}".casefold())
-            or (people_slot and item["kind"] in {"person", "time"})
-            or (time_slot and item["kind"] == "time")
-        ]
-        return {
-            "query": q,
-            "slots": ["WHO?", "WHEN?"] if people_slot else ["WHEN?"] if time_slot else [],
-            "suggestions": matches[:12],
-        }
+        return await ctx.suggest_intents(q)
 
     @app.get("/computers")
     async def computers(request: Request) -> JSON:
-        host, port = request.scope.get("server") or (settings.host, settings.port)
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        return {
-            "machines": [
-                {
-                    "id": "this-mac",
-                    "name": _mac_name(),
-                    "subtitle": socket.gethostname(),
-                    "kind": "mac",
-                    "connected": True,
-                },
-                {
-                    "id": "local-browser",
-                    "name": "Browser on this Mac",
-                    "subtitle": "Browse helper",
-                    "kind": "browser",
-                    "connected": browser.executable() is not None,
-                },
-            ],
-            "pairing": ctx.pairing(),
-            "relay_address": urlunsplit(("http", f"{host}:{port}", "", "", "")),
-            "data_dir": str(settings.data_dir),
-        }
+        return ctx.computers_payload(request)
 
     @app.post("/computers/pair")
     async def rotate_pairing() -> JSON:

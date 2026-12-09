@@ -216,7 +216,7 @@ async def test_a_site_the_owner_allowed_skips_the_judge(workspace, tmp_path):
 
 
 @pytest.mark.parametrize(
-    "authority, expected",
+    ("authority", "expected"),
     [
         ("example.com:443", ("example.com", 443)),
         ("Example.COM.", ("example.com", 443)),
@@ -242,7 +242,7 @@ def test_site_reads_host_and_port(authority, expected):
     ],
 )
 def test_site_refuses_anything_but_a_plain_host(authority):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"host|port|Port"):
         shell.site(authority, 443)
 
 

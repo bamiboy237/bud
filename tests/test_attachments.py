@@ -137,9 +137,7 @@ def test_chat_files_survive_restart_with_scoped_idempotent_upload(tmp_path):
     with running(tmp_path) as server:
         assert server.snapshot(session)["transcript"][0]["attachments"] == [file]
         response = server.client.get(path, params=query)
-        assert (
-            response.content == data
-            and response.headers["content-type"] == "application/octet-stream"
-        )
+        assert response.content == data
+        assert response.headers["content-type"] == "application/octet-stream"
         preview = server.request("GET", path, params={**query, "preview": "true"})
         assert "books" in preview["markdown"]

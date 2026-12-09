@@ -137,9 +137,17 @@ def environment(workspace: Path, port: int | None) -> dict[str, str]:
     venv = workspace / ".venv"
     return {
         "PATH": ":".join(
-            [str(venv / "bin"), *tools, *([str(cargo)] if cargo.exists() else [])]
-            + ["/opt/homebrew/bin"]
-            + ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            [
+                str(venv / "bin"),
+                *tools,
+                *([str(cargo)] if cargo.exists() else []),
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/usr/bin",
+                "/bin",
+                "/usr/sbin",
+                "/sbin",
+            ]
         ),
         "HOME": str(workspace),
         "LANG": "en_US.UTF-8",

@@ -96,7 +96,7 @@ async def test_explicit_safe_authorized_response_allows(review_service, request_
 
 
 @pytest.mark.parametrize(
-    "risk, authorization, concern, allowed",
+    ("risk", "authorization", "concern", "allowed"),
     [
         ("low", "high", "none", True),
         ("medium", "medium", "none", True),
@@ -150,7 +150,7 @@ async def test_a_response_without_the_sensitive_answer_asks_the_owner(
 
 
 @pytest.mark.parametrize(
-    "body, expected_risk, expected_authorization",
+    ("body", "expected_risk", "expected_authorization"),
     [
         (decisions(risk={"low": 0.8, "critical": 0.2}), "critical", "high"),
         (decisions(authorization={"unknown": 0.2, "high": 0.8}), "low", "unknown"),

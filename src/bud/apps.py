@@ -238,6 +238,35 @@ def _prune(copies: Path) -> None:
                     entry.unlink()
 
 
+async def _open_in_app_copy(
+    workspace: Path, copies: Path, opener: Opener, path: str
+) -> dict[str, Any]:
+    suffix = Path(path).suffix.lower()
+    if suffix not in DOCUMENT_TYPES:
+        return {"ok": False, "error": "Bud opens only documents, such as PDFs and images."}
+    data = read_workspace_bytes(workspace, path)
+    if data is None:
+        return {"ok": False, "error": "Give a visible file in your workspace."}
+    folder: Path | None = None
+    try:
+        copies.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _prune(copies)
+        folder = Path(tempfile.mkdtemp(prefix="open-", dir=copies))
+        copy = folder / f"{Path(path).stem[:60] or 'file'}{suffix}"
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except OSError:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return {"ok": False, "error": "Bud could not make a copy to open. Try again."}
+    app = QUIET_TYPES.get(suffix)
+    opened = await opener(["-a", app, os.fspath(copy)] if app else [os.fspath(copy)])
+    if not opened:
+        shutil.rmtree(folder, ignore_errors=True)
+    return {"ok": opened}
+
+
 def build_tools(
     workspace: Path,
     copies: Path,
@@ -262,32 +291,7 @@ def build_tools(
         Args:
             path: Relative path in the workspace, such as reports/q3.pdf.
         """
-        suffix = Path(path).suffix.lower()
-        if suffix not in DOCUMENT_TYPES:
-            return {"ok": False, "error": "Bud opens only documents, such as PDFs and images."}
-        data = read_workspace_bytes(workspace, path)
-        if data is None:
-            return {"ok": False, "error": "Give a visible file in your workspace."}
-        # Open a private copy in Bud's own data, never the workspace file: no sandboxed
-        # command can reach it to swap in a link, and the copy cannot run.
-        folder: Path | None = None
-        try:
-            copies.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _prune(copies)
-            folder = Path(tempfile.mkdtemp(prefix="open-", dir=copies))
-            copy = folder / f"{Path(path).stem[:60] or 'file'}{suffix}"
-            fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-        except OSError:
-            if folder is not None:
-                shutil.rmtree(folder, ignore_errors=True)
-            return {"ok": False, "error": "Bud could not make a copy to open. Try again."}
-        app = QUIET_TYPES.get(suffix)
-        opened = await opener(["-a", app, os.fspath(copy)] if app else [os.fspath(copy)])
-        if not opened:
-            shutil.rmtree(folder, ignore_errors=True)
-        return {"ok": opened}
+        return await _open_in_app_copy(workspace, copies, opener, path)
 
     async def music_now_playing() -> dict[str, Any]:
         """What Music is playing now."""

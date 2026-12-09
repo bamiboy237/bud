@@ -85,48 +85,47 @@ class _AbortableStreamedResponse(StreamedResponse):
         self._saw_tool_call = False
         self._started_at = datetime.now(UTC)
 
+    async def _pump_inner_events(self, queue: asyncio.Queue[tuple[str, Any]]) -> None:
+        inner: StreamedResponse | None = None
+        stream_token = _IN_STEERABLE_STREAM.set(True)
+        try:
+            async with self._open_stream() as opened:
+                inner = opened
+                self._inner = opened
+                # Share the inner parts manager so PartEndEvent and get() stay exact.
+                self.__dict__["_parts_manager"] = opened._parts_manager
+                if opened.metadata:
+                    self.metadata = {**(self.metadata or {}), **opened.metadata}
+                async for event in opened:
+                    if isinstance(event, PartStartEvent) and isinstance(
+                        event.part, BaseToolCallPart
+                    ):
+                        self._saw_tool_call = True
+                    if isinstance(event, PartEndEvent | FinalResultEvent):
+                        continue
+                    await queue.put(("event", event))
+                self._sync_from_inner(opened)
+            await queue.put(("done", None))
+        except asyncio.CancelledError:
+            if inner is not None:
+                with contextlib.suppress(Exception):
+                    await inner.cancel()
+                self._sync_from_inner(inner)
+            raise
+        except BaseException as exc:  # noqa: BLE001 - forward inner stream error over pump queue
+            if inner is not None:
+                self._sync_from_inner(inner)
+            await queue.put(("error", exc))
+        finally:
+            _IN_STEERABLE_STREAM.reset(stream_token)
+
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
         if self._signal.abort_stream.is_set():
             self._aborted = True
             return
 
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
-
-        async def pump() -> None:
-            inner: StreamedResponse | None = None
-            stream_token = _IN_STEERABLE_STREAM.set(True)
-            try:
-                async with self._open_stream() as opened:
-                    inner = opened
-                    self._inner = opened
-                    # Share the inner parts manager so PartEndEvent and get() stay exact.
-                    self.__dict__["_parts_manager"] = opened._parts_manager
-                    if opened.metadata:
-                        self.metadata = {**(self.metadata or {}), **opened.metadata}
-                    async for event in opened:
-                        if isinstance(event, PartStartEvent) and isinstance(
-                            event.part, BaseToolCallPart
-                        ):
-                            self._saw_tool_call = True
-                        if isinstance(event, PartEndEvent | FinalResultEvent):
-                            continue
-                        await queue.put(("event", event))
-                    self._sync_from_inner(opened)
-                await queue.put(("done", None))
-            except asyncio.CancelledError:
-                if inner is not None:
-                    with contextlib.suppress(Exception):
-                        await inner.cancel()
-                    self._sync_from_inner(inner)
-                raise
-            except BaseException as exc:
-                if inner is not None:
-                    self._sync_from_inner(inner)
-                await queue.put(("error", exc))
-            finally:
-                _IN_STEERABLE_STREAM.reset(stream_token)
-
-        pump_task = asyncio.create_task(pump())
+        pump_task = asyncio.create_task(self._pump_inner_events(queue))
         try:
             while True:
                 get_task = asyncio.create_task(queue.get())

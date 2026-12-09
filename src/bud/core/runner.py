@@ -37,7 +37,6 @@ from pydantic_ai.messages import (
     PartDeltaEvent,
     PartEndEvent,
     PartStartEvent,
-    RetryPromptPart,
     TextPart,
     TextPartDelta,
     ToolCallPart,
@@ -111,7 +110,12 @@ from bud.harness.operating_profile import OperatingProfile
 from bud.harness.recall import CITATION, Recall, plain_citations, recalled_so_far, render
 from bud.harness.review import ToolReviewer
 from bud.harness.spiral import paused_in
-from bud.harness.steering import SteeringCapability, SteerSignal
+from bud.harness.steering import (
+    SteeringCapability,
+    SteerSignal,
+    in_steerable_stream,
+    wrap_steerable_stream,
+)
 from bud.harness.verify import build_verifier
 
 RESULTS = TypeAdapter(DeferredToolResults)
@@ -134,8 +138,18 @@ def replay_version() -> str:
     return digest.hexdigest()
 
 
+def _wrap_steerable_stream(open_inner: Any, **kwargs: Any) -> Any | None:
+    if in_steerable_stream():
+        return None
+    return wrap_steerable_stream(open_inner, **kwargs)
+
+
 class UnknownApproval(Exception):
     pass
+
+
+class _AbortRunExecution(Exception):
+    """Internal control flow signal when preflight already finished the run."""
 
 
 class _UnconfiguredModel(Model):
@@ -362,8 +376,8 @@ class Runner(DBOSConfiguredInstance):
 
     def _build_models(self) -> tuple[Model, dict[str, Model]]:
         # A Model instance cannot cross the DBOS step boundary, so durable runners
-        # register every buildable registry model up front — ledger-tracked, like
-        # the agent's default — and agent.run() receives the registered key, not an
+        # register every buildable registry model up front (ledger-tracked, like
+        # the agent's default) and agent.run() receives the registered key, not an
         # instance. Built only for durable runners: building also acquires the
         # cross-process ChatGPT lock, which non-durable runners must not take.
         runtime_models: dict[str, Model] = {}
@@ -377,6 +391,7 @@ class Runner(DBOSConfiguredInstance):
                         self.gateway.ledger,
                         steer_signal=self._steer_signal,
                         workspace=self.workspace,
+                        stream_wrapper=_wrap_steerable_stream,
                     )
         try:
             default_model = self.gateway.model(
@@ -693,6 +708,7 @@ class Runner(DBOSConfiguredInstance):
     def _attach_steer_signal(self, model: Model) -> None:
         if isinstance(model, TrackedModel):
             model.steer_signal = self._steer_signal
+            model.stream_wrapper = _wrap_steerable_stream
         elif isinstance(model, FallbackModel):
             for candidate in model.models:
                 self._attach_steer_signal(candidate)
@@ -1720,7 +1736,7 @@ class Runner(DBOSConfiguredInstance):
             return  # a turn with no reply has no message for a citation to open
         try:
             self.recall.add_turn(session_id, run_id, owner, reply)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - recall indexing is best effort after reply
             logger.warning("recall indexing skipped for run %s: %s", run_id, exc)
 
     def _maybe_learn(self, session_id: str, run_id: str) -> None:
@@ -1745,7 +1761,7 @@ class Runner(DBOSConfiguredInstance):
         assert self.recall is not None
         try:
             await self.recall.embed_pending()
-        except Exception as exc:  # recall is best effort; the turn already succeeded
+        except Exception as exc:  # noqa: BLE001 - recall is best effort; the turn already succeeded
             logger.warning("recall embedding skipped for run %s: %s", run_id, error_summary(exc))
 
     async def _recalled(self, run: dict, in_context: list[str]) -> dict:
@@ -1781,7 +1797,7 @@ class Runner(DBOSConfiguredInstance):
             workspace_dates = self.recall.workspace_dates(
                 hit.path for hit in hits if hit.source == "workspace" and hit.path is not None
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - recall is best effort; fall back to empty context
             logger.warning("recall skipped for run %s: %s", run["run_id"], error_summary(exc))
             return nothing
         clock = run.get("clock")
@@ -1805,7 +1821,7 @@ class Runner(DBOSConfiguredInstance):
         )
         try:
             applied = await self.learner.learn(session_id, owner, reply, signals)
-        except Exception as exc:  # learning is best effort; the turn already succeeded
+        except Exception as exc:  # noqa: BLE001 - learning is best effort; the turn already succeeded
             logger.warning("learning skipped for run %s: %s", run_id, error_summary(exc))
             return
         finally:
@@ -1891,6 +1907,201 @@ class Runner(DBOSConfiguredInstance):
             )
         return function(*args)
 
+    def _execution_preflight(self, run: dict) -> float | None:
+        if self._config_changed(run):
+            self._finish(
+                run,
+                "run.failed",
+                {
+                    "run_id": run["run_id"],
+                    "reason": "Code or configuration changed; recovery stopped before tools.",
+                    "kind": "recovery",
+                    "next": NEXT_STEP["recovery"],
+                },
+                [],
+            )
+            raise _AbortRunExecution()
+        budget = run.get("budget")
+        max_usd = budget.get("max_usd") if isinstance(budget, dict) else None
+        if isinstance(max_usd, (int, float)):
+            spent, _ = self.gateway.ledger.session_totals(run["session_id"])
+            if spent >= max_usd:
+                raise BudgetExceededError(
+                    f"Routine occurrence reached its USD budget (${max_usd:.4f})."
+                )
+        return float(max_usd) if isinstance(max_usd, (int, float)) else None
+
+    async def _prepare_prompt_and_history(
+        self, run: dict
+    ) -> tuple[Conversation | None, list[ModelMessage], str | None, dict, list[Event], Any]:
+        conversation, history = self._history(run)
+        if late := run.get("late_call"):
+            note = UserPromptPart(late_approval_note(late["tool"]))
+            if history and isinstance(history[-1], ModelRequest):
+                history[-1] = replace(history[-1], parts=[*history[-1].parts, note])
+            else:
+                history = [*history, ModelRequest(parts=[note])]
+            call = ToolCallPart(late["tool"], late["args"], tool_call_id=late["call_id"])
+            history = [*history, ModelResponse(parts=[call])]
+        if conversation is not None and conversation.conversation_id != run["session_id"]:
+            raise RecoveryRefused("Conversation does not belong to this session.")
+        model_override = self.session_models.get(run["session_id"])
+        if (
+            model_override is not None
+            and self.durable
+            and model_override not in self.runtime_model_ids
+        ):
+            raise NoModelAvailable(
+                f"No configured model for {model_override}. Check its API key in .env "
+                "or `bud login chatgpt`, then pick again."
+            )
+        in_context = [
+            f"turn:{message.run_id}"
+            for message in self.context.always_kept(
+                conversation.messages if conversation is not None else history
+            )
+            if message.run_id
+        ]
+        recalled = (
+            await DBOS.run_step_async(
+                {"name": "bud.recall", "retries_allowed": False},
+                self._recalled,
+                run,
+                in_context,
+            )
+            if self.durable
+            else await self._recalled(run, in_context)
+        )
+        history_events = self.hub.log.read(run["session_id"])
+        notes = (
+            recalled["text"]
+            + time_gap_note(history_events, run)
+            + superseded_note(history_events, run)
+            + job_updates_note(history_events, run)
+            + parked_decisions_note(history_events, run)
+            + setup_updates_note(history_events, run)
+            + surface_note(run)
+        )
+        prompt = attachment_prompt(run["text"], run.get("attachment_paths", []), notes)
+        return conversation, history, model_override, recalled, history_events, prompt
+
+    def _run_model(self, model_override: str | None, session_id: str) -> Any:
+        if not model_override:
+            return None
+        if self.durable:
+            return model_override
+        return self.gateway.model(
+            self.tier,
+            session_id=session_id,
+            require_tools=True,
+            selected=model_override,
+            workspace=self.workspace,
+        )
+
+    def _build_run_result(
+        self,
+        run: dict,
+        result: Any,
+        recalled: dict,
+        history_events: list[Event],
+    ) -> tuple[dict, list[dict], Any]:
+        data = {
+            "run_id": run["run_id"],
+            "messages": json.loads(result.new_messages_json()),
+            "conversation": ConversationTypeAdapter.dump_json(result.conversation).decode(),
+        }
+        known = recalled_so_far(history_events) | recalled["sources"]
+        cited = {
+            tag: known[tag]
+            for tag in CITATION.findall(reply_text(data["messages"]))
+            if tag in known
+        }
+        if recalled["sources"]:
+            data["recalled"] = recalled["sources"]
+        if cited:
+            data["sources"] = cited
+        if isinstance(result.output, JobReport):
+            data["report"] = result.output.model_dump()
+        deferred = result.output if isinstance(result.output, DeferredToolRequests) else None
+        requests = deferred.approvals if deferred is not None else None
+        request_id = request_groups(self.hub.log.read(run["session_id"])).get(
+            run["run_id"], run["run_id"]
+        )
+        approvals = [
+            {
+                "run_id": run["run_id"],
+                "request_id": request_id,
+                "approval_id": uuid5(NAMESPACE_URL, f"bud:{run['run_id']}:{call.tool_call_id}").hex,
+                "call_id": call.tool_call_id,
+                "tool": call.tool_name,
+                "args": call.args_as_dict(),
+                "grantable": self.harness.policy.grantable(call.tool_name)
+                and call.tool_name not in self.harness.policy.grants,
+                **_review_of(deferred.metadata.get(call.tool_call_id) if deferred else None),
+            }
+            for call in requests or []
+        ]
+        if run.get("task_id") is not None and paused_in(result.new_messages()) is not None:
+            self.hub.log.pause_queue(run["session_id"], "looping")
+        return data, approvals, requests
+
+    async def _run_agent_with_deadline(
+        self,
+        run: dict,
+        prompt: Any,
+        model_override: str | None,
+        conversation: Conversation | None,
+        history: list[ModelMessage],
+        max_usd: float | None,
+    ) -> Any:
+        budget = run.get("budget")
+        deadline_minutes = budget.get("deadline_minutes") if isinstance(budget, dict) else None
+        deadline_cm = (
+            asyncio.timeout(deadline_minutes * 60)
+            if isinstance(deadline_minutes, (int, float))
+            else contextlib.nullcontext()
+        )
+        try:
+            if model_override is None and isinstance(self.agent.model, _UnconfiguredModel):
+                raise NoModelAvailable(
+                    "No model is configured yet. Open Bud Settings to sign in with ChatGPT "
+                    "or add an API key."
+                )
+            async with deadline_cm:
+                return await self.agent.run(
+                    prompt,
+                    model=self._run_model(model_override, run["session_id"]),
+                    conversation=conversation,
+                    message_history=history or None,
+                    deferred_tool_results=RESULTS.validate_json(run["results"])
+                    if run["results"]
+                    else None,
+                    run_id=run["run_id"],
+                    conversation_id=run["session_id"] if conversation is None else None,
+                    metadata={
+                        "bud_skills": run.get("skills", {}),
+                        "bud_session_id": run["session_id"],
+                        "bud_task_id": run.get("task_id"),
+                        "bud_routine_id": run.get("routine_id"),
+                        "bud_occurrence_id": run.get("occurrence_id"),
+                        "bud_budget_usd": max_usd,
+                        "bud_brief": self._brief(run),
+                        "bud_origin": run.get("origin"),
+                        "bud_request": run.get("request"),
+                        "bud_revision_pending": bool(run.get("quiet")),
+                        "bud_inline_approval": run.get("task_id") is None
+                        and run.get("occurrence_id") is None
+                        and run["trigger"] == "approval",
+                    },
+                    usage_limits=_effective_usage_limits(self.harness.usage_limits(), budget),
+                    output_type=self.job_output if run.get("task_id") is not None else None,
+                    event_stream_handler=None if self.durable else self._stream,
+                )
+        except TimeoutError as exc:
+            raise BudgetExceededError(
+                f"Routine occurrence exceeded deadline ({deadline_minutes} minutes)."
+            ) from exc
+
     async def _execute(self, run: dict) -> None:
         token = self._current.set(run)
         session_token = request_session.set(run["session_id"])
@@ -1914,193 +2125,22 @@ class Runner(DBOSConfiguredInstance):
         try:
             if self.hub.log.stop_requested(run["run_id"]):
                 return
-            if self._config_changed(run):
-                self._finish(
-                    run,
-                    "run.failed",
-                    {
-                        "run_id": run["run_id"],
-                        "reason": "Code or configuration changed; recovery stopped before tools.",
-                        "kind": "recovery",
-                        "next": NEXT_STEP["recovery"],
-                    },
-                    [],
-                )
-                return
-            budget = run.get("budget")
-            max_usd = budget.get("max_usd") if isinstance(budget, dict) else None
-            if isinstance(max_usd, (int, float)):
-                spent, _ = self.gateway.ledger.session_totals(run["session_id"])
-                if spent >= max_usd:
-                    raise BudgetExceededError(
-                        f"Routine occurrence reached its USD budget (${max_usd:.4f})."
-                    )
+            max_usd = self._execution_preflight(run)
             await self._step("bud.started", self._started, run)
-
-            conversation, history = self._history(run)
-            if late := run.get("late_call"):
-                # The history ends with the owner's newer messages, already answered. Without
-                # this note the model reads the newest one as unanswered and answers it again.
-                note = UserPromptPart(late_approval_note(late["tool"]))
-                if history and isinstance(history[-1], ModelRequest):
-                    history[-1] = replace(history[-1], parts=[*history[-1].parts, note])
-                else:
-                    history = [*history, ModelRequest(parts=[note])]
-                call = ToolCallPart(late["tool"], late["args"], tool_call_id=late["call_id"])
-                history = [*history, ModelResponse(parts=[call])]
-            if conversation is not None and conversation.conversation_id != run["session_id"]:
-                raise RecoveryRefused("Conversation does not belong to this session.")
-            model_override = self.session_models.get(run["session_id"])
-            if (
-                model_override is not None
-                and self.durable
-                and model_override not in self.runtime_model_ids
-            ):
-                # Fail fast with bud's own error instead of pydantic-ai's
-                # infer_model fallback, which would use a different credential path.
-                raise NoModelAvailable(
-                    f"No configured model for {model_override}. Check its API key in .env "
-                    "or `bud login chatgpt`, then pick again."
-                )
-            # Appended to the newest message, after the cached prefix, so prompt caching holds.
-            # Turns compaction always keeps are surely in context; recalling them repeats them.
-            in_context = [
-                f"turn:{message.run_id}"
-                for message in self.context.always_kept(
-                    conversation.messages if conversation is not None else history
-                )
-                if message.run_id
-            ]
-            recalled = (
-                await DBOS.run_step_async(
-                    {"name": "bud.recall", "retries_allowed": False},
-                    self._recalled,
-                    run,
-                    in_context,
-                )
-                if self.durable
-                else await self._recalled(run, in_context)
+            (
+                conversation,
+                history,
+                model_override,
+                recalled,
+                history_events,
+                prompt,
+            ) = await self._prepare_prompt_and_history(run)
+            result = await self._run_agent_with_deadline(
+                run, prompt, model_override, conversation, history, max_usd
             )
-            # A conversation picked up on a later day must not reuse "today"/"tomorrow".
-            history_events = self.hub.log.read(run["session_id"])
-            gap = time_gap_note(history_events, run)
-            still_open = superseded_note(history_events, run)
-            jobs = job_updates_note(history_events, run)
-            declined = parked_decisions_note(history_events, run)
-            setups = setup_updates_note(history_events, run)
-            surface = surface_note(run)
-            prompt = attachment_prompt(
-                run["text"],
-                run.get("attachment_paths", []),
-                recalled["text"] + gap + still_open + jobs + declined + setups + surface,
+            data, approvals, requests = self._build_run_result(
+                run, result, recalled, history_events
             )
-            deadline_minutes = budget.get("deadline_minutes") if isinstance(budget, dict) else None
-            deadline_cm = (
-                asyncio.timeout(deadline_minutes * 60)
-                if isinstance(deadline_minutes, (int, float))
-                else contextlib.nullcontext()
-            )
-            try:
-                if model_override is None and isinstance(self.agent.model, _UnconfiguredModel):
-                    raise NoModelAvailable(
-                        "No model is configured yet. Open Bud Settings to sign in with ChatGPT "
-                        "or add an API key."
-                    )
-                async with deadline_cm:
-                    result = await self.agent.run(
-                        prompt,
-                        model=(
-                            # Durable runs resolve pre-registered keys; local runs take instance.
-                            model_override
-                            if self.durable
-                            else self.gateway.model(
-                                self.tier,
-                                session_id=run["session_id"],
-                                require_tools=True,
-                                selected=model_override,
-                                workspace=self.workspace,
-                            )
-                            if model_override
-                            else None
-                        ),
-                        conversation=conversation,
-                        message_history=history or None,
-                        deferred_tool_results=RESULTS.validate_json(run["results"])
-                        if run["results"]
-                        else None,
-                        run_id=run["run_id"],
-                        conversation_id=run["session_id"] if conversation is None else None,
-                        metadata={
-                            "bud_skills": run.get("skills", {}),
-                            "bud_session_id": run["session_id"],
-                            "bud_task_id": run.get("task_id"),
-                            "bud_routine_id": run.get("routine_id"),
-                            "bud_occurrence_id": run.get("occurrence_id"),
-                            "bud_budget_usd": max_usd,
-                            # What the job's result is checked against when it calls finish_job.
-                            "bud_brief": self._brief(run),
-                            "bud_origin": run.get("origin"),
-                            "bud_request": run.get("request"),
-                            "bud_revision_pending": bool(run.get("quiet")),
-                            "bud_inline_approval": run.get("task_id") is None
-                            and run.get("occurrence_id") is None
-                            and run["trigger"] == "approval",
-                        },
-                        # No step cap: SpiralGuard ends loops unless profile/routine sets a limit.
-                        usage_limits=_effective_usage_limits(self.harness.usage_limits(), budget),
-                        # A job ends only by filing a typed report; chat ends in text.
-                        output_type=self.job_output if run.get("task_id") is not None else None,
-                        event_stream_handler=None if self.durable else self._stream,
-                    )
-            except TimeoutError as exc:
-                raise BudgetExceededError(
-                    f"Routine occurrence exceeded deadline ({deadline_minutes} minutes)."
-                ) from exc
-            data = {
-                "run_id": run["run_id"],
-                "messages": json.loads(result.new_messages_json()),
-                "conversation": ConversationTypeAdapter.dump_json(result.conversation).decode(),
-            }
-            # A reply cites tags from this run's recall or any earlier one still in its history;
-            # keep what each tag it used points to.
-            known = recalled_so_far(history_events) | recalled["sources"]
-            cited = {
-                tag: known[tag]
-                for tag in CITATION.findall(reply_text(data["messages"]))
-                if tag in known
-            }
-            if recalled["sources"]:
-                data["recalled"] = recalled["sources"]
-            if cited:
-                data["sources"] = cited
-            if isinstance(result.output, JobReport):
-                data["report"] = result.output.model_dump()
-            deferred = result.output if isinstance(result.output, DeferredToolRequests) else None
-            requests = deferred.approvals if deferred is not None else None
-            request_id = request_groups(self.hub.log.read(run["session_id"])).get(
-                run["run_id"], run["run_id"]
-            )
-            approvals = [
-                {
-                    "run_id": run["run_id"],
-                    "request_id": request_id,
-                    "approval_id": uuid5(
-                        NAMESPACE_URL, f"bud:{run['run_id']}:{call.tool_call_id}"
-                    ).hex,
-                    "call_id": call.tool_call_id,
-                    "tool": call.tool_name,
-                    "args": call.args_as_dict(),
-                    # The card can offer a standing grant without waiting for a snapshot.
-                    "grantable": self.harness.policy.grantable(call.tool_name)
-                    and call.tool_name not in self.harness.policy.grants,
-                    # Why the reviewer held this call; absent when a rule asked, not it.
-                    **_review_of(deferred.metadata.get(call.tool_call_id) if deferred else None),
-                }
-                for call in requests or []
-            ]
-            if run.get("task_id") is not None and paused_in(result.new_messages()) is not None:
-                # The job wrote its handoff and stopped; it stays paused until the owner replies.
-                self.hub.log.pause_queue(run["session_id"], "looping")
             await self._step(
                 "bud.finished",
                 self._finish,
@@ -2109,6 +2149,8 @@ class Runner(DBOSConfiguredInstance):
                 data,
                 approvals,
             )
+        except _AbortRunExecution:
+            return
         except UncertainSideEffectError as exc:
             await self._step("bud.uncertain", self._finish_uncertain, run, exc.tool)
         except asyncio.CancelledError:
@@ -2120,7 +2162,7 @@ class Runner(DBOSConfiguredInstance):
                     [],
                 )
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - top-level run boundary records structured failure
             if self.hub.log.stop_requested(run["run_id"]):
                 return
             await self._step(
@@ -2557,7 +2599,7 @@ def time_gap_note(events: list[Event], run: dict) -> str:
     )
 
 
-def _artifact(part: ToolReturnPart | RetryPromptPart) -> dict[str, str] | None:
+def _artifact(part: Any) -> dict[str, str] | None:
     """A tool marks a saved deliverable in its return metadata; the model never sees it."""
     metadata = getattr(part, "metadata", None)
     artifact = metadata.get("artifact") if isinstance(metadata, dict) else None

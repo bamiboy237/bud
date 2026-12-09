@@ -26,10 +26,11 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run ruff check src tests
-      - run: uv run ruff format --check src tests
-      # Diagnostics already in .ty/baseline.json are suppressed; new ones fail.
-      - run: uv run ty check
+      - run: uv run ruff check src tests scripts/dev-stack
+      - run: uv run ruff format --check src tests scripts/dev-stack
+      # Baseline in .ty/baseline.json is zeroed; any diagnostic fails.
+      - run: uv run ty check --output-format concise
+      - run: uv run pytest tests/test_repo_invariants.py
 
   # Behavior tests are offline and deterministic: no model, account, or network
   # calls. Real-model evals run manually (`bud eval`), never in CI.
@@ -121,20 +122,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-swiftpm-
       - run: swift --version
-      - run: swift test -c release --package-path mac
+      - run: ./scripts/check mac
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name == 'push'
         with:
           path: mac/build/browse-*.tgz
           key: ${{ runner.os }}-browse-${{ hashFiles('mac/build.sh') }}
-      - if: github.event_name == 'push'
-        run: ./mac/build.sh
-      - name: Verify bundled dog
+      - name: Package and verify macOS companion
         if: github.event_name == 'push'
-        run: |
-          for source in mac/Resources/pets/dog/*; do
-            cmp "$source" "mac/build/bud.app/Contents/Resources/pets/dog/${source##*/}"
-          done
-          test "$(find mac/build/bud.app/Contents/Resources/pets/dog -type f | wc -l)" -eq 2
-          cmp mac/Resources/AppIcon.icns mac/build/bud.app/Contents/Resources/AppIcon.icns
-          codesign --verify --deep --strict mac/build/bud.app
+        run: ./scripts/check mac-package

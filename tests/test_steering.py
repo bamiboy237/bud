@@ -418,7 +418,7 @@ async def test_http_endpoint_and_snapshot_parity_for_multiple_steers(tmp_path, m
                     ("user", "First steer"),
                     ("assistant", "Steered HTTP reply"),
                 ]
-                completed = [e for e in log.read(sid) if e.type == "run.completed"][0]
+                completed = next(e for e in log.read(sid) if e.type == "run.completed")
                 assert reply_segments(completed.data["messages"]) == ["", "Steered HTTP reply"]
                 assert reply_text(completed.data["messages"]) == "Steered HTTP reply"
     finally:

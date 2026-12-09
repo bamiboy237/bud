@@ -173,7 +173,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 def _match_query(text: str) -> str | None:
     # "When's" must not become the FTS tokens "when" + "s": every "what's" matches "s".
-    words = {re.split(r"['’]", w.lower())[0].strip(".-") for w in WORD.findall(text)}
+    words = {re.split(r"['\u2019]", w.lower())[0].strip(".-") for w in WORD.findall(text)}
     words = {w for w in words if len(w) > 2 and w not in STOP}
     return " OR ".join(f'"{w}"' for w in sorted(words)) or None
 
@@ -192,8 +192,7 @@ def _chunk_text(content: str, limit: int = MAX_TURN_CHARS) -> list[str]:
             line = line.strip()
             if not line:
                 continue
-            for start in range(0, len(line), limit):
-                units.append(line[start : start + limit])
+            units.extend(line[start : start + limit] for start in range(0, len(line), limit))
     chunks: list[str] = []
     current = ""
     for unit in units:
@@ -249,7 +248,7 @@ class Recall:
                     batch, settings=EmbeddingSettings(dimensions=DIMENSIONS)
                 )
                 vectors.extend(list(vector) for vector in result.embeddings)
-        except Exception:
+        except Exception:  # noqa: BLE001 - keyword search still works without the network
             return None  # keyword search still works without the network
         return vectors
 
@@ -553,7 +552,7 @@ def render(
             }
         else:
             continue  # The cached excerpt has no matching original in this account's log.
-        text = " ".join(hit.text.split()).replace("<", "‹").replace(">", "›")
+        text = " ".join(hit.text.split()).replace("<", "\u2039").replace(">", "\u203a")
         line = f"- {label} {text}"
         if used + len(line) > MAX_CHARS:
             continue

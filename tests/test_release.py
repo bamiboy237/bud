@@ -221,7 +221,7 @@ def test_render_launchd_plist_and_service_manager(tmp_path):
     )
     assert health["version"] == "0.2.0"
 
-    with pytest.raises(ServiceError, match="expected '0.3.0'"):
+    with pytest.raises(ServiceError, match=r"expected '0\.3\.0'"):
         svc.wait_healthy(
             "http://127.0.0.1:9420",
             "tok",

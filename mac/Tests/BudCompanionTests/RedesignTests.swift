@@ -3,8 +3,6 @@ import SwiftUI
 import Testing
 @testable import BudCompanion
 
-// MARK: - Helpers
-
 @MainActor
 private func makeEphemeralDefaults() -> (defaults: UserDefaults, name: String) {
     let name = "RedesignTests." + UUID().uuidString
@@ -89,8 +87,6 @@ private func makeStore(_ mock: MockAPI) -> RedesignStore {
         },
         appearance: AppearanceSettings(defaults: suite.defaults))
 }
-
-// MARK: - Theme & Appearance
 
 @Suite(.serialized) struct RedesignAppearanceTests {
     @Test @MainActor func appearancePersistsAcrossInstancesAndNeverLeaksSharedState() {
@@ -190,8 +186,6 @@ private func makeStore(_ mock: MockAPI) -> RedesignStore {
         #expect(stoneElevated != studioElevated)
     }
 }
-
-// MARK: - RedesignStore
 
 @Suite struct RedesignStoreTests {
     @Test @MainActor func refreshHomeParsesGreetingOwnerNextEventAttentionAndSuggestions() async {

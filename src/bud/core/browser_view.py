@@ -110,7 +110,7 @@ class BrowserView:
                     raise ValueError("Invalid Browse status.")
         except (OSError, ValueError, RuntimeError, TimeoutError):
             raise HTTPException(
-                502, "Couldn’t load Browse tabs. Check the Browse connection."
+                502, "Couldn't load Browse tabs. Check the Browse connection."
             ) from None
 
         if not connected:
@@ -183,72 +183,73 @@ class BrowserView:
             self.handoff.cancel()
             await asyncio.gather(self.handoff, return_exceptions=True)
 
-    def routes(self) -> APIRouter:
-        router = APIRouter()
-
-        @router.get("/browser/view")
-        async def view():
+    async def _view_payload(self) -> dict[str, Any]:
+        if self.private:
+            return {"private": True, "handoff_open": self.handoff_open, "tabs": []}
+        async with self.lock:
             if self.private:
                 return {"private": True, "handoff_open": self.handoff_open, "tabs": []}
-            async with self.lock:
-                if self.private:
-                    return {"private": True, "handoff_open": self.handoff_open, "tabs": []}
-                path = self.locate()
-                if not self.consent.on() or path is None:
-                    return {"private": False, "enabled": False, "tabs": []}
-                return {"private": False, "enabled": True, **await self._inventory(path)}
+            path = self.locate()
+            if not self.consent.on() or path is None:
+                return {"private": False, "enabled": False, "tabs": []}
+            return {"private": False, "enabled": True, **await self._inventory(path)}
 
-        @router.get("/browser/view/{tab}/image")
-        async def image(tab: str):
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tab):
-                raise HTTPException(404, "Unknown tab.")
+    async def _tab_image_response(self, tab: str) -> Response:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", tab):
+            raise HTTPException(404, "Unknown tab.")
+        if self.private:
+            raise HTTPException(423, "Browser preview is paused for private input.")
+        async with self.lock:
             if self.private:
                 raise HTTPException(423, "Browser preview is paused for private input.")
-            async with self.lock:
-                if self.private:
-                    raise HTTPException(423, "Browser preview is paused for private input.")
-                path = self._enabled_path()
-                self.relay.home.mkdir(parents=True, exist_ok=True, mode=0o700)
-                try:
-                    with TemporaryDirectory(dir=self.relay.home) as folder:
-                        output = Path(folder) / "preview.jpg"
-                        await self._tab_command(
-                            path,
-                            "screenshot",
-                            tab,
-                            timeout=10,
-                            output=output,
-                            format="jpeg",
-                            quality=55,
-                        )
-                        with output.open("rb") as stream:
-                            data = stream.read(8 * 1024 * 1024 + 1)
-                    if len(data) > 8 * 1024 * 1024 or not data.startswith(b"\xff\xd8"):
-                        raise ValueError("Invalid or oversized preview.")
-                except (OSError, RuntimeError, TimeoutError, ValueError):
-                    raise HTTPException(502, "Browse could not capture the preview.") from None
-            return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+            path = self._enabled_path()
+            self.relay.home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                with TemporaryDirectory(dir=self.relay.home) as folder:
+                    output = Path(folder) / "preview.jpg"
+                    await self._tab_command(
+                        path,
+                        "screenshot",
+                        tab,
+                        timeout=10,
+                        output=output,
+                        format="jpeg",
+                        quality=55,
+                    )
+                    with output.open("rb") as stream:
+                        data = stream.read(8 * 1024 * 1024 + 1)
+                if len(data) > 8 * 1024 * 1024 or not data.startswith(b"\xff\xd8"):
+                    raise ValueError("Invalid or oversized preview.")
+            except (OSError, RuntimeError, TimeoutError, ValueError):
+                raise HTTPException(502, "Browse could not capture the preview.") from None
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-        @router.post("/browser/view/takeover", status_code=202)
-        async def takeover(body: TakeoverRequest):
+    async def _takeover(self, body: TakeoverRequest) -> dict[str, bool]:
+        if self.private:
+            raise HTTPException(409, "A private browser session is already active.")
+        async with self.lock:
             if self.private:
                 raise HTTPException(409, "A private browser session is already active.")
-            async with self.lock:
-                if self.private:
-                    raise HTTPException(409, "A private browser session is already active.")
-                path = self._enabled_path()
-                self.enter()
-                self.handoff = asyncio.create_task(self.bring_forward(path, body.tab))
-            return {"private": True}
+            path = self._enabled_path()
+            self.enter()
+            self.handoff = asyncio.create_task(self.bring_forward(path, body.tab))
+        return {"private": True}
 
-        @router.post("/browser/view/resume")
-        async def resume():
-            if not self.private:
-                return {"private": False}
-            if self.handoff_open:
-                raise HTTPException(409, "Use Continue in the Chrome tab to finish handback.")
-            async with self.lock:
-                self.resume()
+    async def _resume(self) -> dict[str, bool]:
+        if not self.private:
             return {"private": False}
+        if self.handoff_open:
+            raise HTTPException(409, "Use Continue in the Chrome tab to finish handback.")
+        async with self.lock:
+            self.resume()
+        return {"private": False}
 
+    def routes(self) -> APIRouter:
+        router = APIRouter()
+        router.add_api_route("/browser/view", self._view_payload, methods=["GET"])
+        router.add_api_route("/browser/view/{tab}/image", self._tab_image_response, methods=["GET"])
+        router.add_api_route(
+            "/browser/view/takeover", self._takeover, methods=["POST"], status_code=202
+        )
+        router.add_api_route("/browser/view/resume", self._resume, methods=["POST"])
         return router

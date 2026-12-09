@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections.abc import Callable
 from contextvars import Context
 from dataclasses import dataclass, field, replace
@@ -28,6 +29,7 @@ from bud.gateway.tracked import RequestAttribution, request_attribution, request
 from bud.harness.results import SPILL_CHARS, ResultStore, spill_old_results
 
 PARAMETERS = TypeAdapter(ModelRequestParameters)
+logger = logging.getLogger(__name__)
 # After compaction the history should sit at this share of the trigger, so it lasts.
 COMPACTED_TARGET = 0.7
 # Tool-call pairs kept verbatim at the tail when old results are blanked.
@@ -204,9 +206,8 @@ class BackgroundCompaction(AbstractCapability[None]):
             self._prepared.pop(session_id)
             try:
                 compacted = await prepared.task
-            except Exception:
-                # The preparation reports its failure; the blocking path gets one fresh attempt.
-                pass
+            except Exception as exc:  # noqa: BLE001 - background compaction is best effort
+                logger.warning("Background compaction skipped (%s)", type(exc).__name__)
             else:
                 compacted = [*compacted, *messages[prepared.count :]]
                 source = "background"
@@ -254,7 +255,8 @@ class BackgroundCompaction(AbstractCapability[None]):
         )
         snapshot_request = replace(request, messages=snapshot)
         session_id, run_id = ctx.conversation_id, ctx.run_id
-        assert session_id is not None and run_id is not None
+        assert session_id is not None
+        assert run_id is not None
         attribution = request_attribution.get()
         task = asyncio.create_task(
             self._summarize(ctx, snapshot_request, attribution=attribution),
@@ -289,7 +291,8 @@ class BackgroundCompaction(AbstractCapability[None]):
         attribution: RequestAttribution | None = None,
     ) -> list[ModelMessage]:
         session_id, run_id = ctx.conversation_id, ctx.run_id
-        assert session_id is not None and run_id is not None
+        assert session_id is not None
+        assert run_id is not None
         token = request_session.set(session_id)
         attr_token = request_attribution.set(attribution or request_attribution.get())
         usage = RunUsage()

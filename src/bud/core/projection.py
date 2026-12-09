@@ -346,7 +346,7 @@ def pending_setups(events: list[Event]) -> list[PendingSetup]:
     A `capability.setup` event replaces a capability's card wholesale; a
     `capability.status` recheck only moves its state, so the sign-in link or
     steps the card already showed stay with it. A connected card has settled
-    and stops being pending, like a decided approval; a failed card stays —
+    and stops being pending, like a decided approval; a failed card stays:
     its reason sentence is the recovery move the person still needs.
     """
     fold = _SetupFold()

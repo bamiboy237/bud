@@ -462,6 +462,48 @@ def _verification(
     }
 
 
+async def _calendar_preflight(
+    name: str,
+    args: dict[str, Any],
+    read: Call,
+) -> tuple[
+    dict[str, Any], datetime, datetime, str, ZoneInfo, dict[str, Any], dict[str, Any] | None
+]:
+    native, begin, finish, _ = _validate(name, args)
+    metadata = _data(await read(GET_CALENDAR, {"calendar_id": native["calendar_id"]}))
+    calendar = metadata.get("calendar_data")
+    if not isinstance(calendar, dict):
+        raise CalendarSafetyError("Chosen calendar metadata is unavailable.")
+    calendar_id = _text(calendar.get("id"), "Resolved calendar ID")
+    if calendar_id == "primary" or calendar_id.startswith("ca_"):
+        raise CalendarSafetyError("The chosen calendar could not be resolved to a concrete ID.")
+    if native["calendar_id"] != "primary" and calendar_id != native["calendar_id"]:
+        raise CalendarSafetyError("Calendar metadata does not match the chosen calendar.")
+    calendar_zone = _zone(calendar.get("timeZone"))
+    native["calendar_id"] = calendar_id
+    availability = await _availability(
+        read,
+        calendar_id,
+        calendar_zone,
+        begin,
+        finish,
+        native.get("event_id"),
+    )
+    before = None
+    if name == PATCH and not availability["conflicts"]:
+        current = _data(
+            await read(GET, {"calendar_id": calendar_id, "event_id": native["event_id"]})
+        )
+        _ordinary(current, native["event_id"], calendar_zone)
+        etag = _text(current.get("etag"), "Current event etag")
+        if etag != args["expected_etag"]:
+            raise CalendarSafetyError(
+                "The event changed after approval (etag mismatch). No write executed."
+            )
+        before = _metadata(current)
+    return native, begin, finish, calendar_id, calendar_zone, availability, before
+
+
 async def execute_calendar(
     name: str,
     args: dict[str, Any],
@@ -469,43 +511,19 @@ async def execute_calendar(
     write: Call,
     confirm: Confirm,
 ) -> dict[str, Any]:
-    """Preflight one already-approved operation, dispatch once, and verify.
-
-    ``read(name, args)`` must use the caller's account/binding-fenced native read.
-    ``write(name, args)`` must use its approved, once-only fenced dispatch; no
-    expected_etag is sent to Composio. ``confirm(receipt)`` is synchronous and
-    must durably persist {action, calendar_id, event_id} before returning. A
-    successful write is recorded before the first read-back await. Cancellation
-    propagates; uncertain dispatch recovery belongs to the caller's durable fence.
-
-    Preflight failures have executed=false. Once write is awaited, an exception
-    or unconfirmed response is outcome=unknown, never permission to retry.
-    Confirmed created/updated receipts remain separate from verification errors.
-    No real work-hour policy, multi-calendar free/busy, or atomicity is implied.
-    """
+    """Preflight one already-approved operation, dispatch once, and verify."""
     try:
         if inspect.iscoroutinefunction(confirm):
             raise CalendarSafetyError("The durable confirmation callback must be synchronous.")
-        native, begin, finish, _ = _validate(name, args)
-        metadata = _data(await read(GET_CALENDAR, {"calendar_id": native["calendar_id"]}))
-        calendar = metadata.get("calendar_data")
-        if not isinstance(calendar, dict):
-            raise CalendarSafetyError("Chosen calendar metadata is unavailable.")
-        calendar_id = _text(calendar.get("id"), "Resolved calendar ID")
-        if calendar_id == "primary" or calendar_id.startswith("ca_"):
-            raise CalendarSafetyError("The chosen calendar could not be resolved to a concrete ID.")
-        if native["calendar_id"] != "primary" and calendar_id != native["calendar_id"]:
-            raise CalendarSafetyError("Calendar metadata does not match the chosen calendar.")
-        calendar_zone = _zone(calendar.get("timeZone"))
-        native["calendar_id"] = calendar_id
-        availability = await _availability(
-            read,
-            calendar_id,
-            calendar_zone,
+        (
+            native,
             begin,
             finish,
-            native.get("event_id"),
-        )
+            calendar_id,
+            calendar_zone,
+            availability,
+            before,
+        ) = await _calendar_preflight(name, args, read)
         if availability["conflicts"]:
             return {
                 "successful": False,
@@ -513,29 +531,9 @@ async def execute_calendar(
                 "availability": availability,
                 "error": "The approved interval overlaps busy/protected time. No write executed.",
             }
-        before = None
-        if name == PATCH:
-            # After potentially slow pagination, read the target as near as possible
-            # to dispatch. This catches stale approvals, not a Google-side race.
-            current = _data(
-                await read(
-                    GET,
-                    {
-                        "calendar_id": calendar_id,
-                        "event_id": native["event_id"],
-                    },
-                )
-            )
-            _ordinary(current, native["event_id"], calendar_zone)
-            etag = _text(current.get("etag"), "Current event etag")
-            if etag != args["expected_etag"]:
-                raise CalendarSafetyError(
-                    "The event changed after approval (etag mismatch). No write executed."
-                )
-            before = _metadata(current)
     except CalendarSafetyError as exc:
         return {"successful": False, "executed": False, "error": str(exc)}
-    except Exception:
+    except Exception:  # noqa: BLE001 - preflight fail-closed boundary before any write
         return {
             "successful": False,
             "executed": False,
@@ -549,7 +547,7 @@ async def execute_calendar(
         if not isinstance(event, dict):
             raise CalendarSafetyError("Missing written event resource.")
         event_id = _text(event.get("id"), "Written event ID")
-    except Exception:
+    except Exception:  # noqa: BLE001 - SDK write boundary records ambiguous outcome safely
         return {
             "successful": False,
             "executed": True,
@@ -581,7 +579,7 @@ async def execute_calendar(
                 "The confirmation callback returned an awaitable instead of persisting "
                 "synchronously."
             )
-    except Exception:
+    except Exception:  # noqa: BLE001 - local receipt persistence boundary after remote write
         result["verification"] = {
             "matched": False,
             "error": "The write was confirmed but its local receipt could not be persisted. "
@@ -607,7 +605,7 @@ async def execute_calendar(
         )
     except CalendarSafetyError as exc:
         result["verification"] = {"matched": False, "error": str(exc)}
-    except Exception:
+    except Exception:  # noqa: BLE001 - post-write read-back is best-effort verification
         result["verification"] = {
             "matched": False,
             "error": "The write was confirmed but read-back was unavailable. "

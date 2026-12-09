@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 
-from bud.config import LOCAL_URL, get_settings
+from bud.config import LOCAL_URL, Settings, get_settings
 from bud.core import db as core_db
 from bud.core.auth import owner_token
 from bud.core.browser_delivery import BrowserForm
@@ -102,93 +102,100 @@ def work_once(client: httpx.Client, state: Path, browser: httpx.Client | None = 
     return step
 
 
-def main(args: argparse.Namespace) -> None:
-    action = args.desktop_action
-    settings = get_settings()
-    if action == "run":
-        token = os.environ.get("BUD_DESKTOP_TOKEN") or getpass("Desktop pairing token: ")
-        with ExitStack() as stack:
-            client = stack.enter_context(connection(args.url, token))
-            browser = None
-            if args.browser_local:
-                browser = stack.enter_context(
-                    local_browser(args.browser_local, owner_token(settings).get_secret_value())
-                )
-            state = args.state or (settings.data_dir / "desktop-worker")
+def _run_worker(args: argparse.Namespace, settings: Settings) -> None:
+    token = os.environ.get("BUD_DESKTOP_TOKEN") or getpass("Desktop pairing token: ")
+    with ExitStack() as stack:
+        client = stack.enter_context(connection(args.url, token))
+        browser = (
+            stack.enter_context(
+                local_browser(args.browser_local, owner_token(settings).get_secret_value())
+            )
+            if args.browser_local
+            else None
+        )
+        state = args.state or (settings.data_dir / "desktop-worker")
+        delay = 1
+        while True:
+            try:
+                step = work_once(client, state, browser)
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                transient = isinstance(exc, httpx.TransportError) or exc.response.status_code >= 500
+                if args.once or not transient:
+                    raise
+                print("Bud server unavailable. Reconnecting.", file=sys.stderr, flush=True)
+                time.sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
             delay = 1
-            while True:
-                try:
-                    step = work_once(client, state, browser)
-                except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                    transient = (
-                        isinstance(exc, httpx.TransportError) or exc.response.status_code >= 500
-                    )
-                    if args.once or not transient:
-                        raise
-                    print("Bud server unavailable. Reconnecting.", file=sys.stderr, flush=True)
-                    time.sleep(delay)
-                    delay = min(delay * 2, 30)
-                    continue
-                delay = 1
-                if step:
-                    print(f"Completed desktop step {step}.", flush=True)
-                if args.once:
-                    return
-                if not step:
-                    time.sleep(2)
+            if step:
+                print(f"Completed desktop step {step}.", flush=True)
+            if args.once:
+                return
+            if not step:
+                time.sleep(2)
+
+
+def _run_admin_action(args: argparse.Namespace, client: httpx.Client) -> httpx.Response | None:
+    match args.desktop_action:
+        case "pair":
+            return client.post("/desktops", json={"label": args.label})
+        case "list":
+            return client.get("/desktops")
+        case "primary":
+            result = client.post("/sessions/primary").raise_for_status().json()
+            print(result["session_id"])
+            return None
+        case "attachments":
+            snapshot = client.get(f"/sessions/{args.session}").raise_for_status().json()
+            print(
+                json.dumps(
+                    [
+                        file
+                        for turn in snapshot["transcript"]
+                        for file in turn.get("attachments", [])
+                    ],
+                    indent=2,
+                )
+            )
+            return None
+        case "revoke":
+            client.delete(f"/desktops/{args.device}").raise_for_status()
+            return None
+        case "dispatch":
+            job_id = args.job_id or uuid4().hex
+            print(f"Job ID {job_id}", file=sys.stderr, flush=True)
+            form = BrowserForm.model_validate_json(args.form.read_bytes()) if args.form else None
+            return client.post(
+                f"/sessions/{args.session}/desktop-jobs",
+                json={
+                    "job_id": job_id,
+                    "file": {"id": args.file_id, "name": args.file_name},
+                    "desktops": args.devices,
+                    **({"browser": form.model_dump()} if form else {}),
+                },
+            )
+        case "browser":
+            return client.post(
+                f"/sessions/{args.session}/desktop-jobs/{args.job_id}/browser/{args.decision}",
+                json={"desktop": args.desktop} if args.desktop else None,
+            )
+        case "retarget":
+            return client.post(
+                f"/sessions/{args.session}/desktop-jobs/{args.job_id}/browser/retarget",
+                json={"desktop": args.device},
+            )
+        case "status":
+            return client.get(f"/sessions/{args.session}/desktop-jobs/{args.job_id}")
+        case _:
+            raise ValueError("Unknown desktop command.")
+
+
+def main(args: argparse.Namespace) -> None:
+    settings = get_settings()
+    if args.desktop_action == "run":
+        _run_worker(args, settings)
+        return
     with connection(args.url, owner_token(settings).get_secret_value()) as client:
-        match action:
-            case "pair":
-                response = client.post("/desktops", json={"label": args.label})
-            case "list":
-                response = client.get("/desktops")
-            case "primary":
-                result = client.post("/sessions/primary").raise_for_status().json()
-                print(result["session_id"])
-                return
-            case "attachments":
-                snapshot = client.get(f"/sessions/{args.session}").raise_for_status().json()
-                print(
-                    json.dumps(
-                        [
-                            file
-                            for turn in snapshot["transcript"]
-                            for file in turn.get("attachments", [])
-                        ],
-                        indent=2,
-                    )
-                )
-                return
-            case "revoke":
-                client.delete(f"/desktops/{args.device}").raise_for_status()
-                return
-            case "dispatch":
-                job_id = args.job_id or uuid4().hex
-                print(f"Job ID {job_id}", file=sys.stderr, flush=True)
-                form = (
-                    BrowserForm.model_validate_json(args.form.read_bytes()) if args.form else None
-                )
-                response = client.post(
-                    f"/sessions/{args.session}/desktop-jobs",
-                    json={
-                        "job_id": job_id,
-                        "file": {"id": args.file_id, "name": args.file_name},
-                        "desktops": args.devices,
-                        **({"browser": form.model_dump()} if form else {}),
-                    },
-                )
-            case "browser":
-                response = client.post(
-                    f"/sessions/{args.session}/desktop-jobs/{args.job_id}/browser/{args.decision}",
-                    json={"desktop": args.desktop} if args.desktop else None,
-                )
-            case "retarget":
-                response = client.post(
-                    f"/sessions/{args.session}/desktop-jobs/{args.job_id}/browser/retarget",
-                    json={"desktop": args.device},
-                )
-            case "status":
-                response = client.get(f"/sessions/{args.session}/desktop-jobs/{args.job_id}")
-            case _:
-                raise ValueError("Unknown desktop command.")
-        print(json.dumps(response.raise_for_status().json(), indent=2))
+        response = _run_admin_action(args, client)
+        if response is not None:
+            print(json.dumps(response.raise_for_status().json(), indent=2))
