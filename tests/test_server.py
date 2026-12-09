@@ -16,9 +16,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from bud.core.events import MAX_MESSAGE_CHARS
 from bud.core.log import EventLog
 from bud.core.projection import unreported_job_news
-from bud.limits import MAX_MESSAGE_CHARS
 from tests.server_process import DRAFT, FILENAME, REVISED
 
 ROOT = Path(__file__).resolve().parents[1]

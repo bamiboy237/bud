@@ -9,6 +9,7 @@ from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -49,7 +50,7 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 
 from bud.config import get_settings
-from bud.core.events import RUN_END_EVENTS, Event, EventType
+from bud.core.events import MAX_MESSAGE_CHARS, RUN_END_EVENTS, Event, EventType
 from bud.core.hub import Hub
 from bud.core.log import StopRequested
 from bud.core.projection import (
@@ -87,7 +88,6 @@ from bud.core.routines import (
     routine_report_name,
     save_routine_report,
 )
-from bud.core.runtime import replay_version
 from bud.core.tasks import CONTROL_TOOLS, FINISHED, TaskFlow, WorkItems, job_output
 from bud.gateway import Gateway
 from bud.gateway.attachments import attachment_prompt
@@ -111,13 +111,25 @@ from bud.harness.review import ToolReviewer
 from bud.harness.spiral import paused_in
 from bud.harness.steering import SteeringCapability, SteerSignal
 from bud.harness.verify import build_verifier
-from bud.limits import MAX_MESSAGE_CHARS
 
 RESULTS = TypeAdapter(DeferredToolResults)
 logger = logging.getLogger(__name__)
 RECENT_LESSONS = 5
 # How long a durable run may keep the server open at shutdown before it is left to recovery.
 SHUTDOWN_WAIT_SECONDS = 5
+
+
+def replay_version() -> str:
+    """Fingerprint packaged source and framework versions to guard durable replay."""
+    root = Path(__file__).resolve().parents[1]
+    digest = sha256()
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.suffix in {".py", ".toml", ".md", ".json"}:
+            digest.update(path.relative_to(root).as_posix().encode())
+            digest.update(path.read_bytes())
+    for package in ("dbos", "pydantic-ai-slim", "pydantic-ai-harness", "pydantic-monty"):
+        digest.update(f"{package}:{version(package)}".encode())
+    return digest.hexdigest()
 
 
 class UnknownApproval(Exception):

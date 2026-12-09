@@ -87,3 +87,8 @@ class Event(BaseModel):
     created_at: datetime
     # Live events (streamed text) reach open readers only and are never stored.
     live: bool = False
+
+
+MAX_MESSAGE_CHARS = 100_000
+MAX_QUEUED_MESSAGES = 20
+MAX_OPEN_TASKS = 4

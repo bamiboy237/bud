@@ -9,10 +9,10 @@ mode, so it survives event-log pruning and account-scope changes.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from threading import Lock
 
+from bud.core.io import write_json_atomic
 from bud.harness.writes import never_reviewed
 
 
@@ -55,8 +55,5 @@ class Grants:
             return True
 
     def _save(self, tools: frozenset[str]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"tools": sorted(tools)}))
-        os.replace(tmp, self.path)
+        write_json_atomic(self.path, {"tools": sorted(tools)}, indent=None)
         self.tools = tools

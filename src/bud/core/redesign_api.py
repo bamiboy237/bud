@@ -10,7 +10,6 @@ import re
 import secrets
 import socket
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -31,6 +30,7 @@ from bud import browser
 from bud.composio.calendar import LIST, MAX_PAGES
 from bud.composio.connection import Connections
 from bud.config import Settings
+from bud.core.io import write_json_atomic
 from bud.core.profiles import Mode, ProfileStore
 from bud.core.routines import RoutineDefinition
 from bud.core.runner import Runner
@@ -86,15 +86,7 @@ def _read(path: Path) -> JSON:
 
 
 def _write(path: Path, data: JSON) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(data, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+    write_json_atomic(path, data, indent=None, ensure_ascii=False)
 
 
 def _instant(value: str) -> datetime:

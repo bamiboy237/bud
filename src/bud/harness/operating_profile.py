@@ -9,7 +9,6 @@ outside operating profiles and remain identical across every profile.
 from __future__ import annotations
 
 import json
-import os
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from bud.core.io import write_json_atomic
 from bud.gateway.registry import Tier
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
@@ -103,10 +103,6 @@ class ExecutionLimitsConfig(BaseModel):
     spiral_repeat_note: int = Field(default=3, ge=2)
     spiral_cycle_repeats: int = Field(default=3, ge=2)
     spiral_chant_repeats: int = Field(default=3, ge=2)
-    spiral_progress_first: int = Field(default=20, ge=1)
-    spiral_progress_every: int = Field(default=10, ge=1)
-    spiral_progress_threshold: float = Field(default=0.2, ge=0, le=1)
-    spiral_judge_timeout: float = Field(default=15.0, gt=0)
 
 
 class OperatingProfile(BaseModel):
@@ -207,14 +203,11 @@ class OperatingProfileStore:
         return data if isinstance(data, dict) else {}
 
     def _write_state(self, active: OperatingProfile, previous: OperatingProfile | None) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
         payload = {
             "active": active.model_dump(mode="json"),
             "previous": previous.model_dump(mode="json") if previous is not None else None,
         }
-        tmp.write_text(json.dumps(payload, indent=2))
-        os.replace(tmp, self.path)
+        write_json_atomic(self.path, payload)
 
 
 def resolve_operating_profile(

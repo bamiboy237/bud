@@ -42,7 +42,7 @@ from bud.core.background import Background
 from bud.core.browser_delivery import local_routes
 from bud.core.browser_view import BrowserView
 from bud.core.composition import compose_runner
-from bud.core.events import Event, MessageOrigin
+from bud.core.events import MAX_MESSAGE_CHARS, Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
 from bud.core.log import EventLog, QueueFull
@@ -87,7 +87,6 @@ from bud.core.setup import (
     check_setup,
     setup_registry,
 )
-from bud.core.workspace_home import display_path, workspace_home
 from bud.gateway import NoModelAvailable, build_gateway
 from bud.gateway.chatgpt import ChatGPTError
 from bud.harness.actions import Policy
@@ -103,7 +102,6 @@ from bud.harness.operating_profile import (
 from bud.harness.preferences import PreferenceStore
 from bud.harness.review import ToolReviewer, build_reviewer
 from bud.harness.taint import KnownAddresses
-from bud.limits import MAX_MESSAGE_CHARS
 from bud.logs import guard_logs
 from bud.shell import GUIDANCE as SHELL_GUIDANCE
 from bud.shell import NETWORK_TOOL, SHELL_TOOLS, NetworkGrants
@@ -141,6 +139,29 @@ FILE_READS = WORKSPACE_READ_TOOLS | {DOCUMENT_TOOL}
 
 def _noop() -> None:
     return None
+
+
+def workspace_home(settings: Settings) -> Path:
+    """The folder Bud reads and writes on the owner's behalf, created on first use."""
+    # An empty WORKSPACE_DIR means unset, not the current directory.
+    configured = settings.workspace_dir
+    if configured is None or str(configured) in ("", "."):
+        configured = Path.home() / ".bud" / "workspace"
+    target = configured.expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # The parent is resolved because /tmp and /var are symlinks on macOS. The home itself is
+    # not, so a symlink swapped in at that level is still refused by the workspace tools.
+    home = target.parent.resolve() / target.name
+    home.mkdir(exist_ok=True, mode=0o700)
+    return home
+
+
+def display_path(path: Path) -> str:
+    """The path as the owner would type it, with ~ for their home folder."""
+    try:
+        return f"~/{path.relative_to(Path.home().resolve())}"
+    except ValueError:
+        return str(path)
 
 
 class ModeRequest(BaseModel):
@@ -539,7 +560,6 @@ def _create_app(
         memory=memory,
         preferences=PreferenceStore(memory_path, memory=memory),
         state_dir=session_dir,
-        result_path=db_path,
         read_tools=READ_TOOLS
         | WEB_READ_TOOLS
         | WORKSPACE_READ_TOOLS

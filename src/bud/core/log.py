@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from bud.core.events import RUN_END_EVENTS, Event, EventType
+from bud.core.events import MAX_QUEUED_MESSAGES, RUN_END_EVENTS, Event, EventType
 from bud.core.projection import (
     AUTO_PAUSES,
     PROMPTED,
@@ -34,7 +34,6 @@ from bud.core.projection import (
     waiting_batch,
 )
 from bud.harness.writes import consequential_tools, is_protected
-from bud.limits import MAX_QUEUED_MESSAGES
 
 
 def _is_job_session(db, session_id: str) -> bool:

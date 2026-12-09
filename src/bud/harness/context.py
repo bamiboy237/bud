@@ -25,7 +25,7 @@ from pydantic_ai_harness.compaction._shared import (
 
 from bud.gateway.errors import error_summary
 from bud.gateway.tracked import RequestAttribution, request_attribution, request_session
-from bud.harness.results import SPILL_CHARS, SqliteResultStore, spill_old_results
+from bud.harness.results import SPILL_CHARS, ResultStore, spill_old_results
 
 PARAMETERS = TypeAdapter(ModelRequestParameters)
 # After compaction the history should sit at this share of the trigger, so it lasts.
@@ -92,7 +92,7 @@ class Preparation:
 @dataclass(kw_only=True)
 class BackgroundCompaction(AbstractCapability[None]):
     record: Callable[[dict], None] = field(repr=False)
-    result_store: SqliteResultStore | None = field(default=None, repr=False)
+    result_store: ResultStore | None = field(default=None, repr=False)
     max_fraction: float = 0.65
     background_fraction: float = 0.8
     fallback_context_window: int = 64_000

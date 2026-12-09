@@ -112,7 +112,6 @@ async def running_bud(
         memory=memory,
         preferences=pref_store,
         state_dir=directory,
-        result_path=log.path,
         read_tools=READ_TOOLS,
         capabilities=[*read_capabilities(root), conversation_search(log)],
     )

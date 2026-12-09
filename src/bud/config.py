@@ -93,28 +93,11 @@ class Settings(BaseSettings):
     # Once spent, the next model request is refused until the day rolls over. 0 turns it off.
     daily_spend_usd: Decimal = Field(default=Decimal("5"), ge=0, validation_alias="BUD_DAILY_USD")
 
-    # Spiral detection (bud.harness.spiral). bud has no step cap, so these
-    # decide when a run that is going in circles gets a nudge and then a pause.
     loop_detection: bool = True
-    # The same tool call with the same result N times in a row. Two in a row is too eager:
-    # on normal tasks the model sometimes repeats a read once (a bare `await
-    # list_events(...)` that returned nothing) and then corrects itself.
     loop_repeat_note: int = Field(default=3, ge=2)
-    # Two different calls alternating (A, B, A, B) for this many cycles.
     loop_cycle_repeats: int = Field(default=3, ge=2)
-    # This many consecutive replies without tool calls that say the same thing.
     loop_chant_repeats: int = Field(default=3, ge=2)
-    # A model judge asks "is the run making progress?" after this many model requests
-    # in a run, then again every `loop_progress_every` requests.
-    loop_progress_first: int = Field(default=20, ge=1)
-    loop_progress_every: int = Field(default=10, ge=1)
-    # Below this probability of progress, the judge counts as a detection.
-    loop_progress_threshold: float = Field(default=0.2, ge=0, le=1)
-    loop_judge_model: str = "gpt-6-luna"
-    loop_judge_timeout_seconds: float = Field(default=15, gt=0, allow_inf_nan=False)
 
-    # A running job with no activity for this long, or open for longer than the deadline,
-    # is reported to the owner as stalled.
     job_idle_minutes: float = Field(default=10, gt=0, allow_inf_nan=False)
     job_deadline_minutes: float = Field(default=60, gt=0, allow_inf_nan=False)
 

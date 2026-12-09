@@ -28,10 +28,10 @@ call without a restart.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Literal
 
+from bud.core.io import write_json_atomic
 from bud.harness.actions import Action, Policy
 from bud.harness.writes import reviewable_tools, self_hosted_writes, workspace_writes
 from bud.skills import RULES as SKILL_RULES
@@ -137,7 +137,4 @@ class ProfileStore:
         return mode if mode is not None else DEFAULT_MODE
 
     def save(self, mode: Mode) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"mode": mode}))
-        os.replace(tmp, self.path)
+        write_json_atomic(self.path, {"mode": mode}, indent=None)

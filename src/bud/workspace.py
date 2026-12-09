@@ -481,17 +481,23 @@ def read_workspace_bytes(root: Path, path: str, limit: int = _DOCUMENT_BYTES) ->
         return None
 
 
-def attachment_preview(data: bytes, name: str) -> str:
+def _to_markdown(data: bytes, kind: anydoc.Format | None, *, ocr_message: str) -> str:
     try:
-        return anydoc.to_markdown_bytes(
-            data, "csv" if name.lower().endswith(".csv") else None, ocr="reject"
-        )
+        return anydoc.to_markdown_bytes(data, kind, ocr="reject")
     except anydoc.NeedsOcrError:
-        raise _Refused("The document has scanned pages, which Bud cannot read.") from None
+        raise _Refused(ocr_message) from None
     except anydoc.EncryptedError:
         raise _Refused("The document is password-protected.") from None
     except anydoc.ConvertError as exc:
         raise _Refused(f"Could not read the document: {exc}") from None
+
+
+def attachment_preview(data: bytes, name: str) -> str:
+    return _to_markdown(
+        data,
+        "csv" if name.lower().endswith(".csv") else None,
+        ocr_message="The document has scanned pages, which Bud cannot read.",
+    )
 
 
 def preview_document(data: bytes, name: str) -> dict[str, Any]:
@@ -701,14 +707,7 @@ def local_tools(blocked: list[Path]) -> list[Tool[None]]:
                 if real.suffix.lower() in _DOCUMENTS:
                     data, _ = _read_bytes(fd, real.name, _DOCUMENT_BYTES)
                     kind = "csv" if real.suffix.lower() == ".csv" else None
-                    try:
-                        text = anydoc.to_markdown_bytes(data, kind, ocr="reject")
-                    except anydoc.NeedsOcrError:
-                        raise _Refused("The document has scanned pages.") from None
-                    except anydoc.EncryptedError:
-                        raise _Refused("The document is password-protected.") from None
-                    except anydoc.ConvertError as exc:
-                        raise _Refused(f"Could not read the document: {exc}") from None
+                    text = _to_markdown(data, kind, ocr_message="The document has scanned pages.")
                 else:
                     data, _ = _read_bytes(fd, real.name, _DOCUMENT_BYTES)
                     if b"\x00" in data:

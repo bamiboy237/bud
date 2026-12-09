@@ -29,6 +29,7 @@ from dbos import DBOS
 from pydantic import Field
 from pydantic_ai import RunContext, Tool
 
+from bud.core.io import write_json_atomic
 from bud.harness.review import ReviewRequest, ToolReviewer, Verdict, too_long_to_review
 
 logger = logging.getLogger(__name__)
@@ -371,10 +372,7 @@ class NetworkGrants:
             return set()
 
     def add(self, host: str) -> None:
-        sites = sorted(self.sites() | {host})
-        partial = self.path.with_suffix(".tmp")
-        partial.write_text(json.dumps(sites))
-        os.replace(partial, self.path)
+        write_json_atomic(self.path, sorted(self.sites() | {host}), indent=None)
 
 
 def available() -> bool:

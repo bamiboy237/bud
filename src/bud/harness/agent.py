@@ -33,13 +33,12 @@ from bud.harness.live import LiveState, LiveTools
 from bud.harness.memory import MEMORY_RULES
 from bud.harness.operating_profile import BASELINE_PROFILE, OperatingProfile
 from bud.harness.preferences import PreferenceStore
-from bud.harness.results import SqliteResultStore, build_output_limits
+from bud.harness.results import ResultStore, build_output_limits
 from bud.harness.review import Describer, SessionGrants, ToolReviewer
 from bud.harness.spiral import (
     LoopReport,
     SpiralConfig,
     SpiralGuard,
-    build_judge,
     loop_detector,
 )
 from bud.harness.taint import KnownAddresses
@@ -70,7 +69,7 @@ class Harness:
         memory: Memory | None = None,
         preferences: PreferenceStore | None = None,
         state_dir: Path,
-        result_path: Path,
+        result_dir: Path | None = None,
         read_tools: set[str],
         result_retention: timedelta | None = None,
         capabilities: Sequence[AbstractCapability[None]] = (),
@@ -121,7 +120,7 @@ class Harness:
             | SKILL_RULES,
             no_grants=policy.no_grants,
         )
-        self.results = SqliteResultStore(result_path, retention=retention)
+        self.results = ResultStore(result_dir or (state_dir / "tool-results"), retention=retention)
         self.output_limits = build_output_limits(
             self.results,
             spill_chars=result_cfg.spill_chars,
@@ -341,11 +340,7 @@ class Harness:
                     if self.spiral.enabled
                     else []
                 ),
-                SpiralGuard(
-                    config=self.spiral,
-                    report=loop_report or (lambda _: None),
-                    judge=build_judge(self.spiral),
-                ),
+                SpiralGuard(config=self.spiral),
                 SkillMethods(store=self.skills),
                 Capability(
                     id="bud_result_readback",

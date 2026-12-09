@@ -21,7 +21,7 @@ from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import FunctionToolset
 
-from bud.core.events import Event, EventType
+from bud.core.events import MAX_MESSAGE_CHARS, MAX_OPEN_TASKS, Event, EventType
 from bud.core.hub import Hub
 from bud.core.log import QueueFull
 from bud.core.projection import (
@@ -37,7 +37,6 @@ from bud.core.projection import (
 from bud.harness.actions import Policy
 from bud.harness.spiral import work_tools_off
 from bud.harness.verify import JobVerifier
-from bud.limits import MAX_MESSAGE_CHARS, MAX_OPEN_TASKS
 from bud.workspace import PRIVATE_WORDS
 
 # A job reads its queue between steps; more waiting updates than this is a flood.

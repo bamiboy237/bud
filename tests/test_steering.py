@@ -504,7 +504,6 @@ harness = Harness(
     registry,
     "Test profile",
     state_dir=root_dir,
-    result_path=log.path,
     read_tools=READ_TOOLS,
 )
 runner = Runner(Hub(log), gateway, harness, durable=True)

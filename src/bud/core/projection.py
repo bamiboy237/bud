@@ -11,9 +11,8 @@ from pydantic_ai.messages import (
     UserPromptPart,
 )
 
-from bud.core.events import Event, MessageOrigin
+from bud.core.events import MAX_MESSAGE_CHARS, Event, MessageOrigin
 from bud.harness.email_preview import EmailPreview
-from bud.limits import MAX_MESSAGE_CHARS
 
 
 class Attachment(BaseModel):

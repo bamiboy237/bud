@@ -20,9 +20,7 @@ import contextlib
 import functools
 import html
 import json
-import os
 import re
-import tempfile
 import threading
 import unicodedata
 from collections.abc import Iterable
@@ -41,6 +39,8 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
+
+from bud.core.io import write_json_atomic
 
 # The domain may hold Unicode letters (x@bücher.example), matched in its punycode form too.
 # Every unbounded run is capped: a long blob of hex or dashes would otherwise be rescanned
@@ -623,15 +623,7 @@ class KnownAddresses:
             known = self._load(generation)
             if new <= known:
                 return
-            self.folder.mkdir(parents=True, exist_ok=True)
-            fd, temporary = tempfile.mkstemp(dir=self.folder, prefix=".known-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w") as handle:
-                    json.dump(sorted(known | new), handle)
-                os.replace(temporary, self._path(generation))
-            except BaseException:
-                Path(temporary).unlink(missing_ok=True)
-                raise
+            write_json_atomic(self._path(generation), sorted(known | new), indent=None)
 
 
 def sent_query(address: str) -> str:

@@ -3,8 +3,6 @@
 import asyncio
 import fcntl
 import json
-import os
-import tempfile
 import webbrowser
 from dataclasses import asdict
 from pathlib import Path
@@ -17,6 +15,8 @@ from pydantic_ai.providers.openai_chatgpt import (
     OpenAIChatGPTOAuthFlow,
     OpenAIChatGPTProvider,
 )
+
+from bud.core.io import write_json_atomic
 
 LOGIN_TIMEOUT_SECONDS = 300
 CALLBACK_PORT = 1455
@@ -41,16 +41,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 def _save_json(path: Path, data: dict[str, Any]) -> None:
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".chatgpt-", suffix=".tmp")
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, "w") as file:
-            json.dump(data, file)
-            file.flush()
-            os.fsync(file.fileno())
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json_atomic(path, data, indent=None)
 
 
 class ChatGPTStore(OpenAIChatGPTCredentialSource):

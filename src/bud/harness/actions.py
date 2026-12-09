@@ -6,6 +6,7 @@ Tools may also enforce their own safety checks.
 import asyncio
 import contextlib
 import inspect
+import logging
 import tomllib
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
@@ -59,6 +60,7 @@ Action = Literal["allow", "ask", "deny", "review"]
 RecordDecision = Callable[[dict[str, Any]], None]
 PriorDispatchCheck = Callable[[str, str, str], str | None]
 COMPOSIO_ACTION = "bud_composio_action"
+logger = logging.getLogger(__name__)
 
 
 class UncertainSideEffectError(Exception):
@@ -314,7 +316,8 @@ class ActionGateway(WrapperToolset[None]):
                     {"name": "bud.known_address", "retries_allowed": False}, check
                 )
             return await check()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Known address check failed (%s)", type(exc).__name__)
             return False
 
     def _refusal(self, name: str, tool_args: dict[str, Any]) -> str | None:
@@ -323,8 +326,9 @@ class ActionGateway(WrapperToolset[None]):
             return None
         try:
             reason = check(tool_args)
-        except Exception:
-            return None  # unsure: the call keeps its policy, which still asks
+        except Exception as exc:
+            logger.warning("Refusal hook failed for %s (%s)", name, type(exc).__name__)
+            return None
         return reason if isinstance(reason, str) and reason else None
 
     def _harmless(self, name: str, tool_args: dict[str, Any]) -> bool:
@@ -333,8 +337,9 @@ class ActionGateway(WrapperToolset[None]):
             return False
         try:
             return check(tool_args) is True
-        except Exception:
-            return False  # unsure: the call keeps its policy
+        except Exception as exc:
+            logger.warning("Harmless hook failed for %s (%s)", name, type(exc).__name__)
+            return False
 
     def _notifies_others(self, name: str, tool_args: dict[str, Any]) -> bool:
         check = self.notifies_others.get(name)
@@ -342,8 +347,9 @@ class ActionGateway(WrapperToolset[None]):
             return False
         try:
             return check(tool_args)
-        except Exception:
-            return True  # unsure who would be notified: the owner decides
+        except Exception as exc:
+            logger.warning("Notification check failed for %s (%s)", name, type(exc).__name__)
+            return True
 
     async def _review(
         self,

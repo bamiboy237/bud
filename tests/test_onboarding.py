@@ -235,7 +235,6 @@ harness = Harness(
     empty_gw.registry,
     "Test profile",
     state_dir=tmp / "state",
-    result_path=tmp / "results.db",
     read_tools=set(),
 )
 runner = Runner(

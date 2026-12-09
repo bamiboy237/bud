@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -18,6 +17,7 @@ from pydantic import SecretStr
 from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTOAuthFlow
 
 from bud.config import Settings, get_settings
+from bud.core.io import write_text_atomic
 from bud.gateway import Gateway
 from bud.gateway.chatgpt import (
     LOGIN_TIMEOUT_SECONDS,
@@ -167,18 +167,7 @@ def write_env_updates(env_path: Path, updates: Mapping[str, str | None]) -> set[
             out_lines.append(f"{key}={_format_env_value(new_val)}")
 
     payload = "\n".join(out_lines) + ("\n" if out_lines else "")
-    env_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temp_name = tempfile.mkstemp(dir=env_path.parent, prefix=".config-", suffix=".tmp")
-    temp_path = Path(temp_name)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_path, env_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+    write_text_atomic(env_path, payload)
     return cleared
 
 

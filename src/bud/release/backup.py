@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from bud.core.io import write_bytes_atomic
 from bud.release import BackupError
 
 _SQLITE_HEADER = b"SQLite format 3\x00"
@@ -60,21 +61,6 @@ def _is_sqlite_file(path: Path) -> bool:
         return False
 
 
-def _atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, temp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}-", suffix=".tmp")
-    temp_path = Path(temp_name)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_path, target)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
 def _copy_file_consistent(src: Path, dst: Path) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if _is_sqlite_file(src):
@@ -91,11 +77,11 @@ def _copy_file_consistent(src: Path, dst: Path) -> str:
             os.replace(temp_path, dst)
         except sqlite3.DatabaseError:
             temp_path.unlink(missing_ok=True)
-            _atomic_write_bytes(dst, src.read_bytes(), mode=0o600)
+            write_bytes_atomic(dst, src.read_bytes(), mode=0o600)
         finally:
             temp_path.unlink(missing_ok=True)
     else:
-        _atomic_write_bytes(dst, src.read_bytes(), mode=0o600)
+        write_bytes_atomic(dst, src.read_bytes(), mode=0o600)
     return _sha256_file(dst)
 
 
@@ -160,7 +146,7 @@ def backup_data_dir(
             "data_dir": str(data_dir),
             "files": files,
         }
-        _atomic_write_bytes(
+        write_bytes_atomic(
             staging_dir / "manifest.json",
             json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8"),
             mode=0o600,
@@ -232,12 +218,12 @@ def restore_backup(backup_dir: Path, data_dir: Path) -> None:
     for rel_str in sorted(manifest["files"]):
         src = backup_dir / rel_str
         if rel_str == "_config.env":
-            _atomic_write_bytes(data_dir.parent / "config.env", src.read_bytes(), mode=0o600)
+            write_bytes_atomic(data_dir.parent / "config.env", src.read_bytes(), mode=0o600)
             continue
         target = data_dir / rel_str
         if not target.resolve().is_relative_to(data_resolved):
             raise BackupError(f"Restore target escapes data_dir: {rel_str}.")
-        _atomic_write_bytes(target, src.read_bytes(), mode=0o600)
+        write_bytes_atomic(target, src.read_bytes(), mode=0o600)
         if _is_sqlite_file(target):
             for suffix in ("-wal", "-shm"):
                 with suppress(OSError):
@@ -296,7 +282,7 @@ def migrate_from_checkout(repo_dir: Path, bud_home: Path) -> dict[str, Any]:
     copied_env = False
     repo_env = repo / ".env"
     if repo_env.is_file() and not repo_env.is_symlink() and not config_dst.exists():
-        _atomic_write_bytes(
+        write_bytes_atomic(
             config_dst,
             _rewrite_config_env(repo_env.read_text(encoding="utf-8")).encode("utf-8"),
             mode=0o600,

@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from bud.config import HOST, PORT
+from bud.core.io import write_bytes_atomic
 from bud.release import ServiceError
 
 LAUNCH_AGENT_LABEL = "app.bud.server"
@@ -158,13 +159,7 @@ class ServiceManager:
         self.stop(timeout=15.0)
         self.plist_path.parent.mkdir(parents=True, exist_ok=True)
         plist_bytes = render_launchd_plist(bud_bin, self.bud_home, host=host, port=port)
-        temp_path = self.plist_path.with_name(f".{self.plist_path.name}.tmp")
-        try:
-            temp_path.write_bytes(plist_bytes)
-            temp_path.chmod(0o644)
-            os.replace(temp_path, self.plist_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        write_bytes_atomic(self.plist_path, plist_bytes, mode=0o644)
         if start:
             self.start()
         return self.plist_path

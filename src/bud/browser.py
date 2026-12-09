@@ -42,6 +42,7 @@ from pydantic_ai.toolsets import AbstractToolset, DeferredLoadingToolset
 from pydantic_ai.toolsets.abstract import ToolsetTool
 
 from bud.composio.binding import ConnectionError
+from bud.core.io import write_json_atomic
 from bud.core.setup import SetupEntry, SetupInitiation, SetupStatus
 from bud.harness.actions import Policy
 
@@ -157,9 +158,7 @@ class Consent:
             return False
 
     def set(self, on: bool) -> None:
-        partial = self.path.with_suffix(".tmp")
-        partial.write_text(json.dumps({"on": on}))
-        os.replace(partial, self.path)
+        write_json_atomic(self.path, {"on": on}, indent=None)
 
 
 def allow_tools(policy: Policy) -> None:
