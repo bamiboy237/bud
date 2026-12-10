@@ -1,12 +1,18 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use reqwest::Method;
 use rune::{AppHandle, TextEdit, Tx};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::api::{Api, Event, Result, Sse};
+
+type SessionDraft = (TextEdit, Option<(String, String)>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -59,11 +65,39 @@ pub struct Turn {
     pub seq: Option<u64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModelMenu {
+    Settings,
+    Composer,
+}
+
+impl ModelMenu {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Settings => "default-model",
+            Self::Composer => "composer-model",
+        }
+    }
+}
+
+pub struct Activity {
+    pub seq: u64,
+    pub id: String,
+    pub title: String,
+    pub args: Value,
+    pub result: Option<(String, String)>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub page: Page,
     pub tab: Tab,
     pub session: String,
+    pub primary_session: String,
+    pub activities: Vec<Activity>,
+    pub disclosed: HashSet<u64>,
+    pub copied_block: Option<String>,
+    pub palette: Option<(TextEdit, usize)>,
     pub snapshot: Snapshot,
     pub stream: Vec<(String, String)>,
     pub starting: bool,
@@ -79,7 +113,10 @@ pub struct State {
     pub choices: HashMap<String, Vec<String>>,
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
-    pub model_open: bool,
+    pub model_menu: Option<ModelMenu>,
+    session_models: HashMap<String, String>,
+    drafts: HashMap<String, SessionDraft>,
+    follower: Option<JoinHandle<()>>,
     pub docs: HashMap<&'static str, Value>,
     api: Option<Api>,
     handle: Option<AppHandle<State>>,
@@ -127,6 +164,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.model_menu = None;
         self.page = page;
         self.error = None;
         match page {
@@ -138,6 +176,7 @@ impl State {
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
+        self.model_menu = None;
         self.tab = tab;
         self.error = None;
         self.load(tab.resource());
@@ -177,7 +216,12 @@ impl State {
             return;
         };
         let text = self.draft.text.trim().to_owned();
-        if self.sending || self.session.is_empty() || text.is_empty() || self.needs_onboarding {
+        if self.sending
+            || self.busy
+            || self.session.is_empty()
+            || text.is_empty()
+            || self.needs_onboarding
+        {
             return;
         }
         let id = self
@@ -257,6 +301,141 @@ impl State {
         });
     }
 
+    pub fn model(&self, menu: ModelMenu) -> &str {
+        if menu == ModelMenu::Composer
+            && let Some(model) = self.session_models.get(&self.session)
+        {
+            return model;
+        }
+        self.doc("settings")["default_model"]
+            .as_str()
+            .or_else(|| match menu {
+                ModelMenu::Settings => None,
+                ModelMenu::Composer => self.doc("onboarding")["active_model"].as_str(),
+            })
+            .unwrap_or("Auto")
+    }
+
+    pub fn open_chat(&mut self, target: Option<String>) {
+        if target.as_deref() == Some(&self.session) {
+            self.navigate(Page::Chat);
+            return;
+        }
+        let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
+            return;
+        };
+        if self.busy || self.sending {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        tokio::spawn(async move {
+            let result = async {
+                let session = if let Some(id) = target {
+                    id
+                } else {
+                    let doc: Value = api.send(Method::POST, "sessions", None).await?;
+                    string(&doc, "session_id").to_owned()
+                };
+                if session.is_empty() {
+                    return Err("Bud did not return a conversation ID.".into());
+                }
+                let snapshot = api.get::<Snapshot>(&format!("sessions/{session}")).await?;
+                Ok((session, snapshot))
+            }
+            .await;
+            let follower = handle.clone();
+            handle.update(move |s, tx| {
+                s.busy = false;
+                match result {
+                    Ok((session, snapshot)) => {
+                        s.select_session(session, snapshot, api, follower);
+                        s.navigate(Page::Chat);
+                        tx.focus("draft", false);
+                    }
+                    Err(error) => s.error = Some(error),
+                }
+            });
+        });
+    }
+
+    fn select_session(
+        &mut self,
+        session: String,
+        snapshot: Snapshot,
+        api: Api,
+        handle: AppHandle<State>,
+    ) {
+        if let Some(follower) = self.follower.take() {
+            follower.abort();
+        }
+        if !self.session.is_empty() {
+            self.drafts.insert(
+                self.session.clone(),
+                (std::mem::take(&mut self.draft), self.retry_message.take()),
+            );
+        }
+        (self.draft, self.retry_message) = self.drafts.remove(&session).unwrap_or_default();
+        self.session = session.clone();
+        self.activities.clear();
+        self.disclosed.clear();
+        self.copied_block = None;
+        self.stream.clear();
+        self.stream_error = None;
+        let floor = snapshot.last_seq;
+        self.snapshot = snapshot;
+        self.follower = Some(tokio::spawn(follow(api, session, floor, handle)));
+    }
+
+    pub fn select_model(&mut self, menu: ModelMenu, model: String) {
+        self.model_menu = None;
+        if menu == ModelMenu::Settings {
+            let model = (!model.is_empty()).then_some(model);
+            self.mutate(
+                Method::PATCH,
+                "settings",
+                Some(json!({"default_model": model})),
+                Some("settings"),
+                |_, _, _| {},
+            );
+        } else {
+            self.mutate(
+                Method::POST,
+                format!("sessions/{}/model", self.session),
+                Some(json!({"model": model})),
+                None,
+                move |s, _, _| {
+                    s.session_models.insert(s.session.clone(), model);
+                },
+            );
+        }
+    }
+
+    pub fn record_activity(&mut self, event: &Event) {
+        let id = string(&event.data, "call_id");
+        if id.is_empty() {
+            return;
+        }
+        match event.kind.as_str() {
+            "tool.call" => self.activities.push(Activity {
+                seq: event.seq,
+                id: id.to_owned(),
+                title: string(&event.data, "tool").to_owned(),
+                args: event.data["args"].clone(),
+                result: None,
+            }),
+            "tool.result" => {
+                if let Some(call) = self.activities.iter_mut().rev().find(|call| call.id == id) {
+                    call.result = Some((
+                        string(&event.data, "outcome").to_owned(),
+                        string(&event.data, "result").to_owned(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn session_action(&mut self, suffix: &str, body: Option<Value>) {
         self.mutate(
             Method::POST,
@@ -325,13 +504,12 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
         api.get("settings")
     );
     let snapshot = snapshot?;
-    let cursor = snapshot.last_seq;
-    let session_id = session.clone();
     let client = api.clone();
+    let follower = handle.clone();
     handle.update(move |s, _| {
-        s.api = Some(client);
-        s.session = session_id;
-        s.snapshot = snapshot;
+        s.api = Some(client.clone());
+        s.primary_session = session.clone();
+        s.select_session(session, snapshot, client, follower);
         s.starting = false;
         s.needs_onboarding = needs_onboarding;
         for (resource, result) in [("home", home), ("settings", settings)] {
@@ -341,10 +519,7 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
             }
         }
     });
-    tokio::join!(
-        follow(api.clone(), session, cursor, handle.clone()),
-        refresh(api, handle),
-    );
+    refresh(api, handle).await;
     Ok(())
 }
 
@@ -385,13 +560,17 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
     }
 }
 
-async fn follow(api: Api, session: String, mut cursor: u64, handle: AppHandle<State>) {
+async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>) {
+    let mut cursor = 0;
     let path = format!("sessions/{session}");
     loop {
         let result = async {
             let mut response = api.events(&session, cursor).await?;
-            handle.update(|s, _| {
-                s.stream_error = None;
+            let current = session.clone();
+            handle.update(move |s, _| {
+                if s.session == current {
+                    s.stream_error = None;
+                }
             });
             let mut parser = Sse::default();
             loop {
@@ -404,7 +583,10 @@ async fn follow(api: Api, session: String, mut cursor: u64, handle: AppHandle<St
                     if !event.live && event.seq <= cursor {
                         continue;
                     }
-                    let snapshot = if event.live || !event_changes_snapshot(&event.kind) {
+                    let history = !event.live && event.seq <= floor;
+                    let activity = matches!(event.kind.as_str(), "tool.call" | "tool.result");
+                    let snapshot = if event.live || history || !event_changes_snapshot(&event.kind)
+                    {
                         None
                     } else {
                         Some(api.get::<Snapshot>(&path).await?)
@@ -412,21 +594,34 @@ async fn follow(api: Api, session: String, mut cursor: u64, handle: AppHandle<St
                     if !event.live {
                         cursor = event.seq;
                     }
-                    let routine_changed = event.kind.starts_with("routine.");
-                    handle.update(move |s, _| {
-                        s.apply_event(event, snapshot);
-                        if routine_changed && s.page == Page::Routines {
-                            s.load("routines");
-                        }
-                    });
+                    if !history || activity {
+                        let current = session.clone();
+                        handle.update(move |s, _| {
+                            if s.session != current {
+                                return;
+                            }
+                            if activity {
+                                s.record_activity(&event);
+                            } else {
+                                let routine_changed = event.kind.starts_with("routine.");
+                                s.apply_event(event, snapshot);
+                                if routine_changed && s.page == Page::Routines {
+                                    s.load("routines");
+                                }
+                            }
+                        });
+                    }
                 }
             }
         }
         .await;
         let Err::<(), _>(error) = result else { break };
+        let current = session.clone();
         handle.update(move |s, _| {
-            s.stream.clear();
-            s.stream_error = Some(error);
+            if s.session == current {
+                s.stream.clear();
+                s.stream_error = Some(error);
+            }
         });
         tokio::time::sleep(Duration::from_secs(2)).await;
     }

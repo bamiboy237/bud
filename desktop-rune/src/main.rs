@@ -4,6 +4,7 @@ mod api;
 mod chat;
 mod home;
 mod onboarding;
+mod palette;
 mod routines;
 mod settings;
 mod state;
@@ -107,7 +108,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         app.pl(8.0)
     };
-    app.child(panel)
+    app = app.child(panel);
+    if let Some(menu) = s.model_menu {
+        app = app.child(settings::model_popover(s, menu, t));
+    }
+    if let Some((edit, selection)) = &s.palette {
+        app = app.child(palette::view(s, t, edit, *selection));
+    }
+    app
 }
 
 fn browser(s: &State, t: Theme) -> El {
@@ -146,9 +154,14 @@ fn scroll(body: El) -> El {
         .child(body.pb(36.0))
 }
 
-fn shortcut(s: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
-    if s.session.is_empty()
-        || s.needs_onboarding
+fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.session.is_empty() || s.needs_onboarding {
+        return false;
+    }
+    if palette::key(s, event, tx) {
+        return true;
+    }
+    if s.palette.is_some()
         || !event.mods.cmd
         || event.mods.shift
         || event.mods.alt
@@ -185,6 +198,9 @@ fn spec() -> AppSpec<State> {
             ("home", home::preview),
             ("chat", chat::preview),
             ("settings", settings::preview),
+            ("settings-general", settings::preview),
+            ("settings-appearance", settings::preview_appearance),
+            ("palette", palette::preview),
         ],
         ..AppSpec::new("Bud", (1120.0, 780.0), State::default, view)
     }
@@ -236,7 +252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) {
         let (Some(scene), Some(path), None) = (args.next(), args.next(), args.next()) else {
-            return Err("Usage: bud-rune --snap-cpu home|chat|settings PATH".into());
+            return Err("Usage: bud-rune --snap-cpu SCENE PATH".into());
         };
         let spec = spec();
         let (_, setup) = spec
@@ -248,13 +264,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         setup(&mut state);
         let env = Env {
             system_dark: true,
-            scale: 1.0,
+            scale: 2.0,
         };
         let mut runtime = app()
             .init(move || state)
             .headless_runtime((1120.0, 780.0), env);
-        let pixels = cpu_frame(&mut runtime, (1120, 780))?;
-        write_png(Path::new(&path), 1120, 780, &pixels)?;
+        let (w, h) = (2240, 1560);
+        let pixels = cpu_frame(&mut runtime, (w, h))?;
+        write_png(Path::new(&path), w, h, &pixels)?;
         return Ok(());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -287,7 +304,7 @@ mod tests {
         let mut runtime = app().headless_runtime((1120.0, 780.0), Env::default());
         let (_, text) = runtime.split_state_and_text_mut();
 
-        let samples = [400.0, 500.0, theme::MARKDOWN_WEIGHT, 600.0].map(|weight| {
+        let samples = [400.0, theme::MARKDOWN_WEIGHT, 600.0].map(|weight| {
             let style = rune::tok::TextStyle::new(14.0, weight).optical_size(14.0);
             let layout = text.layout_live("Bud", style, 1.0);
             let run = layout.lines().next().unwrap().runs().next().unwrap();
@@ -348,5 +365,88 @@ mod tests {
         );
         assert!(runtime.state.page == Page::Settings);
         assert!(runtime.find("settings-tabs").is_some());
+    }
+
+    #[test]
+    fn palette_filters_and_takes_keyboard_navigation_with_reduced_motion() {
+        let mut state = State::default();
+        home::preview(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .on_key_capture(shortcut)
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let cmd_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: rune::Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        rt.key(cmd_k.clone());
+        rt.frame(0.016);
+        assert!(rt.find("command-palette").is_some());
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.palette.as_ref().unwrap().1, 10);
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.palette.as_ref().unwrap().1, 0);
+        for ch in ["r", "t", "n"] {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.into()),
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert_eq!(rt.state.palette.as_ref().unwrap().0.text, "rtn");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(rt.state.page == Page::Routines);
+        assert!(rt.state.palette.is_none());
+        rt.key(cmd_k);
+        rt.frame(0.016);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(rt.state.palette.is_none());
+    }
+
+    #[test]
+    fn chat_activity_discloses_and_model_picker_stays_above_the_composer() {
+        let mut state = State::default();
+        chat::preview(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("code-turn-8-1/copy").is_some());
+        rt.click("activity-trigger");
+        assert!(rt.state.disclosed.contains(&4));
+        assert!(rt.find("activity-details").is_some());
+        rt.click("activity-trigger");
+        assert!(!rt.state.disclosed.contains(&4));
+        rt.click("composer-model");
+        let (menu, _) = rt.presented("model-popover").unwrap();
+        let (trigger, _) = rt.presented("composer-model").unwrap();
+        assert!(menu[1] + menu[3] <= trigger[1]);
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(rt.state.model_menu.is_none());
     }
 }

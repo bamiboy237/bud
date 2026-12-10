@@ -1,25 +1,33 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use rune::{El, ScrollSpec, Span, TextEdit, auto_grow, col, el, row, text_input};
+use rune::{
+    El, GrowthSpec, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input, tok::motion,
+};
 use serde_json::{Value, json};
 
 use crate::{
-    state::{Page, State, items, string},
+    state::{Activity, ModelMenu, Page, State, items, string},
     theme::{
-        BODY, LABEL, MARKDOWN_WEIGHT, META, ROW_TITLE, Theme, button, card, content, dot, icon,
-        input, label, paragraph, space,
+        BODY, CHEVRON, LABEL, MARKDOWN_WEIGHT, META, ROW_TITLE, Theme, action, button, card,
+        content, dot, hairline, icon, inline, input, label, paragraph, space,
     },
 };
 
+const TOOL: &str = "M4 5h12v10H4z M6.8 8l2 2-2 2 M10.5 12h2.7";
 const SEND: &str = "M10 15V5 M5.5 9.5 10 5l4.5 4.5";
 
 pub fn view(s: &State, t: Theme) -> El {
-    let mut timeline = content(592.0).pt(32.0).pb(22.0).gap(22.0);
+    let mut timeline = content(592.0).pt(32.0).pb(20.0).gap(17.0);
+    let mut activities = s.activities.iter().peekable();
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
         let key = format!(
             "turn-{}",
             turn.seq
                 .map_or_else(|| format!("local-{index}"), |seq| seq.to_string())
         );
+        while let Some(call) = activities.next_if(|call| turn.seq.is_some_and(|seq| call.seq < seq))
+        {
+            timeline = timeline.child(activity(s, call, t));
+        }
         timeline = timeline.child(if turn.role == "user" {
             row().key(key).w_full().justify_end().child(
                 label(&turn.text, BODY, t.prose)
@@ -33,28 +41,24 @@ pub fn view(s: &State, t: Theme) -> El {
             )
         } else {
             col()
+                .child(markdown(s, &key, &turn.text, t))
                 .key(key)
                 .w_full()
-                .gap(5.0)
-                .child(label("Bud", LABEL, t.secondary))
-                .child(markdown(&turn.text, t))
         });
     }
+    timeline = timeline.children(activities.map(|call| activity(s, call, t)));
     if !s.stream.is_empty() {
         timeline = timeline.child(
-            col()
-                .key("live-reply")
-                .w_full()
-                .gap(5.0)
-                .child(label("Bud", LABEL, t.secondary))
-                .child(markdown(
-                    &s.stream
-                        .iter()
-                        .map(|(_, text)| text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n"),
-                    t,
-                )),
+            col().key("live-reply").w_full().gap(5.0).child(markdown(
+                s,
+                "live",
+                &s.stream
+                    .iter()
+                    .map(|(_, text)| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+                t,
+            )),
         );
     }
     for card in &s.snapshot.pending_approvals {
@@ -101,6 +105,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 .child(label("Working…", META, t.secondary)),
         );
     } else if s.snapshot.transcript.is_empty()
+        && s.activities.is_empty()
         && s.snapshot.pending_approvals.is_empty()
         && s.snapshot.pending_setup.is_empty()
     {
@@ -133,7 +138,7 @@ pub fn view(s: &State, t: Theme) -> El {
 pub fn composer(s: &State, t: Theme) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
-    let enabled = !s.sending && !s.draft.text.trim().is_empty();
+    let enabled = !s.sending && !s.busy && !s.draft.text.trim().is_empty();
     let hint = if active {
         "Send a follow-up"
     } else {
@@ -143,36 +148,40 @@ pub fn composer(s: &State, t: Theme) -> El {
         .key("draft")
         .label(hint)
         .w_full()
-        .min_h(21.0)
+        .min_h(23.0)
         .color(t.prose)
         .placeholder(hint, t.muted)
         .caret(t.ink, t.accent.alpha(0.22))
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| s.send_message());
-    let send = el()
+    let send = action("Send", t)
         .key("send")
-        .role("button")
-        .label("Send")
         .help("Send")
-        .focusable(true)
-        .focus_ring(1.0, 2.0, t.accent)
         .disabled(!enabled)
         .size(28.0, 28.0)
         .shrink_by(0.0)
-        .radius(14.0)
+        .radius(8.0)
         .center()
-        .fill(if enabled { t.fill } else { t.strong_rule })
-        .border(1.0, t.strong_rule)
-        .child(icon(SEND, if enabled { t.ink } else { t.secondary }))
+        .fill(if enabled { t.ink } else { t.strong_rule })
+        .hover_fill(t.ink.alpha(0.87))
+        .press_fill(t.ink.alpha(0.76))
+        .press_scale(0.93)
+        .child(icon(SEND, if enabled { t.inverted } else { t.secondary }))
         .on_press(State::send_message);
     let mut dock = content(592.0).key("composer-dock").pb(16.0).gap(8.0);
     if let Some(error) = &s.stream_error {
         dock = dock.child(label(format!("{error} Reconnecting…"), META, t.secondary).wrap());
     }
+    let mut footer = row()
+        .w_full()
+        .gap(5.0)
+        .items_center()
+        .px(4.0)
+        .child(crate::settings::model_trigger(s, ModelMenu::Composer, t))
+        .child(space());
     if s.page == Page::Chat && (active || paused || !s.snapshot.queued_messages.is_empty()) {
-        let queue = &s.snapshot.queued_messages;
-        for item in queue {
+        for item in &s.snapshot.queued_messages {
             dock = dock.child(
                 label(
                     format!("Queued · {}", string(item, "text")),
@@ -184,62 +193,132 @@ pub fn composer(s: &State, t: Theme) -> El {
                 .wrap(),
             );
         }
-        let mut bar = row()
-            .key("queue-controls")
-            .items_center()
-            .gap(8.0)
-            .child(label(
-                if paused {
-                    "Queue paused"
+        footer = footer.child(
+            inline(if paused { "Resume" } else { "Pause" }, t)
+                .help(if paused {
+                    "Resume queued messages"
                 } else {
-                    "Bud is working"
-                },
-                META,
-                t.secondary,
-            ))
-            .child(space())
-            .child(
-                button(if paused { "Resume" } else { "Pause" }, t, false)
-                    .help(if paused {
-                        "Resume queued messages"
-                    } else {
-                        "Pause queued messages"
-                    })
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| {
-                        s.session_action(
-                            if paused {
-                                "queue/resume"
-                            } else {
-                                "queue/pause"
-                            },
-                            None,
-                        )
-                    }),
-            );
+                    "Pause queued messages"
+                })
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| {
+                    s.session_action(
+                        if paused {
+                            "queue/resume"
+                        } else {
+                            "queue/pause"
+                        },
+                        None,
+                    );
+                }),
+        );
         if active {
-            bar = bar.child(
-                button("Stop", t, false)
+            footer = footer.child(
+                inline("Stop", t)
                     .disabled(s.busy)
                     .on_press(|s: &mut State| s.session_action("stop", None)),
             );
         }
-        dock = dock.child(bar);
     }
     dock.child(
-        row()
+        col()
             .key("composer")
             .w_full()
-            .items_center()
             .gap(10.0)
-            .px(13.0)
-            .py(10.0)
+            .px(6.0)
+            .pt(11.0)
+            .pb(7.0)
             .radius(12.0)
             .fill(t.composer)
             .border(1.0, t.composer_border)
-            .child(auto_grow(field, 1, 5).grow(1.0).min_w(0.0))
-            .child(send),
+            .focus_within_ring(1.0, 0.0, t.accent)
+            .child(auto_grow(field, 1, 5).min_w(0.0).px(7.0))
+            .child(footer.child(send)),
     )
+}
+
+fn activity(s: &State, call: &Activity, t: Theme) -> El {
+    let seq = call.seq;
+    let open = s.disclosed.contains(&seq);
+    let title = call.title.replace('_', " ");
+    let summary = match call.result.as_ref().map(|(outcome, _)| outcome.as_str()) {
+        Some("success") => "Completed",
+        Some("failed") => "Failed",
+        Some("denied") => "Denied",
+        Some("retried") => "Retried",
+        Some(_) => "Returned",
+        None => "Requested",
+    };
+    let trigger = action(&title, t)
+        .key("activity-trigger")
+        .w_full()
+        .h(29.0)
+        .gap(8.0)
+        .px(8.0)
+        .a11y_selected(open)
+        .label(format!(
+            "{title}, {summary}, {}",
+            if open { "expanded" } else { "collapsed" }
+        ))
+        .child(icon(TOOL, t.rail_icon))
+        .child(label(title, LABEL, t.row_ink).truncate_fade())
+        .child(label(summary, META, t.muted))
+        .child(space())
+        .child(
+            icon(CHEVRON, t.muted)
+                .key("disclosure")
+                .size(12.0, 12.0)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(motion::SNAPPY),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if !s.disclosed.remove(&seq) {
+                s.disclosed.insert(seq);
+            }
+            tx.animated();
+        });
+    let mut row = col()
+        .key(format!("activity-{seq}"))
+        .w_full()
+        .gap(4.0)
+        .growth(GrowthSpec {
+            spring: motion::SNAPPY,
+            ..Default::default()
+        })
+        .child(trigger);
+    if open {
+        let mut details = col()
+            .key("activity-details")
+            .w_full()
+            .gap(7.0)
+            .padding(9.0)
+            .ml(8.0)
+            .radius(6.0)
+            .fill(t.well)
+            .border(1.0, t.rule);
+        if !call.args.is_null() {
+            details = details.child(
+                label(
+                    serde_json::to_string_pretty(&call.args).unwrap_or_default(),
+                    META.mono(),
+                    t.prose,
+                )
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
+            );
+        }
+        if let Some((_, result)) = &call.result {
+            details = details.child(
+                label(result, META.mono(), t.secondary)
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+        row = row.child(details);
+    }
+    row
 }
 
 fn approval(s: &State, approval: &Value, t: Theme) -> El {
@@ -252,7 +331,13 @@ fn approval(s: &State, approval: &Value, t: Theme) -> El {
         .padding(12.0);
     if tool == "ask_user" {
         return card
-            .child(label("Question", LABEL, t.ink))
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(dot(t.accent, 6.0))
+                    .child(label("Question", LABEL, t.ink)),
+            )
             .child(question(s, approval, t));
     }
 
@@ -331,7 +416,13 @@ fn question(s: &State, approval: &Value, t: Theme) -> El {
         &legacy
     };
 
-    let mut body = col().w_full().gap(10.0);
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .padding(9.0)
+        .radius(8.0)
+        .fill(t.well)
+        .border(1.0, t.rule);
     let mut answers = Vec::new();
     let mut complete = true;
     for (index, question) in questions.iter().enumerate() {
@@ -378,7 +469,7 @@ fn question(s: &State, approval: &Value, t: Theme) -> El {
         })))
 }
 
-fn markdown(source: &str, t: Theme) -> El {
+fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
     let mut block = String::new();
     let mut spans = Vec::new();
     let mut blocks = Vec::new();
@@ -412,25 +503,8 @@ fn markdown(source: &str, t: Theme) -> El {
             }
             Event::End(TagEnd::CodeBlock) => {
                 let language = code.take().unwrap_or_default();
-                let mut panel = col()
-                    .w_full()
-                    .gap(6.0)
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(t.rail)
-                    .border(1.0, t.rule);
-                if !language.is_empty() {
-                    panel = panel.child(label(language, META.mono(), t.secondary));
-                }
-                blocks.push(
-                    panel.child(
-                        label(block.trim_end(), META.mono().lh(18.0), t.ink)
-                            .w_full()
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
-                );
-                block.clear();
+                let id = format!("code-{key}-{}", blocks.len());
+                blocks.push(code_block(s, id, &language, std::mem::take(&mut block), t));
             }
             Event::Start(Tag::Heading { .. }) => heading = true,
             Event::End(TagEnd::Heading(_)) => {
@@ -489,20 +563,173 @@ fn markdown(source: &str, t: Theme) -> El {
     col().w_full().gap(7.0).children(blocks)
 }
 
+fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -> El {
+    let lang = language.split_whitespace().next().unwrap_or("Text");
+    let copied = s.copied_block.as_ref() == Some(&id);
+    let code = source.trim_end_matches('\n');
+    let body = label(code, META.mono().lh(18.0), t.prose)
+        .w_full()
+        .wrap_anywhere()
+        .spans(highlight(code, lang, t))
+        .selectable(true)
+        .px(12.0)
+        .py(8.0);
+    col()
+        .key(id.clone())
+        .w_full()
+        .radius(8.0)
+        .fill(t.code)
+        .border(1.0, t.code_border)
+        .child(
+            row()
+                .items_center()
+                .w_full()
+                .pl(12.0)
+                .pr(5.0)
+                .h(29.0)
+                .child(label(lang, META.mono(), t.muted))
+                .child(space())
+                .child(
+                    inline(if copied { "Copied" } else { "Copy" }, t)
+                        .key("copy")
+                        .h(23.0)
+                        .on_press(move |_: &mut State, tx: &mut Tx| {
+                            let id = id.clone();
+                            tx.copy_then(source.clone(), move |s: &mut State, result, _| {
+                                s.copied_block = result.is_ok().then_some(id);
+                            });
+                        }),
+                ),
+        )
+        .child(hairline(t))
+        .child(body)
+}
+
+fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
+    let hash_comments = matches!(
+        language,
+        "py" | "python" | "sh" | "bash" | "ruby" | "rb" | "yaml" | "toml"
+    );
+    let slash_comments = matches!(
+        language,
+        "rs" | "rust"
+            | "js"
+            | "javascript"
+            | "ts"
+            | "typescript"
+            | "c"
+            | "cpp"
+            | "java"
+            | "go"
+            | "swift"
+    );
+    let mut chars = source.char_indices().peekable();
+    let mut spans = Vec::new();
+    while let Some((start, ch)) = chars.next() {
+        let color =
+            if (slash_comments && ch == '/' && chars.peek().is_some_and(|(_, ch)| *ch == '/'))
+                || (hash_comments && ch == '#')
+            {
+                while chars.next_if(|(_, ch)| *ch != '\n').is_some() {}
+                t.muted
+            } else if matches!(ch, '"' | '\'' | '`') {
+                while let Some((_, next)) = chars.next_if(|(_, next)| *next != '\n') {
+                    if next == ch {
+                        break;
+                    }
+                    if next == '\\' {
+                        chars.next_if(|(_, next)| *next != '\n');
+                    }
+                }
+                t.syntax_string
+            } else if ch.is_alphanumeric() || ch == '_' {
+                while chars
+                    .next_if(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+                    .is_some()
+                {}
+                let end = chars.peek().map_or(source.len(), |(offset, _)| *offset);
+                let word = &source[start..end];
+                if ch.is_ascii_digit()
+                    || matches!(
+                        word,
+                        "true"
+                            | "false"
+                            | "null"
+                            | "None"
+                            | "True"
+                            | "False"
+                            | "int"
+                            | "str"
+                            | "bool"
+                            | "String"
+                            | "u32"
+                            | "usize"
+                            | "f64"
+                    )
+                {
+                    t.syntax_literal
+                } else if matches!(
+                    word,
+                    "as" | "async"
+                        | "await"
+                        | "class"
+                        | "const"
+                        | "def"
+                        | "else"
+                        | "enum"
+                        | "export"
+                        | "fn"
+                        | "for"
+                        | "from"
+                        | "func"
+                        | "function"
+                        | "if"
+                        | "impl"
+                        | "import"
+                        | "in"
+                        | "let"
+                        | "match"
+                        | "mut"
+                        | "pub"
+                        | "return"
+                        | "struct"
+                        | "use"
+                        | "var"
+                        | "while"
+                        | "with"
+                ) {
+                    t.syntax_keyword
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+        let end = chars.peek().map_or(source.len(), |(offset, _)| *offset);
+        spans.push(Span::new(start, end).color(color));
+    }
+    spans
+}
+
 pub fn preview(s: &mut State) {
     crate::home::preview(s);
     s.page = Page::Chat;
     s.snapshot = serde_json::from_value(json!({
         "last_seq": 8, "run_active": false, "queue_paused": false, "queued_messages": [],
         "transcript": [
-            {"role": "user", "seq": 2, "text": "When does Priya need the Northwind milestone list?"},
-            {"role": "assistant", "seq": 3, "text": "Priya asked for a short update by **Friday afternoon** so she can set the agenda for next week’s sync."},
-            {"role": "user", "seq": 6, "text": "Draft a reply with the revised handoff date."},
-            {"role": "assistant", "seq": 8, "text": "I drafted a reply for your review."}
+            {"role": "user", "seq": 2, "text": "Confirm the Northwind handoff date and draft a reply to Priya."},
+            {"role": "assistant", "seq": 8, "text": "The handoff is **Friday, December 11**, per `northwind.toml`.\n\n```toml\n[handoff]\ndate = \"2026-12-11\"\nmilestones = 4  # Includes final review\n```"}
         ],
         "pending_approvals": [{"approval_id": "preview", "tool": "send_email", "args": {},
             "preview": {"subject": "Northwind milestone check-in", "messages":[{"to":["Priya Nair"]}],
                 "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday. I’ll send the milestone list ahead of our sync."}}]
     })).expect("valid chat scene");
+    s.activities.push(Activity {
+        seq: 4,
+        id: "read-config".into(),
+        title: "Read project file".into(),
+        args: json!({"path": "northwind.toml"}),
+        result: Some(("success".into(), "Read northwind.toml".into())),
+    });
     s.draft = TextEdit::default();
 }

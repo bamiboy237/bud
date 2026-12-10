@@ -1,12 +1,12 @@
 use reqwest::Method;
-use rune::{Color, Cursor, El, col, el, row};
+use rune::{Align, Color, El, ScrollSpec, Side, col, el, row, tok::motion};
 use serde_json::{Value, json};
 
 use crate::{
-    state::{Page, State, Tab, items, string},
+    state::{ModelMenu, Page, State, Tab, items, string},
     theme::{
-        BODY, LABEL, META, ROW_TITLE, TITLE, Theme, button, card, content, control, dot, hairline,
-        input, label, paragraph, space,
+        BODY, CHECK, CHEVRON, LABEL, META, ROW_TITLE, TITLE, Theme, action, button, card, content,
+        dot, floating, hairline, icon, inline, input, label, paragraph, toggle,
     },
 };
 
@@ -17,12 +17,11 @@ const TABS: [(Tab, &str); 5] = [
     (Tab::Memory, "Memory"),
     (Tab::Computers, "Computers"),
 ];
-const CHEVRON: &str = "M5 8l5 5 5-5";
 
 pub fn view(s: &State, t: Theme) -> El {
     let tabs = row()
         .key("settings-tabs")
-        .gap(22.0)
+        .gap(6.0)
         .w_full()
         .children(TABS.map(|(tab, name)| {
             let active = tab == s.tab;
@@ -32,20 +31,28 @@ pub fn view(s: &State, t: Theme) -> El {
                 .label(name)
                 .a11y_selected(active)
                 .focusable(true)
-                .focus_ring(1.0, 2.0, t.accent)
-                .cursor(Cursor::Pointer)
-                .gap(9.0)
-                .child(label(
-                    name,
-                    LABEL,
-                    if active { t.secondary } else { t.muted },
-                ))
-                .child(
-                    el().w_full()
-                        .h(1.0)
-                        .fill(if active { t.ink } else { Color::TRANSPARENT }),
-                )
+                .focus_ring(1.0, 0.0, t.accent)
+                .cursor(rune::Cursor::Pointer)
+                .radius(4.0)
+                .hover_fill(t.fill)
+                .press_fill(t.hover)
+                .motion(motion::SNAPPY)
                 .on_press(move |s: &mut State| s.select_tab(tab))
+                .child(
+                    label(name, LABEL, if active { t.ink } else { t.secondary })
+                        .px(9.0)
+                        .py(7.0),
+                )
+                .child(if active {
+                    el().key("indicator")
+                        .matched("settings-indicator")
+                        .matched_motion(motion::SNAPPY)
+                        .w_full()
+                        .h(1.0)
+                        .fill(t.ink)
+                } else {
+                    el().h(1.0)
+                })
         }));
     let pane = match s.tab {
         Tab::General => general(s, t).key("general-tab"),
@@ -56,7 +63,7 @@ pub fn view(s: &State, t: Theme) -> El {
     };
     crate::scroll(
         content(592.0)
-            .pt(36.0)
+            .pt(35.0)
             .gap(18.0)
             .child(label("Settings", TITLE, t.ink))
             .child(col().child(tabs).child(hairline(t)))
@@ -95,13 +102,13 @@ fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
     group
 }
 
-fn patch(s: &mut State, patch: Value) {
+pub fn patch(s: &mut State, patch: Value) {
     s.mutate(
         Method::PATCH,
         "settings",
         Some(patch),
         Some("settings"),
-        |_, _, _| {},
+        |_, _, tx| tx.animated(),
     );
 }
 
@@ -109,14 +116,6 @@ fn general(s: &State, t: Theme) -> El {
     let doc = s.doc("settings");
     let name = string(doc, "owner_name");
     let name_hint = if name.is_empty() { "Your name" } else { name };
-    let model = if let Some(model) = doc["default_model"].as_str() {
-        model
-    } else {
-        s.doc("onboarding")["active_model"]
-            .as_str()
-            .unwrap_or("Automatic")
-    };
-
     let save_name = |s: &mut State| {
         let Some(edit) = s.fields.get("owner-name") else {
             return;
@@ -143,161 +142,192 @@ fn general(s: &State, t: Theme) -> El {
                 .on_submit(move |s: &mut State, _| save_name(s)),
         )
         .child(
-            button("Save", t, false)
+            inline("Save", t)
                 .disabled(s.busy || !s.fields.contains_key("owner-name"))
                 .on_press(save_name),
         );
-    let mode_control = row()
-        .h(30.0)
-        .padding(2.0)
-        .gap(2.0)
-        .radius(7.0)
-        .fill(t.fill)
-        .border(1.0, t.strong_rule)
-        .children(
-            [("Auto", "auto"), ("Strict", "strict")].map(|(name, mode)| {
-                let active = doc["approval_mode"] == mode;
-                button(name, t, active)
-                    .h(26.0)
-                    .radius(5.0)
-                    .border(0.0, Color::TRANSPARENT)
-                    .fill(if active { t.ink } else { Color::TRANSPARENT })
-                    .a11y_selected(active)
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| patch(s, json!({"approval_mode": mode})))
-            }),
-        );
-    let mut rows = vec![
-        pair(
-            "Owner name",
-            "The name Bud uses when it greets you.",
-            name_control,
+    let strict = doc["approval_mode"] == "strict";
+    col()
+        .w_full()
+        .gap(14.0)
+        .child(group([pair("Owner name", "", name_control, t)], t))
+        .child(group(
+            [
+                pair(
+                    "Default model",
+                    "",
+                    model_trigger(s, ModelMenu::Settings, t),
+                    t,
+                ),
+                pair(
+                    "Strict approvals",
+                    "Ask before actions that would otherwise run automatically.",
+                    toggle("Strict approvals", strict, t)
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| {
+                            patch(
+                                s,
+                                json!({"approval_mode": if strict {"auto"} else {"strict"}}),
+                            )
+                        }),
+                    t,
+                ),
+                pair(
+                    "Model access",
+                    "",
+                    inline("Manage", t).on_press(|s: &mut State| {
+                        s.onboarding_open = true;
+                        s.load("onboarding");
+                    }),
+                    t,
+                ),
+            ],
             t,
-        ),
-        pair(
-            "Approval mode",
-            "Choose how Bud asks before it takes action.",
-            mode_control,
-            t,
-        ),
-        pair(
-            "Default model",
-            "",
-            control(model, t, false, Some(CHEVRON))
-                .on_press(|s: &mut State| s.model_open = !s.model_open),
-            t,
-        ),
-    ];
-    if s.model_open {
-        let mut choices = col().w_full().px(16.0).py(8.0).gap(4.0).child(model_option(
-            s,
-            t,
-            "Automatic",
-            "",
-            true,
-        ));
-        choices = choices.children(items(s.doc("models")).iter().map(|model| {
-            let id = string(model, "id");
-            model_option(s, t, id, id, model["configured"] == true)
-        }));
-        rows.push(choices);
-    }
-    rows.push(pair(
-        "Model access",
-        "Manage ChatGPT sign-in and provider keys.",
-        button("Manage", t, false).on_press(|s: &mut State| {
-            s.onboarding_open = true;
-            s.load("onboarding");
-        }),
-        t,
-    ));
-    group(rows, t)
+        ))
 }
 
-fn model_option(s: &State, t: Theme, title: &str, id: &str, configured: bool) -> El {
-    let id = id.to_owned();
-    row()
-        .key(title.to_owned())
-        .w_full()
-        .gap(10.0)
-        .items_center()
-        .px(9.0)
-        .h(31.0)
-        .radius(5.0)
-        .role("button")
-        .label(title.to_owned())
-        .focusable(true)
-        .focus_ring(1.0, 0.0, t.accent)
-        .hover_fill(t.hover)
-        .disabled(s.busy || !configured)
-        .child(label(title, LABEL, t.ink))
-        .child(space())
-        .child(label(
-            if configured { "" } else { "Set up provider" },
-            META,
-            t.secondary,
-        ))
+pub fn model_trigger(s: &State, menu: ModelMenu, t: Theme) -> El {
+    inline(s.model(menu), t)
+        .key(menu.key())
+        .max_w(230.0)
+        .label(format!("Model, {}", s.model(menu)))
+        .a11y_selected(s.model_menu == Some(menu))
+        .disabled(s.busy)
+        .child(icon(CHEVRON, t.muted).size(12.0, 12.0))
         .on_press(move |s: &mut State| {
-            let model = (!id.is_empty()).then_some(&id);
-            s.mutate(
-                Method::PATCH,
-                "settings",
-                Some(json!({"default_model":model})),
-                Some("settings"),
-                |s, _, _| s.model_open = false,
-            );
+            s.model_menu = (s.model_menu != Some(menu)).then_some(menu);
+            if s.model_menu.is_some() {
+                s.load("models");
+            }
         })
+}
+
+pub fn model_popover(s: &State, menu: ModelMenu, t: Theme) -> El {
+    let option = |title: &str, id: &str, enabled: bool| {
+        let id = id.to_owned();
+        let active = title == s.model(menu);
+        action(title, t)
+            .h(30.0)
+            .w_full()
+            .px(9.0)
+            .a11y_selected(active)
+            .disabled(!enabled)
+            .child(label(title, LABEL, t.row_ink).grow(1.0).truncate_fade())
+            .child(if active { icon(CHECK, t.accent) } else { el() })
+            .on_press(move |s: &mut State| s.select_model(menu, id.clone()))
+    };
+    let mut list = col().gap(2.0);
+    if menu == ModelMenu::Settings {
+        list = list.child(option("Auto", "", true));
+    }
+    let models = items(s.doc("models"));
+    for model in models {
+        let id = string(model, "id");
+        list = list.child(option(id, id, model["configured"] == true));
+    }
+    if models.is_empty() {
+        list = list.child(
+            label(
+                if s.doc("models").is_null() {
+                    "Loading models…"
+                } else {
+                    "No models available"
+                },
+                META,
+                t.secondary,
+            )
+            .px(9.0)
+            .py(7.0),
+        );
+    }
+    let (side, align) = match menu {
+        ModelMenu::Settings => (Side::Bottom, Align::End),
+        ModelMenu::Composer => (Side::Top, Align::Start),
+    };
+    floating(t)
+        .key("model-popover")
+        .w(224.0)
+        .padding(5.0)
+        .anchored(menu.key(), side, align, 6.0)
+        .role("dialog")
+        .modal(true, |s: &mut State| s.model_menu = None)
+        .focus_return(menu.key())
+        .child(col().max_h(254.0).scroll(ScrollSpec::default()).child(list))
 }
 
 fn appearance(s: &State, t: Theme) -> El {
     let current = &s.doc("settings")["appearance"];
+    let theme = current["theme"].as_str().unwrap_or("stone");
+    let mode = current["mode"].as_str().unwrap_or("dark");
+    let system_dark = t.canvas.luminance() < 0.5;
+    let preview = |name: &str, key: &str, value: &'static str, swatch: El, active| {
+        let key = key.to_owned();
+        action(name, t)
+            .a11y_selected(active)
+            .disabled(s.busy)
+            .radius(8.0)
+            .fill(t.canvas)
+            .border(
+                1.0,
+                if active {
+                    t.secondary.alpha(0.65)
+                } else {
+                    t.rule
+                },
+            )
+            .press_scale(0.98)
+            .child(
+                col()
+                    .w(102.0)
+                    .padding(7.0)
+                    .gap(5.0)
+                    .items_center()
+                    .child(swatch)
+                    .child(label(name, META, if active { t.ink } else { t.secondary })),
+            )
+            .child(if active {
+                el().size(15.0, 15.0)
+                    .absolute(92.0, -4.0)
+                    .radius(8.0)
+                    .fill(t.accent)
+                    .center()
+                    .child(icon(CHECK, Color::WHITE).size(11.0, 11.0))
+            } else {
+                el().absolute(0.0, 0.0)
+            })
+            .on_press(move |s: &mut State| patch(s, json!({"appearance": {(&key): value}})))
+    };
+    let sample = |theme, mode| {
+        miniature(Theme::new(
+            &json!({"theme": theme, "mode": mode}),
+            system_dark,
+        ))
+    };
     let themes = row().gap(9.0).children(
         [("Stone", "stone"), ("Studio", "studio"), ("Paper", "paper")].map(|(name, preset)| {
-            let swatch = Theme::new(
-                &json!({"theme":preset,"mode":current["mode"]}),
-                t.canvas.luminance() < 0.5,
-            );
-            let active = current["theme"] == preset;
-            col()
-                .key(name)
-                .role("button")
-                .label(name)
-                .a11y_selected(active)
-                .focusable(true)
-                .focus_ring(1.0, 2.0, t.accent)
-                .cursor(Cursor::Pointer)
-                .disabled(s.busy)
-                .gap(6.0)
-                .padding(6.0)
-                .radius(7.0)
-                .border(1.0, if active { t.accent } else { t.rule })
-                .hover_fill(t.hover)
-                .child(
-                    row()
-                        .size(62.0, 30.0)
-                        .clip_rounded(3.0)
-                        .fill(swatch.canvas)
-                        .border(1.0, t.rule)
-                        .child(el().w(14.0).h_full().fill(swatch.rail))
-                        .child(
-                            el().size(28.0, 12.0)
-                                .ml(7.0)
-                                .mt(8.0)
-                                .radius(3.0)
-                                .fill(swatch.card)
-                                .border(1.0, swatch.rule),
-                        ),
-                )
-                .child(label(name, META, t.ink))
-                .on_press(move |s: &mut State| patch(s, json!({"appearance":{"theme":preset}})))
+            preview(name, "theme", preset, sample(preset, mode), theme == preset)
         }),
     );
-    let modes = row().gap(4.0).children(
-        [("Light", "light"), ("Dark", "dark"), ("System", "system")].map(|(name, mode)| {
-            button(name, t, current["mode"] == mode)
-                .a11y_selected(current["mode"] == mode)
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| patch(s, json!({"appearance":{"mode":mode}})))
+    let modes = row().gap(9.0).children(
+        [("System", "system"), ("Light", "light"), ("Dark", "dark")].map(|(name, value)| {
+            let window = if value == "system" {
+                row()
+                    .size(88.0, 43.0)
+                    .clip_rounded(4.0)
+                    .child(
+                        el().size(44.0, 43.0)
+                            .clip_rounded(0.0)
+                            .child(sample(theme, "light").absolute(0.0, 0.0)),
+                    )
+                    .child(
+                        el().size(44.0, 43.0)
+                            .clip_rounded(0.0)
+                            .child(sample(theme, "dark").absolute(-44.0, 0.0)),
+                    )
+            } else {
+                sample(theme, value)
+            };
+            preview(name, "mode", value, window, mode == value)
         }),
     );
     group(
@@ -307,6 +337,56 @@ fn appearance(s: &State, t: Theme) -> El {
         ],
         t,
     )
+}
+
+fn miniature(t: Theme) -> El {
+    row()
+        .size(88.0, 43.0)
+        .shrink_by(0.0)
+        .clip_rounded(4.0)
+        .fill(t.rail)
+        .border(1.0, t.card_border)
+        .child(
+            col()
+                .w(13.0)
+                .h_full()
+                .gap(4.0)
+                .pt(6.0)
+                .items_center()
+                .children(
+                    [t.accent.alpha(0.82), t.rail_icon, t.rail_icon].map(|color| dot(color, 3.0)),
+                ),
+        )
+        .child(
+            col()
+                .my(2.0)
+                .mr(2.0)
+                .grow(1.0)
+                .px(7.0)
+                .py(5.0)
+                .fill(t.canvas)
+                .radius(3.0)
+                .gap(3.0)
+                .child(
+                    el().size(24.0, 2.0)
+                        .radius(1.0)
+                        .fill(t.secondary.alpha(0.5)),
+                )
+                .child(
+                    el().w_full()
+                        .h(9.0)
+                        .radius(2.0)
+                        .border(1.0, t.card_border)
+                        .fill(t.card),
+                )
+                .child(
+                    el().w_full()
+                        .h(5.0)
+                        .radius(2.0)
+                        .fill(t.composer)
+                        .border(1.0, t.composer_border),
+                ),
+        )
 }
 
 fn integrations(s: &State, t: Theme) -> El {
@@ -480,8 +560,14 @@ pub fn preview(s: &mut State) {
     s.docs.insert(
         "settings",
         json!({
-            "owner_name":"King","approval_mode":"auto","default_model":"gpt-6-luna",
+            "owner_name":"King","approval_mode":"strict","default_model":"gpt-6-luna",
             "appearance":{"theme":"stone","mode":"dark"}
         }),
     );
+}
+
+pub fn preview_appearance(s: &mut State) {
+    preview(s);
+    s.tab = Tab::Appearance;
+    s.docs.get_mut("settings").expect("sample settings")["appearance"]["mode"] = json!("system");
 }

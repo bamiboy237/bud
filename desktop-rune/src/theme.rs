@@ -1,5 +1,7 @@
 use rune::tok::{TextStyle, motion};
-use rune::{Color, Cursor, El, LineCap, Shape, TextEdit, col, el, row, text, text_input};
+use rune::{
+    Color, Cursor, El, LineCap, Shape, TextEdit, Transition, col, el, row, text, text_input,
+};
 
 use crate::state::{State, string};
 
@@ -9,7 +11,9 @@ pub const ROW_TITLE: TextStyle = TextStyle::new(13.5, 500.0).lh(19.0);
 pub const META: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
 pub const TITLE: TextStyle = TextStyle::new(19.0, 500.0).lh(26.0);
 pub const HERO: TextStyle = TextStyle::new(25.0, 500.0).tracking(-0.5).lh(32.0);
-pub const MARKDOWN_WEIGHT: f32 = 550.0;
+pub const MARKDOWN_WEIGHT: f32 = 500.0;
+pub const CHEVRON: &str = "M5 8l5 5 5-5";
+pub const CHECK: &str = "M4 10l4 4 8-8";
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -22,6 +26,13 @@ pub struct Theme {
     pub composer: Color,
     pub composer_border: Color,
     pub well: Color,
+    pub code: Color,
+    pub code_border: Color,
+    pub floating: Color,
+    pub switch_off: Color,
+    pub syntax_keyword: Color,
+    pub syntax_string: Color,
+    pub syntax_literal: Color,
     pub ink: Color,
     pub row_ink: Color,
     pub prose: Color,
@@ -73,9 +84,16 @@ impl Theme {
             rail_icon: pick(0x62626B, 0x8A8A92),
             card,
             card_border: pick(0xDFDFE4, 0x26262A),
-            composer: pick(0xFFFFFF, 0x1B1B1F),
-            composer_border: pick(0xD8D8DE, 0x2B2B31),
-            well: pick(0xF5F5F7, 0x131315),
+            composer: pick(0xFFFFFF, 0x1A1A1E),
+            composer_border: pick(0xD8D8DE, 0x2A2A30),
+            well: pick(0xF5F5F7, 0x111114),
+            code: pick(0xF2F2F5, 0x101012),
+            code_border: pick(0xDFDFE4, 0x232327),
+            floating: pick(0xFFFFFF, 0x18181B),
+            switch_off: pick(0x767680, 0x2C2C32),
+            syntax_keyword: pick(0x405C99, 0xA4B6EB),
+            syntax_string: pick(0x456953, 0xAAC3B0),
+            syntax_literal: pick(0x775E39, 0xD0B891),
             ink: pick(0x202024, 0xF2F2F5),
             row_ink: pick(0x252529, 0xECECF0),
             prose: pick(0x333339, 0xE2E2E6),
@@ -123,39 +141,78 @@ pub fn content(width: f32) -> El {
 }
 
 pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
-    control(title, t, primary, None)
-}
-
-pub fn control(
-    title: impl Into<String>,
-    t: Theme,
-    primary: bool,
-    trailing_icon: Option<&str>,
-) -> El {
     let title = title.into();
-    let color = if primary { t.inverted } else { t.row_ink };
-    let mut contents = row()
-        .items_center()
-        .gap(5.0)
-        .child(label(&title, LABEL, color));
-    if let Some(path) = trailing_icon {
-        contents = contents.child(icon(path, t.rail_icon).size(12.0, 12.0));
-    }
-    el().key(title.clone())
-        .role("button")
-        .label(title)
-        .focusable(true)
-        .cursor(Cursor::Pointer)
+    let fill = if primary { t.ink } else { t.fill };
+    action(&title, t)
+        .center()
         .h(30.0)
         .min_w(44.0)
         .px(11.0)
-        .center()
-        .radius(6.0)
-        .fill(if primary { t.ink } else { t.fill })
+        .fill(fill)
         .border(1.0, if primary { t.ink } else { t.strong_rule })
-        .hover_fill(if primary { t.ink.alpha(0.87) } else { t.hover })
-        .focus_ring(1.0, 2.0, t.accent)
-        .child(contents)
+        .hover_fill(if primary { fill.alpha(0.91) } else { t.hover })
+        .press_fill(if primary {
+            fill.alpha(0.80)
+        } else {
+            t.strong_rule
+        })
+        .child(label(
+            title,
+            LABEL,
+            if primary { t.inverted } else { t.row_ink },
+        ))
+}
+
+pub fn action(title: &str, t: Theme) -> El {
+    row()
+        .key(title.to_owned())
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .radius(6.0)
+        .items_center()
+        .hover_fill(t.fill)
+        .press_fill(t.hover)
+        .focus_ring(1.0, 1.0, t.accent)
+        .motion(motion::SNAPPY)
+}
+
+pub fn inline(title: &str, t: Theme) -> El {
+    action(title, t)
+        .h(28.0)
+        .px(8.0)
+        .gap(5.0)
+        .child(label(title, LABEL, t.row_ink).min_w(0.0).truncate_fade())
+}
+
+pub fn toggle(title: &str, on: bool, t: Theme) -> El {
+    action(title, t)
+        .role("switch")
+        .label(format!("{title}, {}", if on { "on" } else { "off" }))
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(if on { t.accent } else { t.switch_off })
+        .border(1.0, if on { t.accent } else { t.strong_rule })
+        .hover_fill(if on { t.accent.alpha(0.87) } else { t.hover })
+        .press_scale(0.94)
+        .child(
+            dot(Color::WHITE, 14.0)
+                .key("thumb")
+                .absolute(if on { 18.0 } else { 2.0 }, 3.0)
+                .animate_layout()
+                .motion(motion::SNAPPY),
+        )
+}
+
+pub fn floating(t: Theme) -> El {
+    col()
+        .fill(t.floating)
+        .border(1.0, t.composer_border)
+        .radius(12.0)
+        .shadow(12.0, 34.0, Color::BLACK.alpha(0.25))
+        .transition(Transition::opacity().combined(Transition::offset(0.0, 5.0)))
+        .transition_motion(motion::SNAPPY, motion::SNAPPY)
 }
 
 pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El {
@@ -204,6 +261,8 @@ pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
         .radius(8.0)
         .fill(if active { t.fill } else { Color::TRANSPARENT })
         .hover_fill(t.hover)
+        .press_fill(t.strong_rule)
+        .press_scale(0.94)
         .motion(motion::SNAPPY)
         .child(icon(path, if active { t.ink } else { t.rail_icon }))
 }

@@ -107,10 +107,12 @@ pub fn view(s: &State, t: Theme) -> El {
                     .focus_ring(1.0, -1.0, t.accent)
                     .cursor(rune::Cursor::Pointer)
                     .hover_fill(t.hover)
+                    .press_fill(t.strong_rule)
+                    .motion(rune::tok::motion::SNAPPY)
                     .child(dot(t.accent, 6.0).mx(5.0))
                     .child(detail)
                     .child(icon(ARROW, t.secondary))
-                    .on_press(|s: &mut State| s.navigate(Page::Chat)),
+                    .on_press(|s: &mut State| s.open_chat(Some(s.primary_session.clone()))),
             );
         }
     }
@@ -149,6 +151,9 @@ pub fn view(s: &State, t: Theme) -> El {
 
 pub fn preview(s: &mut State) {
     s.session = "preview".into();
+    s.primary_session = s.session.clone();
+    s.docs
+        .insert("settings", json!({"default_model": "gpt-6-luna"}));
     s.page = Page::Home;
     s.docs.insert("home", json!({
         "greeting": "Good afternoon, King.",

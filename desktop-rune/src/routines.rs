@@ -7,6 +7,7 @@ use crate::{
     state::{State, items, string},
     theme::{
         BODY, LABEL, META, TITLE, Theme, button, content, hairline, input, label, paragraph, space,
+        toggle,
     },
 };
 
@@ -66,7 +67,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 .as_str()
                 .unwrap_or(status)
         };
-        let toggle = format!("routines/{id}/{}", if active { "pause" } else { "resume" });
+        let toggle_path = format!("routines/{id}/{}", if active { "pause" } else { "resume" });
         let run = format!("routines/{id}/run-now");
         let run_key = id.to_owned();
         col().key(id).gap(9.0).child(hairline(t)).child(
@@ -99,21 +100,21 @@ pub fn view(s: &State, t: Theme) -> El {
                         ),
                 )
                 .child(
-                    button(
-                        if active {
-                            "Pause"
-                        } else if uncertain {
-                            "Acknowledge and resume"
-                        } else {
-                            "Resume"
-                        },
-                        t,
-                        false,
-                    )
+                    (if uncertain && !active {
+                        button("Acknowledge and resume", t, false)
+                    } else {
+                        toggle(&format!("Enable {}", string(routine, "title")), active, t)
+                    })
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| {
                         let body = uncertain.then_some(json!({"acknowledge_uncertain": true}));
-                        s.mutate(Method::POST, &toggle, body, Some("routines"), |_, _, _| {})
+                        s.mutate(
+                            Method::POST,
+                            &toggle_path,
+                            body,
+                            Some("routines"),
+                            |_, _, _| {},
+                        )
                     }),
                 )
                 .child(
@@ -164,7 +165,7 @@ fn form(s: &State, t: Theme) -> El {
             FIELDS[..3].iter().any(|key| s.field(key).is_empty()))
             .on_press(|s: &mut State| {
                 let fallback = |key, default| { let value = s.field(key); if value.is_empty() { default } else { value } };
-                let body = json!({"feed_id":s.session, "title":s.field(FIELDS[0]), "prompt":s.field(FIELDS[1]),
+                let body = json!({"feed_id":s.primary_session, "title":s.field(FIELDS[0]), "prompt":s.field(FIELDS[1]),
                     "cron":s.field(FIELDS[2]), "timezone":fallback(FIELDS[3], "UTC"), "skill":fallback(FIELDS[4], "research")});
                 s.mutate(Method::POST, "routines", Some(body), Some("routines"), |s, _, _| {
                     s.form_open = false;
