@@ -105,29 +105,19 @@ jobs:
             echo "::endgroup::"
           done
 
-  # swift-markdown requires Swift 6.2 (Xcode 26). The release build compiles the
-  # dependencies once and the tests reuse them, so tests and packaging share one job.
-  # Pull requests run the tests; pushes to master also assemble and sign the app, which
-  # is the slow second build. Splitting the job made both halves compile every
-  # dependency from scratch, so it stays together.
-  mac:
+  desktop:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: mac/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('mac/Package.resolved', 'mac/Package.swift') }}
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            desktop-rune/target
+          key: ${{ runner.os }}-rune-${{ hashFiles('desktop-rune/Cargo.lock', 'desktop-rune/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-swiftpm-
-      - run: swift --version
-      - run: ./scripts/check mac
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push'
-        with:
-          path: mac/build/browse-*.tgz
-          key: ${{ runner.os }}-browse-${{ hashFiles('mac/build.sh') }}
-      - name: Package and verify macOS companion
-        if: github.event_name == 'push'
-        run: ./scripts/check mac-package
+            ${{ runner.os }}-rune-
+      - run: rustc --version && cargo --version
+      - run: ./scripts/check desktop

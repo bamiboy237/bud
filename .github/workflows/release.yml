@@ -22,16 +22,6 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.14"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: mac/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('mac/Package.resolved', 'mac/Package.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: mac/build/browse-*.tgz
-          key: ${{ runner.os }}-browse-${{ hashFiles('mac/build.sh') }}
       - run: uv sync --locked
 
       - name: Build release bundle
@@ -50,7 +40,7 @@ jobs:
           build_local_release(
               Path(sys.argv[1]),
               Path(sys.argv[2]),
-              build_app=True,
+              build_app=False,
           )
           PY
           version=$(uv run python -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$RUNNER_TEMP/staging/bundle/manifest.json")
@@ -81,7 +71,6 @@ jobs:
           bundle = safe_extract_tar(archive, Path(sys.argv[2]))
           version, installed = install_release_dir(bundle, Path(sys.argv[3]))
           assert (installed / "bin" / "bud").exists()
-          assert (installed / "Bud.app").is_dir()
           print("smoke-installed", version, installed)
           PY
           "$RUNNER_TEMP"/smoke-home/releases/*/bin/bud --version

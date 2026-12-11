@@ -31,27 +31,13 @@ run_python() {
     fi
 }
 
-run_mac() {
-    local clt_plugin="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib"
-    local extra_flags=()
-    if [ -f "$clt_plugin" ]; then
-        local dev_dir
-        dev_dir="$(xcode-select -p 2>/dev/null || true)"
-        if [[ "$dev_dir" != *".app/"* ]]; then
-            extra_flags=(-Xswiftc -load-plugin-library -Xswiftc "$clt_plugin")
-        fi
-    fi
-    swift test -c release --package-path mac ${extra_flags[@]+"${extra_flags[@]}"}
-}
-
-run_mac_package() {
-    ./mac/build.sh
-    for source in mac/Resources/pets/dog/*; do
-        cmp "$source" "mac/build/bud.app/Contents/Resources/pets/dog/${source##*/}"
-    done
-    test "$(find mac/build/bud.app/Contents/Resources/pets/dog -type f | wc -l)" -eq 2
-    cmp mac/Resources/AppIcon.icns mac/build/bud.app/Contents/Resources/AppIcon.icns
-    codesign --verify --deep --strict mac/build/bud.app
+run_desktop() {
+    (
+        cd "$ROOT/desktop-rune"
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+    )
 }
 
 mode="${1:-all}"
@@ -62,20 +48,17 @@ case "$mode" in
     python)
         run_python
         ;;
-    mac)
-        run_mac
-        ;;
-    mac-package)
-        run_mac_package
+    desktop|mac)
+        run_desktop
         ;;
     all)
         run_python
         if [ "$(uname -s)" = "Darwin" ]; then
-            run_mac
+            run_desktop
         fi
         ;;
     *)
-        echo "usage: scripts/check [fast|python|mac|mac-package|all]" >&2
+        echo "usage: scripts/check [fast|python|desktop|all]" >&2
         exit 2
         ;;
 esac

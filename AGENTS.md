@@ -1,17 +1,17 @@
 # AGENTS.md
 
-Bud is a local-first personal AI assistant: Python backend in `src/bud` and macOS companion in `mac/`.
+Bud is a local-first personal AI assistant: Python backend in `src/bud` and macOS Rune desktop frontend in `desktop-rune/`.
 
 ## Setup & Checks
 
-Run CI-matched checks with `scripts/check` (`fast`, `python`, `mac`, `mac-package`, or `all`):
+Run CI-matched checks with `scripts/check` (`fast`, `python`, `desktop`, or `all`):
 
 ```sh
 uv sync --locked
 scripts/check fast     # ruff lint/format, ty (zero baseline), and repo invariants
 scripts/check python   # fast + offline pytest suite (-n 2)
-scripts/check mac      # release Swift tests (auto-detects CLT macro plugin)
-scripts/check all      # python + mac on macOS
+scripts/check desktop  # desktop-rune cargo fmt, strict clippy, and tests
+scripts/check all      # python + desktop on macOS
 ```
 
 Add Python dependencies with `uv add` and commit `uv.lock`. Details live in `.agents/skills/checks/SKILL.md`.
@@ -24,8 +24,8 @@ Add Python dependencies with `uv add` and commit `uv.lock`. Details live in `.ag
 | Strict type checking (`0` diagnostics in `.ty/baseline.json`, no `# type: ignore` or `cast(Any, ...)`) | `scripts/check fast` (`ty check`, `test_repo_invariants.py`) | `src/bud/` |
 | Single SQLite connection owner (`bud.core.db`) and atomic IO owner (`bud.core.io`) | `test_repo_invariants.py` (AST checks) | `src/bud/` |
 | No discarded `create_task(...)` statements and strict `gateway` / `harness` layer boundaries | `test_repo_invariants.py` (AST checks) | `src/bud/` |
-| Module line-count ratchet (`<= 1500` new files, legacy caps `2700` Py / `2100` Swift) | `test_repo_invariants.py` | `src/bud/`, `mac/Sources/` |
-| Zero `@State`, zero `// MARK:`, zero raw RGB colors outside `Material.swift` | `test_repo_invariants.py` | `mac/Sources/`, `mac/Tests/` |
+| Module line-count ratchet (`<= 1500` new Python files, legacy cap `2700` Py; `<= 1000` Rust) | `test_repo_invariants.py` | `src/bud/`, `desktop-rune/src/` |
+| Zero `#[allow(...)]` suppressions and zero `// MARK:` banners | `test_repo_invariants.py` | `desktop-rune/src/` |
 | Offline test isolation (never target `~/.bud` or port `8420`) and zero forbidden tracked files | `test_repo_invariants.py` | Repo & `tests/` |
 
 ## Isolation & Dev Stack

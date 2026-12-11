@@ -1,4 +1,4 @@
-"""Repository invariants enforced cleanly across Python, Swift, docs, and isolation rules."""
+"""Repository invariants enforced cleanly across Python, Rust desktop, docs, and isolation rules."""
 
 from __future__ import annotations
 
@@ -12,33 +12,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC_BUD = ROOT / "src" / "bud"
 TESTS_DIR = ROOT / "tests"
-MAC_SOURCES = ROOT / "mac" / "Sources" / "BudCompanion"
-MAC_TESTS = ROOT / "mac" / "Tests"
-MATERIAL_SWIFT = MAC_SOURCES / "Material.swift"
+DESKTOP_RUNE_SRC = ROOT / "desktop-rune" / "src"
 TY_BASELINE = ROOT / ".ty" / "baseline.json"
 
 MAX_PYTHON_LINES = 2700
-MAX_SWIFT_LINES = 2100
+MAX_RUST_LINES = 1000
 MODULAR_LINE_LIMIT = 1500
 LARGE_FILE_ALLOWLIST = frozenset(
     {
         "src/bud/core/runner.py",
         "src/bud/core/routines.py",
         "src/bud/core/server.py",
-        "mac/Sources/BudCompanion/Companion.swift",
     }
 )
 
-SWIFT_STATE_RE = re.compile(r"@State\b(?!Object\b)")
+RUST_ALLOW_RE = re.compile(r"#\s*\[\s*allow\s*\(")
 MARK_BANNER_RE = re.compile(r"//\s*MARK:")
-RAW_COLOR_RE = re.compile(r"\b(?:NS)?Color\(\s*red:")
 TYPE_SILENCING_RE = re.compile(r"#\s*type:\s*ignore\b|\bcast\(\s*Any\s*,")
 MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)#\s]+)")
 CONFLICT_MARKER_RE = re.compile(r"^(?:<<<<<<<|=======|>>>>>>>)(?: .*)?$", re.MULTILINE)
 
 FORBIDDEN_PATH_RE = re.compile(
-    r"(?:^|/)\.env$|(?:^|/)data/|^tui/|^src/bud/world/|^src/bud/evals/|"
-    r"\.db$|\.DS_Store$|^mac/\.build/|^mac/build/"
+    r"(?:^|/)\.env$|(?:^|/)data/|^tui/|^mac/|^desktop-rune/target/|^src/bud/world/|^src/bud/evals/|"
+    r"\.db$|\.DS_Store$"
 )
 GATEWAY_FORBIDDEN_IMPORTS = frozenset(
     {
@@ -60,105 +56,23 @@ HARNESS_FORBIDDEN_IMPORTS = frozenset(
 )
 
 
-def _strip_swift_comments_and_strings(source: str) -> str:
-    """Replace Swift comments and string literals with spaces while keeping newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(source)
-    block_depth = 0
-    in_line = False
-    in_string = False
-    while i < n:
-        ch = source[i]
-        nxt = source[i : i + 2]
-        if in_line:
-            if ch == "\n":
-                in_line = False
-                out.append("\n")
-            else:
-                out.append(" ")
-            i += 1
-            continue
-        if block_depth > 0:
-            if nxt == "/*":
-                block_depth += 1
-                out.append("  ")
-                i += 2
-            elif nxt == "*/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        if in_string:
-            if ch == "\\" and i + 1 < n:
-                out.append("  ")
-                i += 2
-            elif ch == '"':
-                in_string = False
-                out.append(" ")
-                i += 1
-            else:
-                out.append("\n" if ch == "\n" else " ")
-                i += 1
-            continue
-        if nxt == "//":
-            in_line = True
-            out.append("  ")
-            i += 2
-        elif nxt == "/*":
-            block_depth = 1
-            out.append("  ")
-            i += 2
-        elif ch == '"':
-            in_string = True
-            out.append(" ")
-            i += 1
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
-def find_swiftui_state_macro_uses(paths: Iterable[Path]) -> list[str]:
-    """Flag @State outside comments/strings; use @StateObject/@ObservedObject/@Binding."""
+def find_rust_allow_attributes(paths: Iterable[Path]) -> list[str]:
+    """Flag #[allow(...)] suppressions in Rust desktop sources."""
     findings: list[str] = []
     for path in paths:
-        stripped = _strip_swift_comments_and_strings(path.read_text(encoding="utf-8"))
-        for lineno, line in enumerate(stripped.splitlines(), 1):
-            if SWIFT_STATE_RE.search(line):
-                findings.append(
-                    f"{path}:{lineno}: forbidden @State (use @StateObject/@ObservedObject/@Binding)"
-                )
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if RUST_ALLOW_RE.search(line):
+                findings.append(f"{path}:{lineno}: fix warning instead of using #[allow(...)]")
     return findings
 
 
-def find_swift_mark_banners(paths: Iterable[Path]) -> list[str]:
-    """Flag // MARK: section banners in Swift sources and tests."""
+def find_mark_banners(paths: Iterable[Path]) -> list[str]:
+    """Flag // MARK: section banners in Rust sources."""
     findings: list[str] = []
     for path in paths:
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if MARK_BANNER_RE.search(line):
                 findings.append(f"{path}:{lineno}: remove // MARK: section banner")
-    return findings
-
-
-def find_raw_swift_colors(paths: Iterable[Path], *, allowed: Path = MATERIAL_SWIFT) -> list[str]:
-    """Flag raw Color(red: / NSColor(red: calls outside Material.swift."""
-    resolved_allowed = allowed.resolve()
-    findings: list[str] = []
-    for path in paths:
-        if path.resolve() == resolved_allowed:
-            continue
-        stripped = _strip_swift_comments_and_strings(path.read_text(encoding="utf-8"))
-        for lineno, line in enumerate(stripped.splitlines(), 1):
-            if RAW_COLOR_RE.search(line):
-                findings.append(
-                    f"{path}:{lineno}: raw RGB color outside Material.swift "
-                    "(use Paper/StoneTheme tokens in Material.swift)"
-                )
     return findings
 
 
@@ -280,7 +194,7 @@ def find_layer_violations(paths: Iterable[Path], *, src_root: Path = SRC_BUD) ->
 
 def find_oversized_modules(
     python_paths: Iterable[Path],
-    swift_paths: Iterable[Path],
+    rust_paths: Iterable[Path],
     *,
     root: Path = ROOT,
 ) -> list[str]:
@@ -294,13 +208,11 @@ def find_oversized_modules(
             lines > MODULAR_LINE_LIMIT and rel not in LARGE_FILE_ALLOWLIST
         ):
             findings.append(f"{rel}: {lines} lines exceeds Python module size budget")
-    for path in swift_paths:
+    for path in rust_paths:
         lines = len(path.read_text(encoding="utf-8").splitlines())
         rel = path.resolve().relative_to(resolved_root).as_posix()
-        if lines > MAX_SWIFT_LINES or (
-            lines > MODULAR_LINE_LIMIT and rel not in LARGE_FILE_ALLOWLIST
-        ):
-            findings.append(f"{rel}: {lines} lines exceeds Swift module size budget")
+        if lines > MAX_RUST_LINES:
+            findings.append(f"{rel}: {lines} lines exceeds Rust module size budget")
     return findings
 
 
@@ -366,12 +278,8 @@ def find_live_test_references(paths: Iterable[Path]) -> list[str]:
     return findings
 
 
-def _swift_source_files() -> list[Path]:
-    return sorted(MAC_SOURCES.rglob("*.swift"))
-
-
-def _swift_all_files() -> list[Path]:
-    return sorted([*MAC_SOURCES.rglob("*.swift"), *MAC_TESTS.rglob("*.swift")])
+def _rust_source_files() -> list[Path]:
+    return sorted(DESKTOP_RUNE_SRC.rglob("*.rs"))
 
 
 def _python_src_files() -> list[Path]:
@@ -387,16 +295,11 @@ def _git_tracked_paths() -> list[str]:
     return [line for line in output.splitlines() if line]
 
 
-def test_swift_has_no_state_macros() -> None:
-    assert find_swiftui_state_macro_uses(_swift_source_files()) == []
-
-
-def test_swift_has_no_mark_banners() -> None:
-    assert find_swift_mark_banners(_swift_all_files()) == []
-
-
-def test_swift_has_no_raw_colors_outside_material() -> None:
-    assert find_raw_swift_colors(_swift_source_files()) == []
+def test_rust_desktop_has_no_allow_attributes_or_mark_banners() -> None:
+    rust_files = _rust_source_files()
+    assert rust_files, "desktop-rune/src/*.rs must exist"
+    assert find_rust_allow_attributes(rust_files) == []
+    assert find_mark_banners(rust_files) == []
 
 
 def test_python_src_has_no_type_silencing_and_zero_ty_baseline() -> None:
@@ -421,7 +324,7 @@ def test_layer_boundaries_hold() -> None:
 
 
 def test_module_size_ratchet_holds() -> None:
-    assert find_oversized_modules(_python_src_files(), _swift_source_files()) == []
+    assert find_oversized_modules(_python_src_files(), _rust_source_files()) == []
 
 
 def test_repo_paths_conflicts_docs_and_test_isolation() -> None:
@@ -440,18 +343,13 @@ def test_repo_paths_conflicts_docs_and_test_isolation() -> None:
 
 
 def test_invariant_gates_catch_injected_violations(tmp_path: Path) -> None:
-    bad_swift = tmp_path / "BadView.swift"
-    bad_swift.write_text(
-        "// MARK: Broken\n"
-        'let ignored = "@State var ok = 1; Color(red: 1, green: 0, blue: 0)"\n'
-        "@State private var count = 0\n"
-        "let c = Color(red: 0.5, green: 0.5, blue: 0.5)\n",
+    bad_rust = tmp_path / "bad.rs"
+    bad_rust.write_text(
+        "// MARK: Broken\n#[allow(dead_code)]\nfn unused() {}\n",
         encoding="utf-8",
     )
-    assert len(find_swiftui_state_macro_uses([bad_swift])) == 1
-    assert "@StateObject" in find_swiftui_state_macro_uses([bad_swift])[0]
-    assert len(find_swift_mark_banners([bad_swift])) == 1
-    assert len(find_raw_swift_colors([bad_swift], allowed=tmp_path / "Material.swift")) == 1
+    assert len(find_rust_allow_attributes([bad_rust])) == 1
+    assert len(find_mark_banners([bad_rust])) == 1
 
     bad_py = tmp_path / "bad_mod.py"
     bad_py.write_text(
