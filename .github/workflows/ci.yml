@@ -113,12 +113,12 @@ jobs:
           docker run --rm -i --network none --entrypoint python bud-server:local - \
             < ops/smoke_server.py
 
-  tui:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  desktop:
+    runs-on: macos-26
+    timeout-minutes: 30
     defaults:
       run:
-        working-directory: tui
+        working-directory: desktop-rune
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
@@ -127,42 +127,7 @@ jobs:
           components: clippy, rustfmt
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: tui
+          workspaces: desktop-rune
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-
-  # swift-markdown requires Swift 6.2 (Xcode 26). The release build compiles the
-  # dependencies once and the tests reuse them, so tests and packaging share one job.
-  # Pull requests run the tests; pushes to master also assemble and sign the app, which
-  # is the slow second build. Splitting the job made both halves compile every
-  # dependency from scratch, so it stays together.
-  mac:
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: mac/.build
-          key: ${{ runner.os }}-swiftpm-${{ hashFiles('mac/Package.resolved', 'mac/Package.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-
-      - run: swift --version
-      - run: swift test -c release --package-path mac
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: github.event_name == 'push'
-        with:
-          path: mac/build/browse-*.tgz
-          key: ${{ runner.os }}-browse-${{ hashFiles('mac/build.sh') }}
-      - if: github.event_name == 'push'
-        run: ./mac/build.sh
-      - name: Verify bundled dog
-        if: github.event_name == 'push'
-        run: |
-          for source in mac/Resources/pets/dog/*; do
-            cmp "$source" "mac/build/bud.app/Contents/Resources/pets/dog/${source##*/}"
-          done
-          test "$(find mac/build/bud.app/Contents/Resources/pets/dog -type f | wc -l)" -eq 2
-          cmp mac/Resources/AppIcon.icns mac/build/bud.app/Contents/Resources/AppIcon.icns
-          codesign --verify --deep --strict mac/build/bud.app

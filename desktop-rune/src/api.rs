@@ -1,0 +1,251 @@
+use std::{env, path::Path, process::Stdio, time::Duration};
+
+use reqwest::{Client, Method, Response, Url};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+use uuid::Uuid;
+
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone)]
+pub struct Api {
+    client: Client,
+    base: Url,
+    token: String,
+    scope: String,
+}
+
+impl Api {
+    pub async fn connect() -> Result<(Self, bool, Option<Child>)> {
+        let (url, token, server) = match env::var("BUD_URL") {
+            Ok(url) => (
+                url,
+                env::var("BUD_TOKEN")
+                    .or_else(|_| env::var("OWNER_TOKEN"))
+                    .map_err(|_| "Set BUD_TOKEN to connect to this Bud server.".to_owned())?,
+                None,
+            ),
+            Err(_) => {
+                let (url, token, child) = local_server().await?;
+                (url, token, Some(child))
+            }
+        };
+        let mut base = Url::parse(&url).map_err(|_| "Invalid BUD_URL.".to_owned())?;
+        let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        if !(base.scheme() == "https" || base.scheme() == "http" && loopback)
+            || base.port() == Some(8420)
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err("Use an HTTPS or loopback Bud URL on an isolated port.".into());
+        }
+        let path = format!("{}/", base.path().trim_end_matches('/'));
+        base.set_path(&path);
+        let mut builder = Client::builder();
+        if loopback {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|_| "Could not initialize the HTTP client.".to_owned())?;
+        let mut api = Self {
+            client,
+            base,
+            token,
+            scope: String::new(),
+        };
+        let runtime: Value = api.get("runtime").await?;
+        api.scope = runtime["scope"]
+            .as_str()
+            .filter(|scope| !scope.is_empty())
+            .ok_or("The Bud server did not return an account scope.")?
+            .to_owned();
+        Ok((
+            api,
+            runtime["needs_onboarding"].as_bool().unwrap_or(true),
+            server,
+        ))
+    }
+
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("HTTP base URL")
+            .pop_if_empty()
+            .extend(path.split('/'));
+        let request = self.client.request(method, url).bearer_auth(&self.token);
+        if self.scope.is_empty() {
+            request
+        } else {
+            request.header("x-bud-scope", &self.scope)
+        }
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send(Method::GET, path, None).await
+    }
+
+    pub async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        let mut request = self.request(method, path).timeout(Duration::from_secs(30));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        checked(request.send().await)
+            .await?
+            .json()
+            .await
+            .map_err(|_| format!("Invalid response from /{path}."))
+    }
+
+    pub async fn events(&self, session: &str, cursor: u64) -> Result<Response> {
+        let request = self
+            .request(Method::GET, &format!("sessions/{session}/events"))
+            .header("Accept", "text/event-stream")
+            .header("Last-Event-ID", cursor);
+        let response = tokio::time::timeout(Duration::from_secs(15), request.send())
+            .await
+            .map_err(|_| "The conversation stream did not open in time.")?;
+        checked(response).await
+    }
+}
+
+async fn checked(response: reqwest::Result<Response>) -> Result<Response> {
+    let response = response.map_err(|error| {
+        if error.is_timeout() {
+            "Bud did not respond in time.".to_owned()
+        } else {
+            "Could not reach the Bud server.".to_owned()
+        }
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.json::<Value>().await.unwrap_or_default();
+    Err(body["detail"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("Bud returned HTTP {status}.")))
+}
+
+async fn local_server() -> Result<(String, String, Child)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("desktop-rune lives inside Bud");
+    let project_python = root.join(".venv/bin/python");
+    let python = env::var_os("BUD_PYTHON")
+        .or_else(|| {
+            project_python
+                .is_file()
+                .then(|| project_python.into_os_string())
+        })
+        .unwrap_or_else(|| "python3".into());
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let mut child = Command::new(python)
+        .arg("-c")
+        .arg(include_str!("local_server.py"))
+        .current_dir(env::temp_dir())
+        .env_clear()
+        .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .env("PYTHONPATH", root.join("src"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("OWNER_TOKEN", &token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|_| {
+            "Could not start local Bud. Set BUD_PYTHON to Bud’s Python environment.".to_owned()
+        })?;
+    let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let port = tokio::time::timeout(Duration::from_secs(45), async {
+        while let Some(line) = lines.next_line().await.ok().flatten() {
+            if let Some(port) = line.strip_prefix("BUD_PORT=") {
+                return port.parse::<u16>().ok();
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or("Local Bud did not start. Check the server log in the terminal and BUD_PYTHON.")?;
+    Ok((format!("http://127.0.0.1:{port}"), token, child))
+}
+
+#[derive(Deserialize)]
+pub struct Event {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub data: Value,
+    pub seq: u64,
+    pub live: bool,
+}
+
+#[derive(Default)]
+pub struct Sse {
+    bytes: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Sse {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Event>> {
+        self.bytes.extend_from_slice(chunk);
+        if self.bytes.len() + self.data.len() > 8 * 1024 * 1024 {
+            return Err("Bud sent an oversized event.".into());
+        }
+        let mut events = Vec::new();
+        let mut consumed = 0;
+        for line in self.bytes.split_inclusive(|b| *b == b'\n') {
+            let Some(line_content) = line.strip_suffix(b"\n") else {
+                break;
+            };
+            consumed += line.len();
+            let line = line_content.strip_suffix(b"\r").unwrap_or(line_content);
+            if let Some(data) = line.strip_prefix(b"data:") {
+                self.data
+                    .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+                self.data.push(b'\n');
+            } else if line.is_empty() && !self.data.is_empty() {
+                events.push(serde_json::from_slice(&self.data).map_err(|_| "Invalid Bud event.")?);
+                self.data.clear();
+            }
+        }
+        self.bytes.drain(..consumed);
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_preserves_fragmented_utf8_and_distinguishes_live_events() {
+        let mut parser = Sse::default();
+        let wire = ": keep-alive\r\n\r\ndata: {\"seq\":4,\"type\":\"text.delta\",\r\ndata: \"data\":{\"text\":\"café\"},\"live\":true}\r\n\r\nid: 5\ndata: {\"seq\":5,\"type\":\"run.completed\",\"data\":{},\"live\":false}\n\n";
+        let events: Vec<_> = wire
+            .bytes()
+            .flat_map(|b| parser.push(&[b]).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].live);
+        assert_eq!(events[0].data["text"], "café");
+        assert!(!events[1].live);
+        assert_eq!(events[1].seq, 5);
+    }
+}

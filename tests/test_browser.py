@@ -4,7 +4,6 @@ pairing code, and a status report. It records the relay settings it was started 
 
 import asyncio
 import json
-import re
 import shlex
 import socket
 import sys
@@ -631,13 +630,6 @@ def test_overlapping_consent_writes_commit_complete_files(tmp_path, monkeypatch)
     assert len(set(staged)) == 2
     assert type(json.loads(consent.path.read_text())["on"]) is bool
     assert not any(path.exists() for path in staged)
-
-
-def test_the_mac_approval_card_shows_the_same_caution():
-    swift = (Path(__file__).parents[1] / "mac/Sources/BudCompanion/Approval.swift").read_text()
-    start = swift.index("static let browserCaution =")
-    end = swift.index("\n\n", start)
-    assert "".join(re.findall(r'"([^"]*)"', swift[start:end])) == browser.CAUTION
 
 
 def test_an_element_is_described_by_where_it_goes_and_what_it_runs():

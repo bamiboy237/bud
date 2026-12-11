@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+run_py() {
+    local tool="$1"
+    shift
+    if [ -x ".venv/bin/$tool" ]; then
+        ".venv/bin/$tool" "$@"
+    else
+        uv run "$tool" "$@"
+    fi
+}
+
+run_fast() {
+    run_py ruff check src tests
+    run_py ruff format --check src tests
+    run_py ty check
+}
+
+run_python() {
+    run_fast
+    if [ -n "${PYTEST_ARGS:-}" ]; then
+        # shellcheck disable=SC2086
+        run_py pytest $PYTEST_ARGS
+    else
+        run_py pytest -n 2
+    fi
+}
+
+run_desktop() {
+    (
+        cd "$ROOT/desktop-rune"
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo test --locked
+    )
+}
+
+mode="${1:-all}"
+case "$mode" in
+    fast)
+        run_fast
+        ;;
+    python)
+        run_python
+        ;;
+    desktop|mac)
+        run_desktop
+        ;;
+    all)
+        run_python
+        if [ "$(uname -s)" = "Darwin" ]; then
+            run_desktop
+        fi
+        ;;
+    *)
+        echo "usage: scripts/check [fast|python|desktop|all]" >&2
+        exit 2
+        ;;
+esac
