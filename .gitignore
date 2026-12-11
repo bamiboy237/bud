@@ -37,6 +37,7 @@ data/
 !.agents/prepare
 !.agents/linked
 !.agents/setup
+!.agents/environment.json
 !.agents/skills/
 .claude/
 .vibe/
