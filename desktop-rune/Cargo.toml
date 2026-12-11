@@ -1,0 +1,28 @@
+[package]
+name = "bud-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "svg"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "process", "io-util", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "31cf73aefa67aa28b9a2f0d09be3e9e77a3c16e9" }
