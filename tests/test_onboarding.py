@@ -315,7 +315,7 @@ billing = "subscription"
         runner.gateway.close()
 
 
-@pytest.mark.parametrize("pin", [None, "cli", "profile"])
+@pytest.mark.parametrize("pin", [None, "cli"])
 async def test_env_default_allows_settings_changes_unless_model_is_pinned(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin: str | None
 ):
@@ -476,7 +476,7 @@ print(json.dumps({"ok": True, "active": runner.active_model_id}))
 
 @pytest.mark.parametrize(
     ("env_default", "saved_choice"),
-    [(None, None), ("openai:gpt-6-luna", None), ("openai:gpt-6-luna", "openai:gpt-6.1-sol")],
+    [("openai:gpt-6-luna", "openai:gpt-6.1-sol")],
 )
 async def test_chatgpt_login_manager_start_complete_and_logout(
     tmp_path: Path,

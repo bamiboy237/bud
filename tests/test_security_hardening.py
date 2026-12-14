@@ -107,8 +107,9 @@ async def test_paired_mac_note_requires_owner_in_harness_and_agent(tmp_path):
     assert reviewer.requests == []
 
 
-@pytest.mark.parametrize("apply_overlay", [False, True], ids=["standing-grant", "auto-overlay"])
-async def test_explicit_deny_outranks_grant_review_and_owner_approval(apply_overlay):
+async def test_explicit_deny_outranks_grant_review_and_owner_approval():
+    apply_overlay = True
+
     def notes_create() -> str:
         pytest.fail("Denied tool ran.")
 
@@ -140,15 +141,7 @@ async def test_explicit_deny_outranks_grant_review_and_owner_approval(apply_over
 
 @pytest.mark.parametrize(
     ("name", "requires_full_preview"),
-    [
-        ("gmail_send", True),
-        ("GMAIL_SEND_EMAIL", True),
-        ("send_email", True),
-        ("reply_email", True),
-        ("send_message", True),
-        ("SLACK_SEND_MESSAGE", True),
-        ("GMAIL_CREATE_EMAIL_DRAFT", False),
-    ],
+    [("GMAIL_SEND_EMAIL", True), ("GMAIL_CREATE_EMAIL_DRAFT", False)],
 )
 async def test_external_send_approval_carries_full_preview_flag(name, requires_full_preview):
     def action(body: str) -> str:

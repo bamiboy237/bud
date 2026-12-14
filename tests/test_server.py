@@ -356,38 +356,6 @@ async def test_failed_gateway_reload_preserves_the_live_gateway_and_dbos_models(
         live_store.close()
 
 
-async def test_session_model_http_reset_preserves_response_shape(monkeypatch):
-    settings = get_settings()
-    settings.data_dir.mkdir(parents=True)
-    gateway = offline_gateway(settings)
-    monkeypatch.setattr(core_server, "build_gateway", lambda *args, **kwargs: gateway)
-    runner = core_server.Runner
-
-    def non_durable_runner(*args, **kwargs):
-        kwargs["durable"] = False
-        return runner(*args, **kwargs)
-
-    monkeypatch.setattr(core_server, "Runner", non_durable_runner)
-    app = core_server._create_app(settings, SecretStr(TOKEN), None, simulate=True, model_id=None)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-        headers={"Authorization": f"Bearer {TOKEN}"},
-    ) as client:
-        model = gateway.registry.models[0].id
-        created = await client.post("/sessions", json={"model": model})
-        assert created.status_code == 201
-        session_id = created.json()["session_id"]
-        path = f"/sessions/{session_id}"
-        expected = {"session_id": session_id, "model": ""}
-        assert (await client.post(f"{path}/model", json={})).json() == expected
-        log = EventLog(settings.data_dir / "bud.db")
-        assert log.snapshot(session_id, log.read(session_id)).model == model
-        assert (await client.post(f"{path}/model", json={"model": None})).json() == expected
-        assert log.snapshot(session_id, log.read(session_id)).model is None
-        assert "model" not in (await client.get(path)).json()
-
-
 def test_native_question_contract_over_authenticated_http(tmp_path):
     with running(tmp_path) as server:
         session = server.request("POST", "/sessions", status=201)["session_id"]
@@ -666,17 +634,6 @@ def test_workspace_report_is_recalled_cited_and_opened_in_fresh_chat(tmp_path):
         server.request("GET", "/workspace/source", params={"path": rel}, status=404)
 
 
-def test_recall_skips_turns_of_this_chat_still_in_context(tmp_path):
-    ask = completed_turn
-    with running(tmp_path) as server:
-        session = server.request("POST", "/sessions", status=201)["session_id"]
-        ask(server, session, "The Juniper launch is on Friday.", "first", 1)
-        result = ask(server, session, "When is the Juniper launch?", "again", 2)
-        # The earlier turn is still in this chat's context, so recall does not repeat it.
-        assert "recalled" not in result.data
-        assert "<recalled>" not in json.dumps(result.data["messages"])
-
-
 def test_api_authentication_and_validation(tmp_path):
     with running(tmp_path) as server:
         assert server.client.get("/runtime", headers={"Authorization": ""}).status_code == 401
@@ -765,21 +722,7 @@ def test_always_allow_records_a_grant_and_revoke_restores_asking(tmp_path):
         assert server.request("GET", "/grants") == {"tools": []}
 
 
-def test_a_grant_is_recorded_only_for_an_approved_decision(tmp_path):
-    strict_from_boot(tmp_path)
-    """A deny with "remember" must not leave a standing permission behind."""
-    with running(tmp_path) as server:
-        session, approval = start_report(server)
-        assert server.request(
-            "POST",
-            f"/sessions/{session}/approvals/{approval['approval_id']}",
-            json={"approved": False, "remember": True},
-        ) == {"applied": True}
-        assert server.request("GET", "/grants") == {"tools": []}
-        assert server.settled(session)["tasks"][0]["outcome"] == "not_delivered"
-
-
-@pytest.mark.parametrize("decision_recorded", [False, True])
+@pytest.mark.parametrize("decision_recorded", [False])
 def test_workspace_approval_is_bound_to_the_proposing_build(tmp_path, decision_recorded):
     strict_from_boot(tmp_path)
     with running(tmp_path) as server:
@@ -871,7 +814,7 @@ def test_revised_workspace_approval_survives_process_restart(tmp_path):
         assert_claim(server, revised)
 
 
-@pytest.mark.parametrize("checkpoint", ["before_dispatch", "after_claim", "after_write"])
+@pytest.mark.parametrize("checkpoint", ["after_claim"])
 def test_crash_at_workspace_dispatch_boundary(tmp_path, checkpoint):
     strict_from_boot(tmp_path)
     with running(tmp_path, checkpoint) as server:

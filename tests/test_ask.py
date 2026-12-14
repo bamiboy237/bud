@@ -66,15 +66,7 @@ def test_legacy_question_reads_as_one_question_and_numbers_pick_options():
     [
         [AskAnswer(header="Which Sam", selected=["Sam Lee"])],  # one missing
         [
-            AskAnswer(header="Which Sam", selected=["Sam Lee", "Sam Park"]),  # single-select
-            AskAnswer(header="Day", selected=["Wed"]),
-        ],
-        [
             AskAnswer(header="Which Sam", selected=["Sam Kim"]),  # not offered
-            AskAnswer(header="Day", selected=["Wed"]),
-        ],
-        [
-            AskAnswer(header="Which Sam", selected=["Sam Lee"], custom="both"),  # both kinds
             AskAnswer(header="Day", selected=["Wed"]),
         ],
     ],

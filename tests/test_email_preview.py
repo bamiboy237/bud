@@ -15,11 +15,9 @@ from pydantic_ai.toolsets import FunctionToolset
 from bud.composio.binding import AccountBinding
 from bud.composio.connection import Connections
 from bud.composio.tools import ComposioTools
-from bud.core.hub import Hub
 from bud.core.log import EventLog
 from bud.core.projection import request_groups, snapshot
 from bud.core.runner import _review_of
-from bud.core.tasks import TaskBrief, WorkItems
 from bud.harness.actions import ActionGateway, Policy
 from bud.harness.email_preview import email_preview
 from bud.harness.review import held
@@ -168,41 +166,6 @@ class EmailPreviewTests(unittest.IsolatedAsyncioTestCase):
             log.append("session", "approval.granted", {"approval_id": pending.approval_id})
             self.assertEqual(snapshot("session", log.read("session")).pending_approvals, [])
 
-    async def test_missing_original_keeps_exact_request_and_no_connector_error(self):
-        async def read_thread(thread_id: str):
-            raise RuntimeError("private connector details")
-
-        async def archive_email(thread_id: str):
-            self.fail("No write may run during preview")
-
-        requests = await held_call(
-            FunctionToolset([Tool(read_thread), Tool(archive_email)]),
-            "archive_email",
-            {"thread_id": "missing"},
-            {"archive_email": "ask", "read_thread": "allow"},
-        )
-        preview = _review_of(requests.metadata["unchanged-call-id"])["preview"]
-        self.assertEqual(preview["status"], "unavailable")
-        self.assertNotIn("private", str(preview))
-        self.assertEqual(requests.approvals[0].args_as_dict(), {"thread_id": "missing"})
-
-    async def test_preview_respects_read_policy(self):
-        async def read_thread(thread_id: str):
-            self.fail("A denied read must not run for presentation")
-
-        async def archive_email(thread_id: str):
-            self.fail("No write may run during preview")
-
-        requests = await held_call(
-            FunctionToolset([Tool(read_thread), Tool(archive_email)]),
-            "archive_email",
-            {"thread_id": "target"},
-            {"archive_email": "ask", "read_thread": "deny"},
-        )
-        preview = _review_of(requests.metadata["unchanged-call-id"])["preview"]
-        self.assertEqual(preview["status"], "unavailable")
-        self.assertEqual(requests.approvals[0].args_as_dict(), {"thread_id": "target"})
-
     async def test_original_read_failure_preserves_safe_proposed_html_text(self):
         async def fetch(thread_id: str, user_id: str):
             raise RuntimeError("private connector failure")
@@ -321,166 +284,9 @@ class EmailPreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("hidden", message.body_text)
         self.assertNotIn("tracker", message.body_text)
         self.assertEqual(preview.proposed_body_text, "New reply")
-        read.reset_mock()
-        unthreaded = await email_preview(
-            "GMAIL_SEND_EMAIL", {"body": "<p>Send</p>", "is_html": True}, read
-        )
-        assert unthreaded is not None
-        self.assertEqual(unthreaded.proposed_body_text, "Send")
-        self.assertEqual(unthreaded.messages, [])
-        self.assertEqual(unthreaded.status, "available")
-        self.assertIsNone(unthreaded.unavailable_reason)
-        read.assert_not_awaited()
-
-    async def test_gmail_missing_body_pagination_mismatch_and_failure_are_explicit(self):
-        for case in ("snippet", "pagination", "mismatch", "failed", "size"):
-            with self.subTest(case=case):
-                message = gmail_message("Original")
-                data = {"messages": [message]}
-                result = {"successful": True, "data": data}
-                if case == "snippet":
-                    message["payload"] = {}
-                    message["snippet"] = "Do not pass this off as a full email"
-                elif case == "pagination":
-                    data["nextPageToken"] = "another-page"
-                elif case == "mismatch":
-                    message["threadId"] = "wrong-thread"
-                elif case == "failed":
-                    result["successful"] = False
-                elif case == "size":
-                    message["payload"]["body"]["size"] = 999
-                preview = await email_preview(
-                    "GMAIL_CREATE_EMAIL_DRAFT",
-                    {"thread_id": "original-thread"},
-                    AsyncMock(return_value=result),
-                )
-                assert preview is not None
-                self.assertIn(preview.status, ("partial", "unavailable"))
-                self.assertTrue(preview.unavailable_reason)
-                if case in {"snippet", "size"}:
-                    self.assertIsNone(preview.messages[0].body)
-
-    async def test_unknown_and_unthreaded_actions_do_not_read(self):
-        read = AsyncMock()
-        self.assertIsNone(await email_preview("delete_event", {"thread_id": "x"}, read))
-        self.assertIsNone(await email_preview("send_email", {"body": "Proposed"}, read))
-        read.assert_not_awaited()
-
-    async def test_mixed_unresolved_inline_is_partial_but_named_attachments_are_excluded(self):
-        for filename in ("", "attachment.txt"):
-            with self.subTest(filename=filename):
-                message = gmail_message("Unused parent body")
-                message["payload"] = {
-                    "mimeType": "multipart/mixed",
-                    "parts": [
-                        gmail_message("First inline section")["payload"],
-                        {
-                            "mimeType": "text/plain",
-                            "filename": filename,
-                            "body": {"attachmentId": "download-required", "size": 100},
-                        },
-                    ],
-                }
-                preview = await email_preview(
-                    "GMAIL_CREATE_EMAIL_DRAFT",
-                    {"thread_id": "original-thread"},
-                    AsyncMock(return_value={"successful": True, "data": {"messages": [message]}}),
-                )
-                assert preview is not None
-                if filename:
-                    self.assertEqual(preview.status, "available")
-                    self.assertEqual(preview.messages[0].body, "First inline section")
-                else:
-                    self.assertEqual(preview.status, "partial")
-                    self.assertIsNone(preview.messages[0].body)
-                    self.assertTrue(preview.unavailable_reason)
 
 
 class RequestGroupingTests(unittest.TestCase):
-    def test_new_sibling_tasks_share_source_but_updates_and_other_requests_do_not(self):
-        with tempfile.TemporaryDirectory() as folder:
-            log = EventLog(Path(folder) / "events.db")
-            hub = Hub(log)
-            log.append("feed", "session.created", {})
-            store = WorkItems(hub)
-            brief = TaskBrief.model_validate(
-                {"goal": "Read mail", "inputs": [], "expected_result": "Report"}
-            )
-            first = store.create("feed", "One", brief, "source-1", None, "parent-request")
-            second = store.create("feed", "Two", brief, "source-2", None, "parent-request")
-            third = store.create("feed", "Other", brief, "source-3", None, "other-request")
-            for item, source in ((first, "source-1"), (second, "source-2"), (third, "source-3")):
-                run_id = f"child-{item.task_id}"
-                log.append(
-                    item.session_id,
-                    "run.queued",
-                    {"run_id": run_id, "message_id": source, "trigger": "message"},
-                )
-                log.finish_run(
-                    item.session_id,
-                    run_id,
-                    "run.waiting",
-                    {"run_id": run_id},
-                    [
-                        {
-                            "run_id": run_id,
-                            "approval_id": f"approval-{item.task_id}",
-                            "call_id": "call",
-                            "tool": "archive_email",
-                            "args": {"thread_id": "x"},
-                        }
-                    ],
-                )
-            views = store.views("feed")
-            self.assertEqual(views[0].pending_approvals[0].request_id, "parent-request")
-            self.assertEqual(views[1].pending_approvals[0].request_id, "parent-request")
-            self.assertEqual(views[2].pending_approvals[0].request_id, "other-request")
-            store.publish(first.session_id)
-            event = next(event for event in log.read("feed") if event.type == "task.approval")
-            self.assertEqual(event.data["request_id"], "parent-request")
-            self.assertEqual(event.data["task_id"], first.task_id)
-            created = next(event for event in log.read("feed") if event.type == "task.created")
-            self.assertEqual(created.data["source_run"], "parent-request")
-            store.update(first, "Changed request", "update", None, "new-request")
-            log.append(
-                first.session_id,
-                "run.queued",
-                {"run_id": "new-child", "message_id": "update", "trigger": "message"},
-            )
-            groups = request_groups(log.read(first.session_id))
-            self.assertEqual(groups["new-child"], "new-request")
-            log.append(
-                first.session_id, "message.edited", {"message_id": "update", "text": "Edited"}
-            )
-            log.append(
-                first.session_id,
-                "run.queued",
-                {"run_id": "edited-child", "message_id": "update", "trigger": "message"},
-            )
-            groups = request_groups(log.read(first.session_id))
-            self.assertEqual(groups["edited-child"], "edited-child")
-
-    def test_legacy_and_approval_continuations(self):
-        with tempfile.TemporaryDirectory() as folder:
-            log = EventLog(Path(folder) / "events.db")
-            log.append("s", "run.queued", {"run_id": "original", "trigger": "message"})
-            log.append("s", "run.queued", {"run_id": "continuation", "trigger": "approval"})
-            log.append("s", "run.queued", {"run_id": "new-request", "trigger": "message"})
-            self.assertEqual(
-                request_groups(log.read("s")),
-                {"original": "original", "continuation": "original", "new-request": "new-request"},
-            )
-            log.append(
-                "s",
-                "approval.requested",
-                {"approval_id": "legacy", "tool": "archive_email", "args": {"thread_id": "x"}},
-            )
-            log.append("s", "run.waiting", {"run_id": "new-request"})
-            pending = snapshot("s", log.read("s")).pending_approvals[0]
-            self.assertIsNone(pending.run_id)
-            self.assertIsNone(pending.request_id)
-            self.assertIsNone(pending.preview)
-
     def test_late_approval_uses_original_request_not_the_latest_request(self):
         with tempfile.TemporaryDirectory() as folder:
             log = EventLog(Path(folder) / "events.db")

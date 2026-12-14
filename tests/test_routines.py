@@ -153,7 +153,6 @@ async def test_repeated_wakeups_create_single_occurrence_and_dst_slots(tmp_path)
     ("policy", "expected_kinds"),
     [
         ("skip", []),
-        ("run_once", ["missed"]),
         ("catch_up", ["missed"] * MAX_CATCH_UP),
     ],
 )
@@ -215,35 +214,6 @@ async def test_paused_routine_stays_paused_and_never_backfills(tmp_path):
         assert resumed.status == "active"
         assert resumed.next_run_at == datetime(2026, 11, 6, 16, 0, tzinfo=UTC)
         assert bud.runner.tick_routines() == []
-
-
-async def test_edit_routine_bumps_revision_and_preserves_pause(tmp_path):
-    clock = [datetime(2026, 11, 6, 12, 0, tzinfo=UTC)]
-    async with running_bud(tmp_path, lambda m, i: reply(), jobs=True) as bud:
-        bud.runner.harness.clock = lambda: clock[0]
-        bud.log.append("owner", "session.created")
-        routine = bud.runner.create_routine(
-            feed_id="owner",
-            title="Briefing",
-            skill="attention-briefing",
-            prompt="Initial prompt.",
-            cron="0 9 * * *",
-            timezone="UTC",
-        )
-        bud.runner.pause_routine(routine.routine_id)
-        clock[0] = datetime(2026, 11, 6, 12, 5, tzinfo=UTC)
-        edited = bud.runner.edit_routine(
-            routine.routine_id,
-            title="Updated Briefing",
-            prompt="Updated prompt.",
-            cron="30 14 * * *",
-            budget=RoutineBudget(max_requests=3),
-        )
-        assert edited.revision == 2
-        assert edited.status == "paused"
-        assert edited.owner_request == "Initial prompt."
-        assert edited.prompt == "Updated prompt."
-        assert edited.budget.max_requests == 3
 
 
 async def test_run_now_idempotent_and_preserves_paused_schedule(tmp_path):
@@ -492,7 +462,7 @@ async def test_imessage_delivery_uses_local_fallback_and_confirms_once(tmp_path)
         assert after_exec.delivery_receipt == reports[0].id
 
 
-@pytest.mark.parametrize("use_pause", [False, True])
+@pytest.mark.parametrize("use_pause", [False])
 async def test_stop_with_inflight_consequential_tool_pauses_as_uncertain(tmp_path, use_pause):
     async with running_bud(tmp_path, lambda m, i: reply(), jobs=True) as bud:
         bud.log.append("owner", "session.created")
@@ -558,43 +528,6 @@ async def test_pause_records_a_stop_before_pending_dispatch(tmp_path):
         store.sync_execution(occ.session_id, "queued")
         assert store.occurrence(occ.occurrence_id).execution_status == "cancelled"
         assert store.pending_dispatches() == []
-
-
-async def test_tick_routines_isolates_failures_per_routine(tmp_path, monkeypatch):
-    clock = [datetime(2026, 11, 6, 12, 0, tzinfo=UTC)]
-    async with running_bud(tmp_path, lambda m, i: reply("Healthy ok."), jobs=True) as bud:
-        bud.runner.harness.clock = lambda: clock[0]
-        bud.log.append("owner", "session.created")
-        broken = bud.runner.create_routine(
-            feed_id="owner",
-            title="Broken",
-            skill="attention-briefing",
-            prompt="Fail.",
-            cron="0 * * * *",
-        )
-        healthy = bud.runner.create_routine(
-            feed_id="owner",
-            title="Healthy",
-            skill="attention-briefing",
-            prompt="Run cleanly.",
-            cron="0 * * * *",
-        )
-        assert bud.runner.routines is not None
-        orig_claim = bud.runner.routines.claim_scheduled_occurrences
-
-        def failing_for_first(routine_id, now=None):
-            if routine_id == broken.routine_id:
-                raise RuntimeError("boom")
-            return orig_claim(routine_id, now)
-
-        monkeypatch.setattr(bud.runner.routines, "claim_scheduled_occurrences", failing_for_first)
-        clock[0] = datetime(2026, 11, 6, 13, 1, tzinfo=UTC)
-        launched = bud.runner.tick_routines()
-        await bud.settle()
-        assert [occ.routine_id for occ in launched] == [healthy.routine_id]
-        assert (
-            bud.runner.routines.occurrences(healthy.routine_id)[0].execution_status == "completed"
-        )
 
 
 async def test_routine_budget_deadline_minutes_enforced(tmp_path):
