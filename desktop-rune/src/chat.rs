@@ -488,6 +488,8 @@ fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
 
 pub fn preview(s: &mut State) {
     crate::home::preview(s);
+    s.snoozed.clear();
+    s.dismissed.clear();
     s.page = Page::Chat;
     s.snapshot = serde_json::from_value(json!({
         "last_seq": 8, "run_active": false, "queue_paused": false, "queued_messages": [],
@@ -496,7 +498,7 @@ pub fn preview(s: &mut State) {
             {"role": "assistant", "seq": 8, "text": "The handoff is **Friday, December 11**, per `northwind.toml`.\n\n```toml\n[handoff]\ndate = \"2026-12-11\"\nmilestones = 4  # Includes final review\n```"}
         ],
         "pending_approvals": [{"approval_id": "preview", "tool": "send_email", "args": {},
-            "preview": {"source": "gmail", "subject": "Northwind milestone check-in", "messages":[{"to":["priya.shah@northwind.com"]}],
+            "preview": {"source": "gmail", "sender_name": "Priya Nair", "cc_label": "Cc, Bcc (1)", "subject": "Northwind milestone check-in", "messages":[{"to":["priya.shah@northwind.com"]}],
                 "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday, Dec 11. I’ll send the milestone list ahead of our sync."}}]
     })).expect("valid chat scene");
     s.activities.push(Activity {

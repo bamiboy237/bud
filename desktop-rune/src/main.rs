@@ -16,40 +16,233 @@ mod theme;
 use std::path::Path;
 
 use rune::render::{cpu_boot, write_png};
-use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, Tx, col, row};
+use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 use state::{Page, State, browser_active, items, string};
 use theme::{
-    BODY, LABEL, META, TITLE, Theme, button, content, hairline, icon_button, label, space,
+    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, LABEL, META, MICRO,
+    ROW_TITLE, TITLE, Theme, action, button, content, ghost_icon, hairline, icon, icon_button,
+    label, space,
 };
 
-const HOME: &str = "M2.9 9.2 10 3l7.1 6.2 M4.7 8v8.5h4.1v-4.8h2.4v4.8h4.1V8";
+const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
 const CHAT: &str = "M16.9 9.3a6.9 6.9 0 0 1-7 6.6c-.9 0-1.8-.2-2.6-.5L3 16.7l1.2-3.6A6.7 6.7 0 0 1 3 9.3a7 7 0 0 1 13.9 0Z";
-const ROUTINES: &str = "M16.8 10a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 0 1 13.6 0Z M10 6v4l2.6 1.8";
-const SETTINGS: &str = "M8.6 3h2.8l.5 2 1.3.6 1.9-1 2 2-1 1.9.5 1.4 2 .5v2.7l-2 .5-.6 1.3 1 1.8-1.9 1.9-1.9-.9-1.3.5-.5 2H8.6l-.5-2-1.3-.5-1.9.9L3 16.7l1-1.8-.6-1.3-2-.5v-2.7l2-.5.5-1.4-1-1.9 2-2 1.9 1L8 5z M12.3 11.7a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0Z";
+const ROUTINES: &str = ICON_CLOCK;
+const SETTINGS: &str = ICON_SLIDERS;
 const BROWSER: &str =
     "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z M3 10h14 M10 3c4 4 4 10 0 14-4-4-4-10 0-14Z";
 
-fn rail(s: &State, t: Theme) -> El {
-    let nav = |title, icon, page| {
-        icon_button(title, icon, t, s.page == page).on_press(move |s: &mut State| s.navigate(page))
+fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Theme) -> El {
+    let mut item = action(title, t)
+        .w_full()
+        .h(33.0)
+        .px(10.0)
+        .gap(10.0)
+        .radius(6.0)
+        .fill(if active {
+            t.fill
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if active { t.fill } else { t.fill.alpha(0.6) })
+        .a11y_selected(active)
+        .child(icon(glyph, if active { t.ink } else { t.rail_icon }))
+        .child(
+            label(
+                title,
+                if active { ROW_TITLE } else { LABEL },
+                if active { t.ink } else { t.secondary },
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate_fade(),
+        );
+    if let Some(tail) = trailing {
+        item = item.child(tail);
+    }
+    item
+}
+
+fn routines_badge(s: &State, t: Theme) -> Option<El> {
+    let list = items(&s.doc("routines")["routines"]);
+    let count = if !list.is_empty() {
+        list.iter()
+            .filter(|r| string(r, "pause_reason") == "uncertain" || string(r, "status") == "active")
+            .count() as u64
+    } else {
+        s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
     };
-    let mut rail = col()
-        .key("rail")
-        .w(52.0)
+    (count > 0).then(|| {
+        row()
+            .min_w(18.0)
+            .h(18.0)
+            .px(5.0)
+            .radius(9.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(t.rose_bg)
+            .child(label(count.to_string(), MICRO, t.rose))
+    })
+}
+
+fn sidebar(s: &State, t: Theme) -> El {
+    let toggle = ghost_icon("toggle-sidebar", "Toggle sidebar", ICON_SIDEBAR, t).on_press(
+        |s: &mut State, tx: &mut Tx| {
+            s.sidebar_collapsed = !s.sidebar_collapsed;
+            tx.animated();
+        },
+    );
+    if s.sidebar_collapsed {
+        let nav = |title, glyph, page| {
+            icon_button(title, glyph, t, s.page == page)
+                .on_press(move |s: &mut State| s.navigate(page))
+        };
+        let mut rail = col()
+            .key("sidebar")
+            .w(52.0)
+            .h_full()
+            .shrink_by(0.0)
+            .py(12.0)
+            .gap(7.0)
+            .items_center()
+            .fill(t.rail)
+            .child(toggle)
+            .child(nav("Home", HOME, Page::Home))
+            .child(
+                icon_button("New chat", ICON_COMPOSE, t, s.page == Page::Chat)
+                    .on_press(|s: &mut State| s.open_chat(None)),
+            )
+            .child(nav("Routines", ROUTINES, Page::Routines))
+            .child(space());
+        if browser_active(s.doc("browser/view")) {
+            rail = rail.child(nav("Browser", BROWSER, Page::Browser));
+        }
+        return rail.child(nav("Settings", SETTINGS, Page::Settings));
+    }
+
+    let owner = string(s.doc("settings"), "owner_name");
+    let host_line = if owner.is_empty() {
+        "Local Mac".to_owned()
+    } else {
+        format!("{owner} · Local Mac")
+    };
+    let quick = col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            nav_row("New chat", ICON_COMPOSE, false, None, t)
+                .on_press(|s: &mut State| s.open_chat(None)),
+        )
+        .child(
+            nav_row(
+                "Commands",
+                ICON_SEARCH,
+                false,
+                Some(label("⌘K", MICRO.mono(), t.muted).shrink_by(0.0)),
+                t,
+            )
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.palette = Some((TextEdit::default(), 0));
+                tx.focus("palette", true);
+            }),
+        );
+
+    let mut primary = col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            nav_row("Home", HOME, s.page == Page::Home, None, t)
+                .on_press(|s: &mut State| s.navigate(Page::Home)),
+        )
+        .child(
+            nav_row(
+                "Routines",
+                ROUTINES,
+                s.page == Page::Routines,
+                routines_badge(s, t),
+                t,
+            )
+            .on_press(|s: &mut State| s.navigate(Page::Routines)),
+        );
+    if browser_active(s.doc("browser/view")) {
+        primary = primary.child(
+            nav_row("Browser", BROWSER, s.page == Page::Browser, None, t)
+                .on_press(|s: &mut State| s.navigate(Page::Browser)),
+        );
+    }
+
+    let mut top = col()
+        .w_full()
+        .gap(16.0)
+        .child(row().w_full().px(4.0).child(space()).child(toggle))
+        .child(quick)
+        .child(primary);
+
+    let recents = items(&s.doc("sessions")["conversations"]);
+    if !recents.is_empty() {
+        let mut recent_col = col()
+            .w_full()
+            .gap(2.0)
+            .pt(2.0)
+            .child(label("Recents", MICRO, t.muted).px(10.0).pb(2.0));
+        for conv in recents.iter().take(5) {
+            let sid = string(conv, "session_id").to_owned();
+            let title = {
+                let raw = string(conv, "title").trim();
+                if raw.is_empty() { "Untitled chat" } else { raw }
+            };
+            let active = s.page == Page::Chat && s.session == sid;
+            recent_col = recent_col.child(
+                action(title, t)
+                    .key(format!("recent-{sid}"))
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .fill(if active {
+                        t.fill
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(if active { t.fill } else { t.fill.alpha(0.6) })
+                    .child(
+                        label(title, META, if active { t.ink } else { t.secondary })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate_fade(),
+                    )
+                    .on_press(move |s: &mut State| s.open_chat(Some(sid.clone()))),
+            );
+        }
+        top = top.child(recent_col);
+    }
+
+    col()
+        .key("sidebar")
+        .w(240.0)
         .h_full()
         .shrink_by(0.0)
-        .py(12.0)
-        .gap(7.0)
-        .items_center()
+        .px(12.0)
+        .py(14.0)
         .fill(t.rail)
-        .child(nav("Home", HOME, Page::Home))
-        .child(nav("Chat", CHAT, Page::Chat))
-        .child(nav("Routines", ROUTINES, Page::Routines))
-        .child(space());
-    if browser_active(s.doc("browser/view")) {
-        rail = rail.child(nav("Browser", BROWSER, Page::Browser));
-    }
-    rail.child(nav("Settings", SETTINGS, Page::Settings))
+        .child(top)
+        .child(space())
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    nav_row("Settings", SETTINGS, s.page == Page::Settings, None, t)
+                        .on_press(|s: &mut State| s.navigate(Page::Settings)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .px(10.0)
+                        .items_center()
+                        .child(label(host_line, META, t.muted).truncate_fade()),
+                ),
+        )
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -88,8 +281,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .mr(8.0)
         .fill(t.canvas)
         .border(1.0, t.canvas_border)
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(12.0)
+        .clip_rounded(12.0)
         .items_center()
         .child(page);
     if let Some(error) = &s.error {
@@ -109,7 +302,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut app = row().w_full().h_full().fill(t.rail);
     app = if !s.session.is_empty() && !s.needs_onboarding {
-        app.child(rail(s, t))
+        app.child(sidebar(s, t))
     } else {
         app.pl(8.0)
     };
@@ -201,6 +394,7 @@ fn spec() -> AppSpec<State> {
         families: ("Inter", "OpenMono"),
         scenes: &[
             ("home", home::preview),
+            ("home-dark", home::preview_dark),
             ("chat", chat::preview),
             ("gallery", components::gallery_preview),
             ("gallery-light", components::gallery_light_preview),
@@ -457,5 +651,26 @@ mod tests {
         });
         rt.frame(0.016);
         assert!(rt.state.model_menu.is_none());
+    }
+
+    #[test]
+    fn sidebar_toggles_between_expanded_and_collapsed() {
+        let mut state = State::default();
+        home::preview(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(!rt.state.sidebar_collapsed);
+        let (wide, _) = rt.presented("sidebar").unwrap();
+        assert!((wide[2] - 240.0).abs() < 1.0);
+
+        rt.click("toggle-sidebar");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_collapsed);
+        let (slim, _) = rt.presented("sidebar").unwrap();
+        assert!((slim[2] - 52.0).abs() < 1.0, "slim={slim:?}");
     }
 }

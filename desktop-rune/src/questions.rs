@@ -391,7 +391,7 @@ mod tests {
     fn answer_requires_the_viewed_session_and_pending_question() {
         let mut state = State::default();
         crate::home::preview(&mut state);
-        state.snapshot.pending_approvals.push(request());
+        state.snapshot.pending_approvals = vec![request()];
         assert_eq!(
             answer_path(&state, "preview", "decision").as_deref(),
             Some("sessions/preview/approvals/decision/answer")

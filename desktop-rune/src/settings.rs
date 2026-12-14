@@ -257,8 +257,8 @@ pub fn model_popover(s: &State, menu: ModelMenu, t: Theme) -> El {
 
 fn appearance(s: &State, t: Theme) -> El {
     let current = &s.doc("settings")["appearance"];
-    let theme = current["theme"].as_str().unwrap_or("stone");
-    let mode = current["mode"].as_str().unwrap_or("dark");
+    let theme = current["theme"].as_str().unwrap_or("studio");
+    let mode = current["mode"].as_str().unwrap_or("light");
     let system_dark = t.canvas.luminance() < 0.5;
     let preview = |name: &str, key: &str, value: &'static str, swatch: El, active| {
         let key = key.to_owned();
@@ -304,7 +304,7 @@ fn appearance(s: &State, t: Theme) -> El {
         ))
     };
     let themes = row().gap(9.0).children(
-        [("Stone", "stone"), ("Studio", "studio"), ("Paper", "paper")].map(|(name, preset)| {
+        [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")].map(|(name, preset)| {
             preview(name, "theme", preset, sample(preset, mode), theme == preset)
         }),
     );

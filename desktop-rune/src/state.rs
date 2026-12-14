@@ -118,6 +118,11 @@ pub struct State {
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
     pub model_menu: Option<ModelMenu>,
+    pub sidebar_collapsed: bool,
+    pub home_selected: Option<String>,
+    pub snoozed: HashSet<String>,
+    pub show_snoozed: bool,
+    pub dismissed: HashSet<String>,
     session_models: HashMap<String, String>,
     drafts: HashMap<String, SessionDraft>,
     follower: Option<JoinHandle<()>>,
@@ -172,7 +177,11 @@ impl State {
         self.page = page;
         self.error = None;
         match page {
-            Page::Home => self.load("home"),
+            Page::Home => {
+                self.load("home");
+                self.load("sessions");
+                self.load("routines");
+            }
             Page::Routines => self.load("routines"),
             Page::Settings => self.load(self.tab.resource()),
             _ => {}
@@ -191,7 +200,7 @@ impl State {
             return;
         };
         tokio::spawn(async move {
-            let result = if path == "home" {
+            let result = if matches!(path, "home" | "sessions" | "routines") {
                 api.optional_doc(path).await
             } else {
                 api.get(path).await
@@ -530,6 +539,12 @@ impl State {
             self.choices.retain(|key, _| keep_for_approval(key));
             self.fields.retain(|key, _| keep_for_approval(key));
             self.flags.retain(|key| keep_for_approval(key));
+            let keep_item = |key: &str| {
+                key.strip_prefix("approval:")
+                    .is_none_or(|id| pending.iter().any(|card| string(card, "approval_id") == id))
+            };
+            self.snoozed.retain(|key| keep_item(key));
+            self.dismissed.retain(|key| keep_item(key));
             self.snapshot = snapshot;
         }
     }
@@ -543,10 +558,12 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
         .ok_or("Bud did not return a conversation ID.")?
         .to_owned();
     let path = format!("sessions/{session}");
-    let (snapshot, home, settings) = tokio::join!(
+    let (snapshot, home, settings, sessions, routines) = tokio::join!(
         api.get::<Snapshot>(&path),
         api.optional_doc("home"),
-        api.optional_doc("settings")
+        api.optional_doc("settings"),
+        api.optional_doc("sessions"),
+        api.optional_doc("routines"),
     );
     let snapshot = snapshot?;
     let client = api.clone();
@@ -557,7 +574,12 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
         s.select_session(session, snapshot, client, follower);
         s.starting = false;
         s.needs_onboarding = needs_onboarding;
-        for (resource, result) in [("home", home), ("settings", settings)] {
+        for (resource, result) in [
+            ("home", home),
+            ("settings", settings),
+            ("sessions", sessions),
+            ("routines", routines),
+        ] {
             match result {
                 Ok(doc) => s.store(resource, doc),
                 Err(error) => s.error = Some(error),

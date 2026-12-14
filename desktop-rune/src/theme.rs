@@ -8,9 +8,11 @@ use rune::{
 
 use crate::state::{State, string};
 
-pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.7);
+pub const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.5);
+pub const EMAIL_BODY: TextStyle = TextStyle::new(14.5, 400.0).lh(22.0);
 pub const LABEL: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
 pub const ROW_TITLE: TextStyle = TextStyle::new(13.5, 500.0).lh(19.0);
+pub const CARD_HEAD: TextStyle = TextStyle::new(15.5, 600.0).tracking(-0.15).lh(21.0);
 pub const META: TextStyle = TextStyle::new(12.5, 400.0).lh(17.0);
 pub const MICRO: TextStyle = TextStyle::new(11.5, 500.0).lh(15.0);
 pub const TABULAR: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0).features("tnum");
@@ -19,10 +21,24 @@ pub const KPI: TextStyle = TextStyle::new(24.0, 400.0)
     .lh(28.0)
     .features("tnum");
 pub const TITLE: TextStyle = TextStyle::new(19.0, 500.0).lh(26.0);
-pub const HERO: TextStyle = TextStyle::new(25.0, 500.0).tracking(-0.5).lh(32.0);
+pub const HERO: TextStyle = TextStyle::new(34.0, 500.0).tracking(-0.68).lh(40.0);
 pub const MARKDOWN_WEIGHT: f32 = 500.0;
 pub const CHEVRON: &str = "M5 8l5 5 5-5";
-pub const CHECK: &str = "M4 10l4 4 8-8";
+pub const CHECK: &str = "M4.75 10.5L8.25 14L15.25 6.5";
+pub const ICON_MAIL: &str = "M2.75 7C2.75 5.76 3.76 4.75 5 4.75H15C16.24 4.75 17.25 5.76 17.25 7V13C17.25 14.24 16.24 15.25 15 15.25H5C3.76 15.25 2.75 14.24 2.75 13V7Z M3.5 6.25L10 10.75L16.5 6.25";
+pub const ICON_CALENDAR: &str = "M3.25 6.5C3.25 5.26 4.26 4.25 5.5 4.25H14.5C15.74 4.25 16.75 5.26 16.75 6.5V14.5C16.75 15.74 15.74 16.75 14.5 16.75H5.5C4.26 16.75 3.25 15.74 3.25 14.5V6.5Z M3.25 8.25H16.75 M7 2.75V5.25 M13 2.75V5.25";
+pub const ICON_CHECK_CIRCLE: &str =
+    "M16.75 10a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z M7.25 10.25L9.25 12.25L13 8";
+pub const ICON_CLOCK: &str =
+    "M16.75 10a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z M10 6.5V10L12.5 11.5";
+pub const ICON_COMMENT: &str = "M3.75 6.5C3.75 5.12 4.87 4 6.25 4H13.75C15.13 4 16.25 5.12 16.25 6.5V11.5C16.25 12.88 15.13 14 13.75 14H8.5L4.75 16.5V13.6C4.12 13.14 3.75 12.37 3.75 11.5V6.5Z";
+pub const ICON_ARROW_UP_RIGHT: &str = "M6.5 13.5L13.5 6.5 M8 6.5H13.5V12";
+pub const ICON_VIDEO: &str = "M2.75 7.5C2.75 6.4 3.65 5.5 4.75 5.5H10.5C11.6 5.5 12.5 6.4 12.5 7.5V12.5C12.5 13.6 11.6 14.5 10.5 14.5H4.75C3.65 14.5 2.75 13.6 2.75 12.5V7.5Z M12.5 8.75L16.75 6.5V13.5L12.5 11.25";
+pub const ICON_SIDEBAR: &str = "M2.75 6.25C2.75 4.87 3.87 3.75 5.25 3.75H14.75C16.13 3.75 17.25 4.87 17.25 6.25V13.75C17.25 15.13 16.13 16.25 14.75 16.25H5.25C3.87 16.25 2.75 15.13 2.75 13.75V6.25Z M7.75 3.75V16.25";
+pub const ICON_COMPOSE: &str = "M11 4.25H5.75C4.65 4.25 3.75 5.15 3.75 6.25V14.25C3.75 15.35 4.65 16.25 5.75 16.25H13.75C14.85 16.25 15.75 15.35 15.75 14.25V9 M9.25 10.75L15.75 4.25";
+pub const ICON_SEARCH: &str =
+    "M13.7 8.5a5.2 5.2 0 1 1-10.4 0 5.2 5.2 0 0 1 10.4 0Z M12.4 12.4l4.2 4.2";
+pub const ICON_SLIDERS: &str = "M3.75 6.5H16.25 M3.75 13.5H16.25 M9.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z M14.5 13.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z";
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -55,10 +71,14 @@ pub struct Theme {
     pub strong_rule: Color,
     pub fill: Color,
     pub hover: Color,
+    pub primary: Color,
+    pub on_primary: Color,
     pub accent: Color,
     pub good: Color,
     pub warn: Color,
     pub error: Color,
+    pub rose: Color,
+    pub rose_bg: Color,
     pub inverted: Color,
     pub series: [Color; 6],
 }
@@ -70,9 +90,9 @@ fn hex_color(rgb: u32) -> Color {
 impl Theme {
     pub fn new(appearance: &serde_json::Value, system_dark: bool) -> Self {
         let dark = match string(appearance, "mode") {
-            "light" => false,
+            "dark" => true,
             "system" => system_dark,
-            _ => true,
+            _ => false,
         };
         let pick = |light, night| hex_color(if dark { night } else { light });
         match string(appearance, "theme") {
@@ -106,10 +126,14 @@ impl Theme {
                 strong_rule: pick(0xD9D6CE, 0x3B3B35),
                 fill: pick(0xF3F0EA, 0x252521),
                 hover: pick(0xEAE7DF, 0x31312D),
+                primary: pick(0x1C1B1B, 0xD8D4C8),
+                on_primary: pick(0xFDFDFC, 0x141412),
                 accent: pick(0x1C1B1B, 0xD8D4C8),
                 good: pick(0x2F6846, 0x4ADE9F),
                 warn: pick(0x9A6315, 0xD4A14A),
                 error: pick(0xA54453, 0xEC7C8A),
+                rose: pick(0xA54453, 0xEC7C8A),
+                rose_bg: pick(0xF9E4E7, 0x4C242A),
                 inverted: pick(0xFDFDFC, 0x141412),
                 series: [
                     pick(0x3B6EF5, 0x5B86FA),
@@ -120,51 +144,7 @@ impl Theme {
                     pick(0xA54453, 0xEC7C8A),
                 ],
             },
-            "studio" => Self {
-                dark,
-                reduced_motion: false,
-                rail: pick(0xF1EEE4, 0x0F0E0C),
-                canvas: pick(0xFEFCFA, 0x141310),
-                canvas_border: pick(0xDFDCD1, 0x2D2C24),
-                rail_icon: pick(0x66645C, 0x8E8B80),
-                card: pick(0xFFFFFF, 0x1A1A15),
-                card_border: pick(0xD4D1C6, 0x3B3A33),
-                tint_header: pick(0xF7F3EB, 0x20201A),
-                composer: pick(0xFFFFFF, 0x1A1A15),
-                composer_border: pick(0xCECBC0, 0x494840),
-                well: pick(0xF7F3EB, 0x20201A),
-                code: pick(0xF4F0E7, 0x11100D),
-                code_border: pick(0xDCD8CD, 0x313029),
-                floating: pick(0xFEFCFA, 0x1A1A15),
-                switch_off: pick(0x828177, 0x494840),
-                syntax_keyword: pick(0x4E6280, 0x9FB2CF),
-                syntax_string: pick(0x4E6A52, 0x90B094),
-                syntax_literal: pick(0x8C6F42, 0xC2A878),
-                ink: pick(0x393831, 0xE9E5DA),
-                row_ink: pick(0x3F3E37, 0xDDD9CD),
-                prose: pick(0x46453E, 0xD4D0C4),
-                emphasis: pick(0x20201B, 0xFAF8E7),
-                secondary: pick(0x66645C, 0xAEABA1),
-                muted: pick(0x828177, 0x77766D),
-                rule: pick(0xEAE6DA, 0x2B2A23),
-                strong_rule: pick(0xD4D0C4, 0x494840),
-                fill: pick(0xF1EEE4, 0x24231D),
-                hover: pick(0xE6E2D6, 0x2E2D26),
-                accent: pick(0x5F5F52, 0xC8C7B7),
-                good: pick(0x4E6A52, 0x7E967E),
-                warn: pick(0x8C6F42, 0xC2A878),
-                error: pick(0x8D5555, 0xCE8D8D),
-                inverted: pick(0xFEFCFA, 0x0F0E0C),
-                series: [
-                    pick(0x5F6E82, 0x8FA3BD),
-                    pick(0x4E6A52, 0x7E967E),
-                    pick(0x8C6F42, 0xC2A878),
-                    pick(0x746B7D, 0xA89DB3),
-                    pick(0x66645C, 0xAEABA1),
-                    pick(0x8D5555, 0xCE8D8D),
-                ],
-            },
-            _ => Self {
+            "stone" => Self {
                 dark,
                 reduced_motion: false,
                 rail: pick(0xF5F4F2, 0x0C0C0E),
@@ -194,10 +174,14 @@ impl Theme {
                 strong_rule: pick(0xDCDBD5, 0x2E2E34),
                 fill: pick(0xF4F3F0, 0x202024),
                 hover: pick(0xEAE9E4, 0x29292E),
+                primary: pick(0x161615, 0xF2F2F5),
+                on_primary: pick(0xFFFFFF, 0x111113),
                 accent: pick(0x3B6EF5, 0x4F7DF9),
                 good: pick(0x2F6846, 0x4ADE9F),
                 warn: pick(0x9A6315, 0xD4A14A),
                 error: pick(0xB42318, 0xF87171),
+                rose: pick(0x935858, 0xF87171),
+                rose_bg: pick(0xFBE9E8, 0x4A2226),
                 inverted: pick(0xFFFFFF, 0x111113),
                 series: [
                     pick(0x3B6EF5, 0x4F7DF9),
@@ -206,6 +190,54 @@ impl Theme {
                     pick(0x6D5FC7, 0x9A8DF0),
                     pick(0x6B6A66, 0x9898A0),
                     pick(0xB42318, 0xF87171),
+                ],
+            },
+            _ => Self {
+                dark,
+                reduced_motion: false,
+                rail: pick(0xF7F3EB, 0x0F0E0C),
+                canvas: pick(0xF7F7F5, 0x141310),
+                canvas_border: pick(0xDFDDD5, 0x2D2C24),
+                rail_icon: pick(0x66645C, 0xAEABA1),
+                card: pick(0xFFFFFF, 0x1A1A15),
+                card_border: pick(0xEAE8E1, 0x2D2C24),
+                tint_header: pick(0xFAF6F4, 0x201E1B),
+                composer: pick(0xFFFFFF, 0x1A1A15),
+                composer_border: pick(0xDEDBD2, 0x494840),
+                well: pick(0xF7F7F5, 0x20201A),
+                code: pick(0xF4F0E7, 0x11100D),
+                code_border: pick(0xE5E1D6, 0x2D2C24),
+                floating: pick(0xFFFFFF, 0x1A1A15),
+                switch_off: pick(0xBCB9AF, 0x494840),
+                syntax_keyword: pick(0x4E6280, 0x9FB2CF),
+                syntax_string: pick(0x4E6A52, 0x90B094),
+                syntax_literal: pick(0x8C6F42, 0xC2A878),
+                ink: pick(0x393831, 0xE9E5DA),
+                row_ink: pick(0x393831, 0xE9E5DA),
+                prose: pick(0x393831, 0xDDD9CD),
+                emphasis: pick(0x20201B, 0xFAF8E7),
+                secondary: pick(0x66645C, 0xAEABA1),
+                muted: pick(0x828177, 0x77766D),
+                rule: pick(0xECECE8, 0x2B2A23),
+                strong_rule: pick(0xD4D1C6, 0x494840),
+                fill: pick(0xEFECE5, 0x27261F),
+                hover: pick(0xE7E3DA, 0x302F27),
+                primary: pick(0x5F5F52, 0xC8C7B7),
+                on_primary: pick(0xFAF8E7, 0x404135),
+                accent: pick(0x5F5F52, 0xC8C7B7),
+                good: pick(0x4E6A52, 0x7E967E),
+                warn: pick(0x8C6F42, 0xC2A878),
+                error: pick(0x8D5555, 0xCE8D8D),
+                rose: pick(0x935858, 0xCE8D8D),
+                rose_bg: pick(0xFFDAD9, 0x6A3839),
+                inverted: pick(0xFAF8E7, 0x404135),
+                series: [
+                    pick(0x5F6E82, 0x8FA3BD),
+                    pick(0x4E6A52, 0x7E967E),
+                    pick(0x8C6F42, 0xC2A878),
+                    pick(0x746B7D, 0xA89DB3),
+                    pick(0x66645C, 0xAEABA1),
+                    pick(0x8D5555, 0xCE8D8D),
                 ],
             },
         }
@@ -269,11 +301,14 @@ pub fn hairline(t: Theme) -> El {
 }
 
 pub fn card(t: Theme) -> El {
-    col()
-        .w_full()
-        .radius(12.0)
-        .fill(t.card)
-        .border(1.0, t.card_border)
+    let base = col().w_full().radius(14.0).fill(t.card);
+    if t.dark {
+        base.border(1.0, t.card_border)
+            .shadow(6.0, 18.0, Color::BLACK.alpha(0.28))
+    } else {
+        base.border(1.0, t.ink.alpha(0.05))
+            .shadow(5.0, 16.0, t.ink.alpha(0.055))
+    }
 }
 
 pub fn space() -> El {
@@ -286,25 +321,42 @@ pub fn content(width: f32) -> El {
 
 pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
     let title = title.into();
-    let fill = if primary { t.ink } else { t.fill };
+    let fill = if primary { t.primary } else { t.well };
+    let border = if primary { t.primary } else { t.rule };
     action(&title, t)
         .center()
-        .h(30.0)
+        .h(32.0)
         .min_w(44.0)
-        .px(11.0)
+        .px(14.0)
+        .radius(8.0)
         .fill(fill)
-        .border(1.0, if primary { t.ink } else { t.strong_rule })
-        .hover_fill(if primary { fill.alpha(0.91) } else { t.hover })
-        .press_fill(if primary {
-            fill.alpha(0.80)
-        } else {
-            t.strong_rule
-        })
+        .border(1.0, border)
+        .hover_fill(if primary { fill.alpha(0.90) } else { t.fill })
+        .press_fill(if primary { fill.alpha(0.80) } else { t.hover })
         .child(label(
             title,
             LABEL,
-            if primary { t.inverted } else { t.row_ink },
+            if primary { t.on_primary } else { t.ink },
         ))
+}
+
+pub fn ghost_icon(key: impl Into<String>, title: impl Into<String>, path: &str, t: Theme) -> El {
+    let title = title.into();
+    el().key(key.into())
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .focus_ring(1.0, 1.0, t.accent)
+        .cursor(Cursor::Pointer)
+        .size(28.0, 28.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(7.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(t.fill)
+        .press_fill(t.hover)
+        .motion(motion::SNAPPY)
+        .child(icon(path, t.secondary))
 }
 
 pub fn action(title: &str, t: Theme) -> El {

@@ -6,8 +6,8 @@ use crate::{
     chat,
     state::{State, string},
     theme::{
-        KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, badge, card, dither_backdrop, dot,
-        hairline, inline, label, paragraph, section_header,
+        CARD_HEAD, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, badge, card,
+        dither_backdrop, dot, hairline, inline, label, paragraph, section_header,
     },
 };
 
@@ -262,27 +262,9 @@ fn table_cell(text: &str, idx: usize, style: rune::tok::TextStyle, color: Color)
 fn boxed(t: Theme) -> El {
     col()
         .w_full()
-        .radius(8.0)
+        .radius(10.0)
         .border(1.0, t.rule)
-        .clip_rounded(8.0)
-}
-
-fn hairline_box(header: Option<El>, items: Vec<El>, footer: Option<El>, t: Theme) -> El {
-    let has_header = header.is_some();
-    let mut out = boxed(t);
-    if let Some(h) = header {
-        out = out.child(h);
-    }
-    for (idx, item) in items.into_iter().enumerate() {
-        if has_header || idx > 0 {
-            out = out.child(hairline(t));
-        }
-        out = out.child(item);
-    }
-    if let Some(f) = footer {
-        out = out.child(hairline(t)).child(f);
-    }
-    out
+        .clip_rounded(10.0)
 }
 
 pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
@@ -290,7 +272,7 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
         let title = string(raw, "title");
         return card(t)
             .key("surface-fallback")
-            .padding(14.0)
+            .padding(20.0)
             .gap(6.0)
             .child(label(
                 if title.trim().is_empty() {
@@ -325,17 +307,16 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
     }
     card(t)
         .key(format!("surface-{}", spec.surface_id))
-        .padding(14.0)
-        .gap(12.0)
+        .padding(20.0)
+        .gap(14.0)
         .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(label(&spec.title, ROW_TITLE, t.ink).grow(1.0).min_w(0.0))
+                .child(label(&spec.title, CARD_HEAD, t.ink).grow(1.0).min_w(0.0))
                 .child(status),
         )
-        .child(hairline(t))
         .child(ctx.render(&spec.root))
 }
 
@@ -367,11 +348,11 @@ impl RenderCtx<'_> {
         let items: Vec<El> = children.iter().map(|c| self.render(c)).collect();
         let mut shell = card(t)
             .fill(if tone == "subtle" { t.well } else { t.card })
-            .clip_rounded(12.0);
+            .clip_rounded(14.0);
         if *shader_backdrop {
             shell = shell.child(dither_backdrop(t));
         }
-        let mut inner = col().w_full().gap(10.0);
+        let mut inner = col().w_full().gap(14.0);
         if let Some(heading) = title
             .as_deref()
             .or_else(|| surface_hdr.as_ref().map(|(h, _)| *h))
@@ -380,34 +361,30 @@ impl RenderCtx<'_> {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(label(heading, ROW_TITLE, t.ink).grow(1.0).min_w(0.0));
+                .child(label(heading, CARD_HEAD, t.ink).grow(1.0).min_w(0.0));
             if let Some((_, b)) = surface_hdr {
                 hdr = hdr.child(b);
             }
-            let mut top = col().w_full().gap(3.0).child(hdr);
+            let mut top = col().w_full().gap(4.0).child(hdr);
             if let Some(sub) = subtitle {
                 top = top.child(paragraph(sub, t.secondary));
             }
             if tone == "accent" {
                 let hdr_band = col()
                     .w_full()
-                    .px(14.0)
-                    .py(10.0)
+                    .px(20.0)
+                    .py(12.0)
                     .fill(t.tint_header)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
                     .child(top);
                 return shell.child(
                     inner
                         .child(hdr_band)
-                        .child(col().w_full().px(14.0).pb(14.0).gap(10.0).children(items)),
+                        .child(col().w_full().px(20.0).pb(20.0).gap(14.0).children(items)),
                 );
             }
             inner = inner.child(top);
-            if !items.is_empty() {
-                inner = inner.child(hairline(t));
-            }
         }
-        shell.child(inner.children(items).padding(14.0))
+        shell.child(inner.children(items).padding(20.0))
     }
 
     fn render(&mut self, node: &UiNode) -> El {
@@ -448,11 +425,10 @@ impl RenderCtx<'_> {
             } => {
                 let mut out = col()
                     .w_full()
-                    .padding(11.0)
+                    .padding(12.0)
                     .gap(4.0)
-                    .radius(8.0)
+                    .radius(10.0)
                     .fill(t.well)
-                    .border(1.0, t.rule)
                     .child(label(title, MICRO, t.muted).truncate_fade())
                     .child(label(value, KPI, t.ink).truncate_fade());
                 if let Some(d) = delta {
@@ -551,6 +527,7 @@ impl RenderCtx<'_> {
             .px(10.0)
             .py(7.0)
             .gap(8.0)
+            .radius(8.0)
             .fill(t.well)
             .children(
                 columns
@@ -558,30 +535,27 @@ impl RenderCtx<'_> {
                     .enumerate()
                     .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.muted)),
             );
-        let body: Vec<El> = rows
-            .iter()
-            .map(|cells| {
-                row()
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .gap(8.0)
-                    .children(cells.iter().enumerate().map(|(i, val)| {
-                        let is_num = val
-                            .trim_start_matches(['$', '-', '+', '~'])
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_digit());
-                        table_cell(
-                            val,
-                            i,
-                            if is_num { TABULAR } else { META },
-                            if i == 0 { t.ink } else { t.prose },
-                        )
-                    }))
-            })
-            .collect();
-        let tbl = hairline_box(Some(hdr), body, None, t);
+        let mut tbl = col().w_full().child(hdr);
+        for (idx, cells) in rows.iter().enumerate() {
+            if idx > 0 {
+                tbl = tbl.child(hairline(t));
+            }
+            tbl = tbl.child(row().w_full().px(10.0).py(8.0).gap(8.0).children(
+                cells.iter().enumerate().map(|(i, val)| {
+                    let is_num = val
+                        .trim_start_matches(['$', '-', '+', '~'])
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit());
+                    table_cell(
+                        val,
+                        i,
+                        if is_num { TABULAR } else { META },
+                        if i == 0 { t.ink } else { t.prose },
+                    )
+                }),
+            ));
+        }
         match caption {
             Some(c) => col()
                 .w_full()
@@ -684,48 +658,46 @@ impl RenderCtx<'_> {
 
     fn diff(&self, reference: Option<&str>, rows: &[DiffRow], note: Option<&str>) -> El {
         let t = self.theme;
-        let hdr = reference.map(|r| {
-            row()
-                .w_full()
-                .px(12.0)
-                .py(8.0)
-                .fill(t.tint_header)
-                .child(label(r, META, t.accent).truncate_fade())
-        });
-        let items: Vec<El> = rows
-            .iter()
-            .map(|item| {
+        let mut out = col().w_full().gap(10.0);
+        if let Some(r) = reference {
+            out = out.child(label(r, META, t.secondary).truncate_fade());
+        }
+        for item in rows {
+            let after_low = item.after.trim().to_ascii_lowercase();
+            let after_col = if after_low.contains("ready")
+                || after_low.contains("done")
+                || after_low.contains("in progress")
+                || after_low.contains("approved")
+            {
+                t.good
+            } else {
+                t.ink
+            };
+            out = out.child(
                 row()
                     .w_full()
-                    .px(12.0)
-                    .py(7.0)
-                    .gap(10.0)
+                    .gap(12.0)
                     .items_center()
                     .child(
-                        label(&item.label, META, t.muted)
-                            .w(88.0)
+                        label(&item.label, META, t.secondary)
+                            .w(108.0)
                             .shrink_by(0.0)
                             .truncate_fade(),
                     )
-                    .child(label(&item.before, META, t.muted).truncate_fade())
+                    .child(label(&item.before, LABEL, t.secondary).truncate_fade())
                     .child(label("→", META, t.muted).shrink_by(0.0))
                     .child(
-                        label(&item.after, LABEL, t.ink)
+                        label(&item.after, LABEL, after_col)
                             .grow(1.0)
                             .min_w(0.0)
                             .truncate_fade(),
-                    )
-            })
-            .collect();
-        let footer = note.map(|n| {
-            col()
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .fill(t.well)
-                .child(paragraph(n, t.prose))
-        });
-        hairline_box(hdr, items, footer, t)
+                    ),
+            );
+        }
+        if let Some(n) = note {
+            out = out.child(paragraph(n, t.secondary));
+        }
+        out
     }
 
     fn artifact(&mut self, title: &str, path: &str, kind_label: &str, excerpt: Option<&str>) -> El {
@@ -793,7 +765,7 @@ pub fn gallery_surfaces() -> Vec<Value> {
                 {"label":"Mon","value":410},{"label":"Tue","value":365},{"label":"Wed","value":390},{"label":"Thu","value":280},{"label":"Fri","value":240}]},
             {"kind":"table","columns":["Service","Status","P95","Owner"],"rows":[
                 ["Gmail Drafts","Ready","142 ms","Priya Nair"],["Linear Sync","Pending","218 ms","Dana Kim"],["Calendar","Ready","96 ms","Viktor"]]},
-            {"kind":"diff","reference":"GLASS-412 Pricing page for launch ->","rows":[
+            {"kind":"diff","reference":"GLASS-412 Pricing page for launch →","rows":[
                 {"label":"Assignee","before":"Unassigned","after":"Dana Kim"},{"label":"Due","before":"None","after":"Thu, Nov 12"},
                 {"label":"Status","before":"Triage","after":"In progress"}]}]}},
         {"surface_id":"handoff-artifact","surface":"chat","title":"Workspace file","status":"done",
@@ -842,18 +814,27 @@ fn init_gallery(s: &mut State, mode: &str) {
     s.page = crate::state::Page::Gallery;
     s.docs.insert(
         "settings",
-        json!({"default_model": "gpt-6-luna", "appearance": {"theme": "stone", "mode": mode}}),
+        json!({"owner_name": "Alex", "default_model": "gpt-6-luna", "appearance": {"theme": "studio", "mode": mode}}),
     );
     s.snapshot.surfaces = gallery_surfaces();
     s.snapshot.pending_approvals.push(json!({
         "approval_id": "linear-sync",
         "tool": "update_linear_issue",
+        "title": "Two launch decisions",
         "grantable": true,
-        "reference": "GLASS-412 Pricing page for launch ->",
+        "reference": "GLASS-412 Pricing page for launch →",
         "review": {"reason": "Updating ticket metadata from #launch-glass triage."},
+        "preview": {
+            "rows": [
+                {"label": "Owner", "before": "Unassigned", "after": "Dana Kim"},
+                {"label": "Handoff date", "before": "TBD", "after": "Dec 11 · 4 milestones"},
+                {"label": "Status", "before": "Triage", "after": "Ready for review"}
+            ]
+        },
         "args": {
-            "assignee": {"before": "Unassigned", "after": "Dana Kim"},
-            "priority": {"before": "No priority", "after": "High"}
+            "owner": {"before": "Unassigned", "after": "Dana Kim"},
+            "handoff_date": {"before": "TBD", "after": "Dec 11 · 4 milestones"},
+            "status": {"before": "Triage", "after": "Ready for review"}
         }
     }));
 }
