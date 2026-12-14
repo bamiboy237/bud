@@ -1,18 +1,16 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use rune::{
-    El, GrowthSpec, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input, tok::motion,
-};
-use serde_json::{Value, json};
+use rune::{El, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input};
+use serde_json::json;
 
 use crate::{
-    state::{Activity, ModelMenu, Page, State, items, string},
+    cards,
+    state::{Activity, ModelMenu, Page, State, string},
     theme::{
-        BODY, CHEVRON, LABEL, MARKDOWN_WEIGHT, META, ROW_TITLE, Theme, action, button, card,
-        content, dot, hairline, icon, inline, label, paragraph, space,
+        BODY, LABEL, MARKDOWN_WEIGHT, META, Theme, action, button, card, content, dot, hairline,
+        icon, inline, label, paragraph, space,
     },
 };
 
-const TOOL: &str = "M4 5h12v10H4z M6.8 8l2 2-2 2 M10.5 12h2.7";
 const SEND: &str = "M10 15V5 M5.5 9.5 10 5l4.5 4.5";
 
 pub fn view(s: &State, t: Theme) -> El {
@@ -26,7 +24,7 @@ pub fn view(s: &State, t: Theme) -> El {
         );
         while let Some(call) = activities.next_if(|call| turn.seq.is_some_and(|seq| call.seq < seq))
         {
-            timeline = timeline.child(activity(s, call, t));
+            timeline = timeline.child(cards::activity(s, call, t));
         }
         timeline = timeline.child(if turn.role == "user" {
             row().key(key).w_full().justify_end().child(
@@ -46,7 +44,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 .w_full()
         });
     }
-    timeline = timeline.children(activities.map(|call| activity(s, call, t)));
+    timeline = timeline.children(activities.map(|call| cards::activity(s, call, t)));
     if !s.stream.is_empty() {
         timeline = timeline.child(
             col().key("live-reply").w_full().gap(5.0).child(markdown(
@@ -62,7 +60,7 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
     for card in &s.snapshot.pending_approvals {
-        timeline = timeline.child(approval(s, card, t));
+        timeline = timeline.child(cards::approval(s, card, t));
     }
     for item in &s.snapshot.pending_setup {
         let capability = string(item, "capability");
@@ -244,164 +242,6 @@ pub fn composer(s: &State, t: Theme) -> El {
             .child(auto_grow(field, 1, 5).min_w(0.0).px(7.0))
             .child(footer.child(send)),
     )
-}
-
-fn activity(s: &State, call: &Activity, t: Theme) -> El {
-    let seq = call.seq;
-    let open = s.disclosed.contains(&seq);
-    let title = call.title.replace('_', " ");
-    let summary = match call.result.as_ref().map(|(outcome, _)| outcome.as_str()) {
-        Some("success") => "Completed",
-        Some("failed") => "Failed",
-        Some("denied") => "Denied",
-        Some("retried") => "Retried",
-        Some(_) => "Returned",
-        None => "Requested",
-    };
-    let trigger = action(&title, t)
-        .key("activity-trigger")
-        .w_full()
-        .h(29.0)
-        .gap(8.0)
-        .px(8.0)
-        .a11y_selected(open)
-        .label(format!(
-            "{title}, {summary}, {}",
-            if open { "expanded" } else { "collapsed" }
-        ))
-        .child(icon(TOOL, t.rail_icon))
-        .child(label(title, LABEL, t.row_ink).truncate_fade())
-        .child(label(summary, META, t.muted))
-        .child(space())
-        .child(
-            icon(CHEVRON, t.muted)
-                .key("disclosure")
-                .size(12.0, 12.0)
-                .rotate(if open { std::f32::consts::PI } else { 0.0 })
-                .rotate_motion(motion::SNAPPY),
-        )
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if !s.disclosed.remove(&seq) {
-                s.disclosed.insert(seq);
-            }
-            tx.animated();
-        });
-    let mut row = col()
-        .key(format!("activity-{seq}"))
-        .w_full()
-        .gap(4.0)
-        .growth(GrowthSpec {
-            spring: motion::SNAPPY,
-            ..Default::default()
-        })
-        .child(trigger);
-    if open {
-        let mut details = col()
-            .key("activity-details")
-            .w_full()
-            .gap(7.0)
-            .padding(9.0)
-            .ml(8.0)
-            .radius(6.0)
-            .fill(t.well)
-            .border(1.0, t.rule);
-        if !call.args.is_null() {
-            details = details.child(
-                label(
-                    serde_json::to_string_pretty(&call.args).unwrap_or_default(),
-                    META.mono(),
-                    t.prose,
-                )
-                .w_full()
-                .wrap_anywhere()
-                .selectable(true),
-            );
-        }
-        if let Some((_, result)) = &call.result {
-            details = details.child(
-                label(result, META.mono(), t.secondary)
-                    .w_full()
-                    .wrap_anywhere()
-                    .selectable(true),
-            );
-        }
-        row = row.child(details);
-    }
-    row
-}
-
-fn approval(s: &State, approval: &Value, t: Theme) -> El {
-    let id = string(approval, "approval_id");
-    let tool = string(approval, "tool");
-    if tool == "ask_user" {
-        return crate::questions::view(s, approval, t);
-    }
-    let mut card = card(t)
-        .key(format!("approval-{id}"))
-        .max_w(460.0)
-        .gap(10.0)
-        .padding(12.0);
-    let preview = &approval["preview"];
-    let title = match tool {
-        "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".to_owned(),
-        "GMAIL_REPLY_TO_THREAD" => "Reply to email".to_owned(),
-        _ => tool.to_lowercase().replace('_', " "),
-    };
-    card = card.child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(dot(t.accent, 6.0))
-            .child(label(title, ROW_TITLE, t.row_ink))
-            .child(space())
-            .child(label("Approval required", META, t.muted)),
-    );
-    let mut details = Vec::new();
-    if let Some(subject) = preview["subject"].as_str() {
-        details.push(label(subject, ROW_TITLE, t.row_ink).w_full().wrap());
-    }
-    for (key, name) in [("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] {
-        let recipients: Vec<_> = items(&preview["messages"])
-            .iter()
-            .flat_map(|message| items(&message[key]))
-            .filter_map(Value::as_str)
-            .collect();
-        if !recipients.is_empty() {
-            details.push(label(format!("{name}  {}", recipients.join(", ")), META, t.muted).wrap());
-        }
-    }
-    let body = preview["proposed_body_text"]
-        .as_str()
-        .or(preview["unavailable_reason"].as_str());
-    if let Some(body) = body {
-        details.push(paragraph(body, t.prose).selectable(true));
-    } else if let Some(args) = approval["args"].as_object() {
-        details.extend(args.iter().map(|(key, value)| {
-            let value = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            paragraph(format!("{}  {value}", key.replace('_', " ")), t.prose).selectable(true)
-        }));
-    }
-    if !details.is_empty() {
-        card = card.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(8.0)
-                .fill(t.well)
-                .border(1.0, t.rule)
-                .children(details),
-        );
-    }
-    card.child(row().justify_end().gap(8.0).children([("Deny", false), ("Approve", true)].map(|(title, approved)| {
-        let endpoint = format!("approvals/{id}");
-        button(title, t, approved).disabled(s.busy).on_press(move |s: &mut State| {
-            s.session_action(&endpoint, Some(json!({"approved": approved, "origin": {"channel": "desktop", "client_id": "bud-rune"}})));
-        })
-    })))
 }
 
 pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
@@ -656,8 +496,8 @@ pub fn preview(s: &mut State) {
             {"role": "assistant", "seq": 8, "text": "The handoff is **Friday, December 11**, per `northwind.toml`.\n\n```toml\n[handoff]\ndate = \"2026-12-11\"\nmilestones = 4  # Includes final review\n```"}
         ],
         "pending_approvals": [{"approval_id": "preview", "tool": "send_email", "args": {},
-            "preview": {"subject": "Northwind milestone check-in", "messages":[{"to":["Priya Nair"]}],
-                "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday. I’ll send the milestone list ahead of our sync."}}]
+            "preview": {"source": "gmail", "subject": "Northwind milestone check-in", "messages":[{"to":["priya.shah@northwind.com"]}],
+                "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday, Dec 11. I’ll send the milestone list ahead of our sync."}}]
     })).expect("valid chat scene");
     s.activities.push(Activity {
         seq: 4,

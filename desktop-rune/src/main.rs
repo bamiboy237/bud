@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod cards;
 mod chat;
 mod components;
 mod home;

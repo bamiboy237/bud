@@ -810,6 +810,17 @@ fn init_gallery(s: &mut State, mode: &str) {
         json!({"appearance": {"theme": "stone", "mode": mode}}),
     );
     s.snapshot.surfaces = gallery_surfaces();
+    s.snapshot.pending_approvals.push(json!({
+        "approval_id": "linear-sync",
+        "tool": "update_linear_issue",
+        "grantable": true,
+        "reference": "GLASS-412 Pricing page for launch ->",
+        "review": {"reason": "Updating ticket metadata from #launch-glass triage."},
+        "args": {
+            "assignee": {"before": "Unassigned", "after": "Dana Kim"},
+            "priority": {"before": "No priority", "after": "High"}
+        }
+    }));
 }
 
 pub fn gallery_preview(s: &mut State) {
@@ -848,5 +859,19 @@ mod tests {
             .headless_runtime((720.0, 510.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("surface-fallback").is_some());
+    }
+
+    #[test]
+    fn gallery_and_light_scenes_render_without_error() {
+        for mode_setup in [gallery_preview, gallery_light_preview] {
+            let mut state = State::default();
+            mode_setup(&mut state);
+            let mut rt = crate::app()
+                .init(move || state)
+                .headless_runtime((1120.0, 780.0), Env::default());
+            rt.frame(0.0);
+            assert!(rt.find("surface-weekly-usage").is_some());
+            assert!(rt.find("surface-latency-and-files").is_some());
+        }
     }
 }
