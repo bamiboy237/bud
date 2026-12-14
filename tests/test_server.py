@@ -388,6 +388,46 @@ async def test_session_model_http_reset_preserves_response_shape(monkeypatch):
         assert "model" not in (await client.get(path)).json()
 
 
+def test_native_question_contract_over_authenticated_http(tmp_path):
+    with running(tmp_path) as server:
+        session = server.request("POST", "/sessions", status=201)["session_id"]
+        other = server.request("POST", "/sessions", status=201)["session_id"]
+        path = f"/sessions/{session}"
+        server.request(
+            "POST",
+            f"{path}/messages",
+            status=202,
+            json={"text": "Prepare a renewal deck", "message_id": "deck-request"},
+        )
+        [pending] = server.wait(
+            lambda: server.snapshot(session)["pending_approvals"], "model-generated question"
+        )
+        assert pending["tool"] == "ask_user"
+        [question] = pending["args"]["questions"]
+        assert question["context"] == "The client version leaves out internal pricing notes."
+        assert question["options"] == [{"label": "Client"}, {"label": "Internal team"}]
+
+        suffix = f"/approvals/{pending['approval_id']}"
+        body = {
+            "answers": [{"header": "Audience", "selected": ["Client"]}],
+            "origin": {"channel": "desktop", "client_id": "bud-rune"},
+        }
+        server.request("POST", f"/sessions/{other}{suffix}/answer", status=404, json=body)
+        server.request("POST", path + suffix, status=409, json={"approved": True})
+        assert server.request("POST", f"{path}{suffix}/answer", json=body) == {"answered": True}
+
+        def resumed():
+            state = server.snapshot(session)
+            return (
+                not state["pending_approvals"]
+                and not state["run_active"]
+                and state["transcript"][-1]["text"].endswith("Answer: Client")
+            )
+
+        server.wait(resumed, "original agent received the selected answer")
+        assert server.request("POST", f"{path}{suffix}/answer", json=body) == {"answered": False}
+
+
 def start_report(server: ServerProcess) -> tuple[str, dict]:
     session = server.request("POST", "/sessions", status=201)["session_id"]
     server.request(

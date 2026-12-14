@@ -8,7 +8,7 @@ use crate::{
     state::{Activity, ModelMenu, Page, State, items, string},
     theme::{
         BODY, CHEVRON, LABEL, MARKDOWN_WEIGHT, META, ROW_TITLE, Theme, action, button, card,
-        content, dot, hairline, icon, inline, input, label, paragraph, space,
+        content, dot, hairline, icon, inline, label, paragraph, space,
     },
 };
 
@@ -324,23 +324,14 @@ fn activity(s: &State, call: &Activity, t: Theme) -> El {
 fn approval(s: &State, approval: &Value, t: Theme) -> El {
     let id = string(approval, "approval_id");
     let tool = string(approval, "tool");
+    if tool == "ask_user" {
+        return crate::questions::view(s, approval, t);
+    }
     let mut card = card(t)
         .key(format!("approval-{id}"))
         .max_w(460.0)
         .gap(10.0)
         .padding(12.0);
-    if tool == "ask_user" {
-        return card
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(dot(t.accent, 6.0))
-                    .child(label("Question", LABEL, t.ink)),
-            )
-            .child(question(s, approval, t));
-    }
-
     let preview = &approval["preview"];
     let title = match tool {
         "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".to_owned(),
@@ -402,71 +393,6 @@ fn approval(s: &State, approval: &Value, t: Theme) -> El {
             s.session_action(&endpoint, Some(json!({"approved": approved, "origin": {"channel": "desktop", "client_id": "bud-rune"}})));
         })
     })))
-}
-
-fn question(s: &State, approval: &Value, t: Theme) -> El {
-    let id = string(approval, "approval_id");
-    let args = &approval["args"];
-    let legacy;
-    let questions = if args["questions"].is_array() {
-        items(&args["questions"])
-    } else {
-        legacy = [json!({"header": "Question", "question": args["question"],
-            "options": items(&args["choices"]).iter().map(|v| json!({"label":v})).collect::<Vec<_>>()})];
-        &legacy
-    };
-
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .padding(9.0)
-        .radius(8.0)
-        .fill(t.well)
-        .border(1.0, t.rule);
-    let mut answers = Vec::new();
-    let mut complete = true;
-    for (index, question) in questions.iter().enumerate() {
-        let key = format!("answer-{id}-{index}");
-        let multi = question["multi_select"] == true;
-        let selected = s.choices.get(&key).cloned().unwrap_or_default();
-        let custom = s.field(&key);
-        complete &= !selected.is_empty() || !custom.is_empty();
-        answers.push(json!({"header": question["header"],
-            "selected": if custom.is_empty() { selected.clone() } else { Vec::new() },
-            "custom": (!custom.is_empty()).then_some(custom)}));
-
-        let mut options = row().gap(6.0).flex_wrap();
-        for option in items(&question["options"]) {
-            let value = string(option, "label").to_owned();
-            let active = selected.contains(&value) && custom.is_empty();
-            let key = key.clone();
-            options = options.child(
-                button(&value, t, active)
-                    .help(string(option, "description"))
-                    .on_press(move |s: &mut State| {
-                        s.fields.remove(&key);
-                        let picked = s.choices.entry(key.clone()).or_default();
-                        if let Some(index) = picked.iter().position(|v| v == &value) {
-                            picked.remove(index);
-                        } else {
-                            if !multi {
-                                picked.clear();
-                            }
-                            picked.push(value.clone());
-                        }
-                    }),
-            );
-        }
-        body = body
-            .child(paragraph(string(question, "question"), t.ink))
-            .child(options)
-            .child(input(s, key, "Your answer", t).w_full().single_line());
-    }
-    let endpoint = format!("approvals/{id}/answer");
-    body.child(row().justify_end().child(button("Answer", t, true).disabled(!complete || s.busy)
-        .on_press(move |s: &mut State| {
-            s.session_action(&endpoint, Some(json!({"answers": answers, "origin": {"channel": "desktop", "client_id": "bud-rune"}})));
-        })))
 }
 
 fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {

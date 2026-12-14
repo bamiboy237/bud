@@ -187,7 +187,11 @@ impl State {
             return;
         };
         tokio::spawn(async move {
-            let result = api.get(path).await;
+            let result = if path == "home" {
+                api.optional_doc(path).await
+            } else {
+                api.get(path).await
+            };
             handle.update(move |s, _| match result {
                 Ok(doc) => s.store(path, doc),
                 Err(error) => s.error = Some(error),
@@ -500,8 +504,8 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
     let path = format!("sessions/{session}");
     let (snapshot, home, settings) = tokio::join!(
         api.get::<Snapshot>(&path),
-        api.get("home"),
-        api.get("settings")
+        api.optional_doc("home"),
+        api.optional_doc("settings")
     );
     let snapshot = snapshot?;
     let client = api.clone();
@@ -546,7 +550,7 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
             changed
         });
         if rounds % 5 == 0
-            && let Ok(home) = api.get("home").await
+            && let Ok(home) = api.optional_doc("home").await
         {
             handle.update_if(move |s, _| {
                 if s.doc("home") == &home {

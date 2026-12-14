@@ -40,12 +40,24 @@ class AskQuestion(BaseModel):
         description="2 to 6 concrete choices when they are known; empty for a free-text answer.",
     )
     multi_select: bool = Field(default=False, description="True when several may be picked.")
+    context: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=400,
+        description="Optional plain-text fact needed to decide. Do not repeat the question.",
+    )
 
     @model_validator(mode="after")
     def _shape(self) -> "AskQuestion":
+        if not self.header.strip() or not self.question.strip():
+            raise ValueError("Give the question a non-blank header and prompt.")
+        if self.context is not None and not self.context.strip():
+            raise ValueError("Leave context out if there is no fact to add.")
         if len(self.options) == 1:
             raise ValueError("Give 2 to 6 options, or none for a free-text answer.")
         labels = [option.label for option in self.options]
+        if any(not label.strip() for label in labels):
+            raise ValueError("Option labels must not be blank.")
         if len(set(labels)) != len(labels):
             raise ValueError("Option labels must be different from each other.")
         if self.multi_select and not self.options:
@@ -145,6 +157,8 @@ def question_lines(args: dict[str, Any]) -> list[str]:
         prefix = f"{n}. " if len(questions) > 1 else ""
         pick = " (pick any)" if question.multi_select else ""
         lines.append(f"{prefix}{question.question}{pick}")
+        if question.context:
+            lines.append(question.context)
         lines.extend(
             f"   {index}. {option.label}"
             + (f" ({option.description})" if option.description else "")
@@ -167,7 +181,8 @@ def ask_user(ctx: RunContext[None], questions: Questions) -> str:
     Group the questions you need now into one call (1 to 10), each with a short unique
     header. Offer 2 to 6 concrete options when they are known, with multi_select when several
     may apply; leave options empty for a free-text answer. The person can always answer in
-    their own words. It pauses and returns each question with its answer.
+    their own words. Add context only for a fact the person needs to choose. It pauses and
+    returns each question with its answer.
 
     Args:
         questions: The questions, in the order to ask them.

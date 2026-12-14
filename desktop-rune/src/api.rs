@@ -93,6 +93,19 @@ impl Api {
         self.send(Method::GET, path, None).await
     }
 
+    pub async fn optional_doc(&self, path: &str) -> Result<Value> {
+        let response = self
+            .request(Method::GET, path)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await;
+        if matches!(&response, Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND)
+        {
+            return Ok(Value::Null);
+        }
+        decode(response, path).await
+    }
+
     pub async fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -103,11 +116,7 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        checked(request.send().await)
-            .await?
-            .json()
-            .await
-            .map_err(|_| format!("Invalid response from /{path}."))
+        decode(request.send().await, path).await
     }
 
     pub async fn events(&self, session: &str, cursor: u64) -> Result<Response> {
@@ -120,6 +129,14 @@ impl Api {
             .map_err(|_| "The conversation stream did not open in time.")?;
         checked(response).await
     }
+}
+
+async fn decode<T: DeserializeOwned>(response: reqwest::Result<Response>, path: &str) -> Result<T> {
+    checked(response)
+        .await?
+        .json()
+        .await
+        .map_err(|_| format!("Invalid response from /{path}."))
 }
 
 async fn checked(response: reqwest::Result<Response>) -> Result<Response> {

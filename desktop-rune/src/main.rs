@@ -5,6 +5,7 @@ mod chat;
 mod home;
 mod onboarding;
 mod palette;
+mod questions;
 mod routines;
 mod settings;
 mod state;
@@ -197,6 +198,7 @@ fn spec() -> AppSpec<State> {
         scenes: &[
             ("home", home::preview),
             ("chat", chat::preview),
+            ("question", questions::preview),
             ("settings", settings::preview),
             ("settings-general", settings::preview),
             ("settings-appearance", settings::preview_appearance),

@@ -83,6 +83,23 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
     cited = "".join(f" [{tag}]" for tag in re.findall(r"^- \[(S\d+)\]", prompt, re.M))
     if prompt.startswith("When is the Marigold review?"):
         return ModelResponse(parts=[TextPart(f"Tuesday.{cited} [S99]")])
+    if prompt.startswith("Prepare a renewal deck"):
+        answer = next((part for part in returns if part.tool_name == "ask_user"), None)
+        if answer is not None:
+            return ModelResponse(parts=[TextPart(f"Audience recorded.\n{answer.content}")])
+        return call(
+            "ask_user",
+            {
+                "questions": [
+                    {
+                        "header": "Audience",
+                        "question": "Who is the renewal deck for?",
+                        "context": "The client version leaves out internal pricing notes.",
+                        "options": [{"label": "Client"}, {"label": "Internal team"}],
+                    }
+                ]
+            },
+        )
 
     # Recall may append earlier context after the request itself.
     if prompt.startswith("Send hello on Slack") or "Send hello on Slack" in prompt:
