@@ -75,6 +75,48 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
 
+    let mut home_surfaces: Vec<&Value> = Vec::new();
+    for item in items(&home["surfaces"])
+        .iter()
+        .chain(s.snapshot.surfaces.iter())
+        .filter(|item| matches!(string(item, "surface"), "home" | "both"))
+    {
+        let sid = string(item, "surface_id");
+        if sid.is_empty() {
+            continue;
+        }
+        if let Some(pos) = home_surfaces
+            .iter()
+            .position(|prev| string(prev, "surface_id") == sid)
+        {
+            home_surfaces[pos] = item;
+        } else {
+            home_surfaces.push(item);
+        }
+    }
+    body = body.children(
+        home_surfaces
+            .into_iter()
+            .map(|surface| crate::components::render_surface(s, surface, t)),
+    );
+
+    if home.get("next_event").is_none() && needs.is_empty() && approvals.is_empty() {
+        body = body.child(
+            card(t)
+                .key("home-ambient")
+                .clip_rounded(12.0)
+                .h(84.0)
+                .child(crate::theme::dither_backdrop(t))
+                .child(
+                    rune::col()
+                        .padding(16.0)
+                        .gap(4.0)
+                        .child(label("Workspace ready", LABEL, t.ink))
+                        .child(label("Ask Bud anything below.", META, t.secondary)),
+                ),
+        );
+    }
+
     let suggestions = items(&home["suggested"]);
     let mut layout = col()
         .w_full()
@@ -270,7 +312,7 @@ pub fn preview(s: &mut State) {
     s.docs
         .insert("settings", json!({"default_model": "gpt-6-luna"}));
     s.page = Page::Home;
-    s.docs.insert("home", json!({
+    let mut home_doc = json!({
         "greeting": "Good afternoon, King.",
         "now_iso": "2026-12-10T13:18:00-06:00",
         "next_event": {"title": "Northwind project sync", "start_iso": "2026-12-10T14:00:00-06:00", "location": "Google Meet"},
@@ -279,5 +321,9 @@ pub fn preview(s: &mut State) {
             {"title":"Read a project file","prompt":"Summarize the key files in my workspace."},
             {"title":"Set a timer","prompt":"Remind me in 15 minutes to check back in."}
         ]
-    }));
+    });
+    if let Some(surface) = crate::components::gallery_surfaces().into_iter().next() {
+        home_doc["surfaces"] = json!([surface]);
+    }
+    s.docs.insert("home", home_doc);
 }

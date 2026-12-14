@@ -2,6 +2,7 @@
 
 mod api;
 mod chat;
+mod components;
 mod home;
 mod onboarding;
 mod palette;
@@ -51,7 +52,8 @@ fn rail(s: &State, t: Theme) -> El {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = Theme::new(&s.doc("settings")["appearance"], cx.system_dark());
+    let t = Theme::new(&s.doc("settings")["appearance"], cx.system_dark())
+        .reduced_motion(cx.system_reduced_motion());
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -198,6 +200,8 @@ fn spec() -> AppSpec<State> {
         scenes: &[
             ("home", home::preview),
             ("chat", chat::preview),
+            ("gallery", components::gallery_preview),
+            ("gallery-light", components::gallery_light_preview),
             ("question", questions::preview),
             ("settings", settings::preview),
             ("settings-general", settings::preview),

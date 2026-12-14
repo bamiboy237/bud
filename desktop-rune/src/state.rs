@@ -55,6 +55,8 @@ pub struct Snapshot {
     pub pending_approvals: Vec<Value>,
     #[serde(default)]
     pub pending_setup: Vec<Value>,
+    #[serde(default)]
+    pub surfaces: Vec<Value>,
     pub queued_messages: Vec<Value>,
 }
 
@@ -111,6 +113,7 @@ pub struct State {
     pub retry_message: Option<(String, String)>,
     pub fields: HashMap<String, TextEdit>,
     pub choices: HashMap<String, Vec<String>>,
+    pub flags: HashSet<String>,
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
     pub model_menu: Option<ModelMenu>,
@@ -416,6 +419,33 @@ impl State {
     }
 
     pub fn record_activity(&mut self, event: &Event) {
+        if event.kind == "tool.call" && string(&event.data, "tool") == "present_ui" {
+            let mut surface = event.data["args"]
+                .get("payload")
+                .unwrap_or(&event.data["args"])
+                .clone();
+            if let Some(obj) = surface.as_object_mut() {
+                obj.insert("seq".into(), json!(event.seq));
+                let sid = obj
+                    .get("surface_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                if !sid.is_empty() {
+                    if let Some(existing) = self
+                        .snapshot
+                        .surfaces
+                        .iter_mut()
+                        .find(|s| string(s, "surface_id") == sid)
+                    {
+                        *existing = surface;
+                    } else {
+                        self.snapshot.surfaces.push(surface);
+                    }
+                }
+            }
+            return;
+        }
         let id = string(&event.data, "call_id");
         if id.is_empty() {
             return;
@@ -480,15 +510,25 @@ impl State {
         }
         if let Some(snapshot) = snapshot {
             let pending = &snapshot.pending_approvals;
-            let keep_answer = |key: &str| match key
-                .strip_prefix("answer-")
-                .and_then(|key| key.rsplit_once('-'))
-            {
-                Some((id, _)) => pending.iter().any(|card| string(card, "approval_id") == id),
-                None => true,
+            let keep_for_approval = |key: &str| {
+                let id = key
+                    .strip_prefix("answer-")
+                    .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+                    .or_else(|| {
+                        key.strip_prefix("draft-")
+                            .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+                    })
+                    .or_else(|| key.strip_prefix("revise-open-"))
+                    .or_else(|| key.strip_prefix("revise-"))
+                    .or_else(|| key.strip_prefix("remember-"));
+                match id {
+                    Some(id) => pending.iter().any(|card| string(card, "approval_id") == id),
+                    None => true,
+                }
             };
-            self.choices.retain(|key, _| keep_answer(key));
-            self.fields.retain(|key, _| keep_answer(key));
+            self.choices.retain(|key, _| keep_for_approval(key));
+            self.fields.retain(|key, _| keep_for_approval(key));
+            self.flags.retain(|key| keep_for_approval(key));
             self.snapshot = snapshot;
         }
     }

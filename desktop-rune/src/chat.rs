@@ -95,6 +95,14 @@ pub fn view(s: &State, t: Theme) -> El {
                 ),
         );
     }
+    for surface in s
+        .snapshot
+        .surfaces
+        .iter()
+        .filter(|surface| matches!(string(surface, "surface"), "" | "chat" | "both"))
+    {
+        timeline = timeline.child(crate::components::render_surface(s, surface, t));
+    }
     if s.snapshot.run_active && s.stream.is_empty() {
         timeline = timeline.child(
             row()
@@ -106,6 +114,7 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     } else if s.snapshot.transcript.is_empty()
         && s.activities.is_empty()
+        && s.snapshot.surfaces.is_empty()
         && s.snapshot.pending_approvals.is_empty()
         && s.snapshot.pending_setup.is_empty()
     {
@@ -395,7 +404,7 @@ fn approval(s: &State, approval: &Value, t: Theme) -> El {
     })))
 }
 
-fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
+pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
     let mut block = String::new();
     let mut spans = Vec::new();
     let mut blocks = Vec::new();
