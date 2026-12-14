@@ -670,7 +670,7 @@ def _create_app(
             read_tools=READ_TOOLS
             | WEB_READ_TOOLS
             | WORKSPACE_READ_TOOLS
-            | {DOCUMENT_TOOL, "current_time"},
+            | {DOCUMENT_TOOL, "current_time", "present_ui"},
             result_retention=retention,
             capabilities=workspace_read_capabilities(
                 workspace, deferred=active_profile.harness.defer_capabilities
@@ -1447,6 +1447,18 @@ def _create_app(
         data = get_session(session_id).model_dump()
         data["transcript"] = [web_source_payload(turn) for turn in data["transcript"]]
         return data
+
+    @app.get("/home")
+    def get_home() -> dict[str, Any]:
+        session_id = log.existing_primary_session()
+        if session_id is None:
+            return {"surfaces": []}
+        surfaces = [
+            surface.model_dump()
+            for surface in runner.snapshot(session_id).surfaces
+            if surface.surface in ("home", "both")
+        ]
+        return {"surfaces": surfaces}
 
     @app.get("/sessions/{session_id}")
     def get_session(session_id: str) -> Snapshot:

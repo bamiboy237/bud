@@ -13,6 +13,7 @@ from pydantic_ai.messages import (
 
 from bud.core.events import Event, MessageOrigin
 from bud.harness.email_preview import EmailPreview
+from bud.harness.ui_catalog import extract_surfaces
 from bud.limits import MAX_MESSAGE_CHARS
 
 
@@ -297,6 +298,15 @@ class RoutineView(BaseModel):
     recent_occurrences: list[RoutineOccurrenceView] = Field(default_factory=list)
 
 
+class SurfaceCard(BaseModel):
+    surface_id: str
+    surface: Literal["chat", "home", "both"] = "chat"
+    title: str
+    status: Literal["active", "done", "needs_you"] = "active"
+    root: dict[str, Any]
+    seq: int | None = None
+
+
 class Snapshot(BaseModel):
     session_id: str
     last_seq: int
@@ -304,6 +314,7 @@ class Snapshot(BaseModel):
     pending_approvals: list[PendingApproval]
     pending_setup: list[PendingSetup] = Field(default_factory=list)
     transcript: list[Turn]
+    surfaces: list[SurfaceCard] = Field(default_factory=list)
     status: str = "idle"
     queue_paused: bool = False
     queued_messages: list[QueuedMessage] = Field(default_factory=list)
@@ -772,6 +783,10 @@ def snapshot(session_id: str, events: list[Event]) -> Snapshot:
         ],
         pending_setup=pending_setups(events),
         transcript=transcript,
+        surfaces=[
+            SurfaceCard.model_validate(item)
+            for item in extract_surfaces(events, hidden_runs=hidden_runs)
+        ],
     )
 
 
