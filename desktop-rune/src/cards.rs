@@ -269,7 +269,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
 
     let mut shell = card(t)
         .key(format!("approval-{id}"))
-        .max_w(540.0)
+        .w_full()
         .clip_rounded(12.0)
         .child(
             row()
@@ -431,7 +431,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
 
     let mut shell = card(t)
         .key(format!("approval-{id}"))
-        .max_w(520.0)
+        .w_full()
         .clip_rounded(12.0)
         .child(
             row()

@@ -22,6 +22,7 @@ pub enum Page {
     Routines,
     Settings,
     Browser,
+    Gallery,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

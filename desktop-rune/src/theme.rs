@@ -410,8 +410,8 @@ pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
         .child(icon(path, if active { t.ink } else { t.rail_icon }))
 }
 
-const DITHER_COLS: u32 = 96;
-const DITHER_ROWS: u32 = 64;
+const DITHER_COLS: u32 = 192;
+const DITHER_ROWS: u32 = 96;
 
 const BAYER8: [u8; 64] = [
     0, 48, 12, 60, 3, 51, 15, 63, 32, 16, 44, 28, 35, 19, 47, 31, 8, 56, 4, 52, 11, 59, 7, 55, 40,
@@ -482,7 +482,7 @@ fn dither_shader_spec() -> &'static ShaderSpec {
 
 /// Subtle 8x8 Bayer ordered-dithering backdrop with Metal live motion and CpuPainter fallback.
 pub fn dither_backdrop(t: Theme) -> El {
-    let tint = t.ink.alpha(if t.dark { 0.072 } else { 0.052 });
+    let tint = t.ink.alpha(if t.dark { 0.055 } else { 0.042 });
     let base = el()
         .key("dither-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

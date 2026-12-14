@@ -76,6 +76,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => browser(s, t).key("browser-page"),
+            Page::Gallery => components::gallery_view(s, t).key("gallery-page"),
         }
     };
     let mut panel = col()
@@ -241,7 +242,8 @@ fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, Strin
     )
     .srgb_blend(blend)
     .fade_stops(fades)
-    .font_smoothing(smoothing);
+    .font_smoothing(smoothing)
+    .degraded(true);
     let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
     cpu_boot::paint(
         &scene,

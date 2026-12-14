@@ -18,7 +18,7 @@ const DAY: TextStyle = TextStyle::new(21.0, 550.0).tracking(-0.5).lh(22.0);
 pub fn view(s: &State, t: Theme) -> El {
     let home = s.doc("home");
     let greeting = home["greeting"].as_str().unwrap_or("Welcome to Bud.");
-    let mut body = content(592.0).pt(54.0).gap(14.0);
+    let mut body = content(592.0).pt(36.0).gap(11.0);
     let date = home["now_iso"]
         .as_str()
         .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
@@ -189,7 +189,7 @@ fn schedule(event: &Value, t: Theme) -> El {
         line = line
             .child(label(start.format("%-I:%M %p").to_string(), LABEL, t.secondary).shrink_by(0.0));
     }
-    card(t).padding(15.0).child(line)
+    card(t).padding(13.0).child(line)
 }
 
 fn field<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
@@ -264,8 +264,8 @@ fn review_card(id: &str, title: &str, source: &str, body: &str, glyph: &str, t: 
             .w_full()
             .items_center()
             .gap(11.0)
-            .px(15.0)
-            .py(12.0)
+            .px(14.0)
+            .py(10.0)
             .child(
                 col()
                     .size(32.0, 32.0)

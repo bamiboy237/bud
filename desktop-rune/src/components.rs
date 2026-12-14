@@ -456,11 +456,11 @@ impl RenderCtx<'_> {
                     .child(label(title, MICRO, t.muted).truncate_fade())
                     .child(label(value, KPI, t.ink).truncate_fade());
                 if let Some(d) = delta {
-                    out = out.child(badge(
+                    out = out.child(row().w_full().child(badge(
                         d,
                         t.tone_color(tone.as_deref().unwrap_or("neutral")),
                         t,
-                    ));
+                    )));
                 }
                 out
             }
@@ -626,24 +626,25 @@ impl RenderCtx<'_> {
             let mut area = vec![[pts[0][0], h - 2.0]];
             area.extend(pts.iter().copied());
             area.push([pts[pts.len() - 1][0], h - 2.0]);
+            let last_pt = *pts.last().unwrap_or(&[w - 4.0, h * 0.5]);
             let shape = Shape::new()
                 .line([0.0, h - 2.0], [w, h - 2.0], 1.0, LineCap::Butt, t.rule)
                 .fill(area, t.accent.alpha(0.09))
                 .stroke(pts, 1.8, t.accent)
+                .rounded_rect(
+                    [last_pt[0] - 3.5, last_pt[1] - 3.5, 7.0, 7.0],
+                    3.5,
+                    t.accent,
+                )
                 .view_box(w, h);
-            let last = format!("{:.1} {}", bars[bars.len() - 1].value, unit.unwrap_or(""));
-            let range = format!(
-                "{} – {} {}",
-                bars[0].label,
-                bars[bars.len() - 1].label,
-                unit.unwrap_or("")
-            );
+            let last = fmt_val(bars[bars.len() - 1].value, unit);
+            let range = format!("{} – {}", bars[0].label, bars[bars.len() - 1].label);
             return out.child(canvas(shape).w_full().h(h)).child(
                 row()
                     .w_full()
                     .items_center()
-                    .child(label(range.trim().to_owned(), META, t.muted).grow(1.0))
-                    .child(label(format!("Latest {}", last.trim()), TABULAR, t.ink)),
+                    .child(label(range, META, t.muted).grow(1.0))
+                    .child(label(format!("Latest {last}"), TABULAR, t.ink)),
             );
         }
         let peak = bars
@@ -794,20 +795,54 @@ pub fn gallery_surfaces() -> Vec<Value> {
                 ["Gmail Drafts","Ready","142 ms","Priya Nair"],["Linear Sync","Pending","218 ms","Dana Kim"],["Calendar","Ready","96 ms","Viktor"]]},
             {"kind":"diff","reference":"GLASS-412 Pricing page for launch ->","rows":[
                 {"label":"Assignee","before":"Unassigned","after":"Dana Kim"},{"label":"Due","before":"None","after":"Thu, Nov 12"},
-                {"label":"Status","before":"Triage","after":"In progress"},{"label":"Priority","before":"No priority","after":"High"}],
-             "note":"Assigning to Dana per #launch-glass. Beta starts with 50 companies."},
-            {"kind":"artifact","title":"Handoff config","path":"configs/northwind.toml","kind_label":"TOML",
-             "excerpt":"[handoff]\ndate = \"2026-12-11\"\nmilestones = 4"}]}}
+                {"label":"Status","before":"Triage","after":"In progress"}]}]}},
+        {"surface_id":"handoff-artifact","surface":"chat","title":"Workspace file","status":"done",
+         "root":{"kind":"artifact","title":"Handoff config","path":"configs/northwind.toml","kind_label":"TOML",
+                 "excerpt":"[handoff]\ndate = \"2026-12-11\"\nmilestones = 4"}}
     ]"#,
     )
     .expect("valid gallery fixture")
 }
 
+pub fn gallery_view(s: &State, t: Theme) -> El {
+    let mut left = col().grow(1.0).min_w(0.0).gap(14.0);
+    for surface in s.snapshot.surfaces.iter().take(2) {
+        left = left.child(render_surface(s, surface, t));
+    }
+    let mut right = col().grow(1.0).min_w(0.0).gap(14.0);
+    for call in &s.activities {
+        right = right.child(crate::cards::activity(s, call, t));
+    }
+    for card in &s.snapshot.pending_approvals {
+        right = right.child(crate::cards::approval(s, card, t));
+    }
+    if let Some(extra) = s.snapshot.surfaces.get(2) {
+        right = right.child(render_surface(s, extra, t));
+    }
+    crate::scroll(
+        col()
+            .w_full()
+            .max_w(1040.0)
+            .px(24.0)
+            .pt(20.0)
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(16.0)
+                    .items_start()
+                    .child(left)
+                    .child(right),
+            ),
+    )
+}
+
 fn init_gallery(s: &mut State, mode: &str) {
     chat::preview(s);
+    s.page = crate::state::Page::Gallery;
     s.docs.insert(
         "settings",
-        json!({"appearance": {"theme": "stone", "mode": mode}}),
+        json!({"default_model": "gpt-6-luna", "appearance": {"theme": "stone", "mode": mode}}),
     );
     s.snapshot.surfaces = gallery_surfaces();
     s.snapshot.pending_approvals.push(json!({
