@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 from pydantic_ai import Tool
 
-from bud.workspace import read_workspace_bytes
+from bud.workspace import read_workspace_bytes, resolve_workspace_entry
 
 OSASCRIPT = "/usr/bin/osascript"
 OPEN = "/usr/bin/open"
@@ -250,6 +250,60 @@ def _prune(copies: Path) -> None:
                     entry.unlink()
 
 
+async def open_workspace_document(
+    workspace: Path,
+    copies: Path,
+    path: str,
+    opener: Opener | None = None,
+    dispatch: AppDispatch | None = None,
+) -> dict[str, Any]:
+    """Open an allowed workspace document in its default Mac app via a private read-only copy."""
+    opener_fn = opener or run_open
+    suffix = Path(path).suffix.lower()
+    if suffix not in DOCUMENT_TYPES:
+        return {"ok": False, "error": "Bud opens only documents, such as PDFs and images."}
+    data = read_workspace_bytes(workspace, path)
+    if data is None:
+        return {"ok": False, "error": "Give a visible file in your workspace."}
+    filename = f"{Path(path).stem[:60] or 'file'}{suffix}"
+    if dispatch is not None:
+        return await dispatch(None, OPEN_IN_APP, [filename], data)
+    # Open a private copy in Bud's own data, never the workspace file: no sandboxed
+    # command can reach it to swap in a link, and the copy cannot run.
+    folder: Path | None = None
+    try:
+        copies.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _prune(copies)
+        folder = Path(tempfile.mkdtemp(prefix="open-", dir=copies))
+        copy = folder / filename
+        fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+    except OSError:
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+        return {"ok": False, "error": "Bud could not make a copy to open. Try again."}
+    app = QUIET_TYPES.get(suffix)
+    opened = await opener_fn(["-a", app, os.fspath(copy)] if app else [os.fspath(copy)])
+    if not opened:
+        shutil.rmtree(folder, ignore_errors=True)
+    return {"ok": opened}
+
+
+async def reveal_workspace_entry(
+    workspace: Path,
+    path: str,
+    opener: Opener | None = None,
+) -> dict[str, Any]:
+    """Reveal an existing non-symlink workspace file or folder in Finder."""
+    opener_fn = opener or run_open
+    target = resolve_workspace_entry(workspace, path)
+    if target is None:
+        return {"ok": False, "error": "Give a visible file or folder in your workspace."}
+    opened = await opener_fn(["-R", os.fspath(target)])
+    return {"ok": opened}
+
+
 def build_tools(
     workspace: Path,
     copies: Path,
@@ -286,35 +340,16 @@ def build_tools(
             path: Relative path in the workspace, such as reports/q3.pdf.
             mac: The paired Mac ID if Bud runs on a server.
         """
-        suffix = Path(path).suffix.lower()
-        if suffix not in DOCUMENT_TYPES:
-            return {"ok": False, "error": "Bud opens only documents, such as PDFs and images."}
-        data = read_workspace_bytes(workspace, path)
-        if data is None:
-            return {"ok": False, "error": "Give a visible file in your workspace."}
-        filename = f"{Path(path).stem[:60] or 'file'}{suffix}"
         if dispatch is not None:
+            suffix = Path(path).suffix.lower()
+            if suffix not in DOCUMENT_TYPES:
+                return {"ok": False, "error": "Bud opens only documents, such as PDFs and images."}
+            data = read_workspace_bytes(workspace, path)
+            if data is None:
+                return {"ok": False, "error": "Give a visible file in your workspace."}
+            filename = f"{Path(path).stem[:60] or 'file'}{suffix}"
             return await dispatch(mac, OPEN_IN_APP, [filename], data)
-        # Open a private copy in Bud's own data, never the workspace file: no sandboxed
-        # command can reach it to swap in a link, and the copy cannot run.
-        folder: Path | None = None
-        try:
-            copies.mkdir(mode=0o700, parents=True, exist_ok=True)
-            _prune(copies)
-            folder = Path(tempfile.mkdtemp(prefix="open-", dir=copies))
-            copy = folder / filename
-            fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-        except OSError:
-            if folder is not None:
-                shutil.rmtree(folder, ignore_errors=True)
-            return {"ok": False, "error": "Bud could not make a copy to open. Try again."}
-        app = QUIET_TYPES.get(suffix)
-        opened = await opener(["-a", app, os.fspath(copy)] if app else [os.fspath(copy)])
-        if not opened:
-            shutil.rmtree(folder, ignore_errors=True)
-        return {"ok": opened}
+        return await open_workspace_document(workspace, copies, path, opener=opener)
 
     async def music_now_playing(mac: str | None = None) -> dict[str, Any]:
         """What Music is playing now."""

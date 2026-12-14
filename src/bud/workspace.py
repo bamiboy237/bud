@@ -481,6 +481,26 @@ def read_workspace_bytes(root: Path, path: str, limit: int = _DOCUMENT_BYTES) ->
         return None
 
 
+def resolve_workspace_entry(root: Path, path: str) -> Path | None:
+    """Resolve an allowed visible file or folder inside `root` without following links."""
+    try:
+        parts = _parts(path)
+        root_abs = root.absolute()
+        with _parent(root_abs, parts[:-1]) as fd:
+            entry_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                info = os.fstat(entry_fd)
+                if not stat.S_ISDIR(info.st_mode) and (
+                    not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                ):
+                    return None
+            finally:
+                os.close(entry_fd)
+        return root_abs.joinpath(*parts)
+    except (_Refused, OSError, ValueError):
+        return None
+
+
 def attachment_preview(data: bytes, name: str) -> str:
     try:
         return anydoc.to_markdown_bytes(

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -52,12 +53,18 @@ pub struct Snapshot {
     pub last_seq: u64,
     pub run_active: bool,
     pub queue_paused: bool,
+    #[serde(default)]
+    pub status: String,
     pub transcript: Vec<Turn>,
     pub pending_approvals: Vec<Value>,
     #[serde(default)]
     pub pending_setup: Vec<Value>,
     #[serde(default)]
     pub surfaces: Vec<Value>,
+    #[serde(default)]
+    pub tasks: Vec<Value>,
+    #[serde(default)]
+    pub background_items: Vec<Value>,
     pub queued_messages: Vec<Value>,
 }
 
@@ -66,6 +73,8 @@ pub struct Turn {
     pub role: String,
     pub text: String,
     pub seq: Option<u64>,
+    #[serde(default)]
+    pub approval_receipts: Vec<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,6 +132,8 @@ pub struct State {
     pub snoozed: HashSet<String>,
     pub show_snoozed: bool,
     pub dismissed: HashSet<String>,
+    pub last_dismissed: Option<String>,
+    ui_state_path: Option<PathBuf>,
     session_models: HashMap<String, String>,
     drafts: HashMap<String, SessionDraft>,
     follower: Option<JoinHandle<()>>,
@@ -151,6 +162,46 @@ impl State {
 
     pub fn field(&self, key: &str) -> &str {
         self.fields.get(key).map_or("", |edit| edit.text.trim())
+    }
+
+    pub fn save_ui_state(&self) {
+        let Some(path) = &self.ui_state_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = json!({
+            "snoozed": self.snoozed.iter().collect::<Vec<_>>(),
+            "dismissed": self.dismissed.iter().collect::<Vec<_>>(),
+            "home_selected": self.home_selected,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+
+    pub fn load_ui_state(&mut self, path: PathBuf) {
+        self.ui_state_path = Some(path.clone());
+        let Ok(raw) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&raw) else {
+            return;
+        };
+        for item in items(&doc["snoozed"]) {
+            if let Some(id) = item.as_str() {
+                self.snoozed.insert(id.to_owned());
+            }
+        }
+        for item in items(&doc["dismissed"]) {
+            if let Some(id) = item.as_str() {
+                self.dismissed.insert(id.to_owned());
+            }
+        }
+        if let Some(sel) = doc["home_selected"].as_str() {
+            self.home_selected = Some(sel.to_owned());
+        }
     }
 
     pub fn connect(&mut self) {
@@ -569,6 +620,15 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
     let client = api.clone();
     let follower = handle.clone();
     handle.update(move |s, _| {
+        if let Some(path) = std::env::var_os("BUD_UI_STATE_PATH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".cache/bud-rune/ui-state.json"))
+            })
+        {
+            s.load_ui_state(path);
+        }
         s.api = Some(client.clone());
         s.primary_session = session.clone();
         s.select_session(session, snapshot, client, follower);
@@ -702,6 +762,9 @@ fn event_changes_snapshot(kind: &str) -> bool {
         || kind.starts_with("question.")
         || kind.starts_with("run.")
         || kind.starts_with("capability.")
+        || kind.starts_with("task.")
+        || kind.starts_with("background.")
+        || kind.starts_with("routine.")
 }
 
 pub fn string<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -742,5 +805,23 @@ mod tests {
             Some(Snapshot::default()),
         );
         assert!(state.stream.is_empty());
+    }
+
+    #[test]
+    fn ui_state_persists_snoozed_dismissed_and_selection_across_reload() {
+        let path = std::env::temp_dir().join(format!("bud-ui-state-{}.json", Uuid::new_v4()));
+        let mut s1 = State::default();
+        s1.load_ui_state(path.clone());
+        s1.snoozed.insert("event:next".into());
+        s1.dismissed.insert("routine:1".into());
+        s1.home_selected = Some("approval:email-1".into());
+        s1.save_ui_state();
+
+        let mut s2 = State::default();
+        s2.load_ui_state(path.clone());
+        assert!(s2.snoozed.contains("event:next"));
+        assert!(s2.dismissed.contains("routine:1"));
+        assert_eq!(s2.home_selected.as_deref(), Some("approval:email-1"));
+        let _ = std::fs::remove_file(path);
     }
 }

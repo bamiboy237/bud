@@ -1,247 +1,21 @@
 use rune::{Color, El, LineCap, Shape, Tx, canvas, col, el, row};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
+    actions::{ComponentAction, dispatch},
     chat,
+    schema::{
+        DiffRow, EventEntry, FileEntry, LifecycleState, PhotoEntry, SeriesPoint, UiNode,
+        validate_surface,
+    },
     state::{State, string},
     theme::{
-        CARD_HEAD, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, badge, card,
-        dither_backdrop, dot, hairline, inline, label, paragraph, section_header,
+        CARD_HEAD, CHECK, ICON_ALERT, ICON_CHECK_CIRCLE, ICON_FILE, ICON_FOLDER, ICON_IMAGE,
+        ICON_LOCK, ICON_REFRESH, ICON_UNDO, ICON_USER, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR,
+        Theme, action, badge, button, card, dither_backdrop, dot, hairline, icon, inline, label,
+        paragraph, section_header, space,
     },
 };
-
-const MAX_DEPTH: usize = 4;
-const MAX_NODES: usize = 64;
-const MAX_CHILDREN: usize = 24;
-const MAX_ROWS: usize = 100;
-const MAX_SERIES: usize = 12;
-const MAX_COLS: usize = 8;
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum UiNode {
-    Stack {
-        direction: Option<String>,
-        gap: Option<String>,
-        children: Vec<UiNode>,
-    },
-    Card {
-        title: Option<String>,
-        subtitle: Option<String>,
-        tone: Option<String>,
-        #[serde(default)]
-        shader_backdrop: bool,
-        #[serde(default)]
-        children: Vec<UiNode>,
-    },
-    Badge {
-        label: String,
-        tone: Option<String>,
-    },
-    Metric {
-        label: String,
-        value: String,
-        delta: Option<String>,
-        tone: Option<String>,
-    },
-    Breakdown {
-        title: Option<String>,
-        unit: Option<String>,
-        items: Vec<SeriesPoint>,
-    },
-    Table {
-        columns: Vec<String>,
-        #[serde(default)]
-        rows: Vec<Vec<String>>,
-        caption: Option<String>,
-    },
-    BarChart {
-        title: Option<String>,
-        unit: Option<String>,
-        bars: Vec<SeriesPoint>,
-        #[serde(default)]
-        sparkline: bool,
-    },
-    Diff {
-        reference: Option<String>,
-        rows: Vec<DiffRow>,
-        note: Option<String>,
-    },
-    Markdown {
-        body: String,
-    },
-    Artifact {
-        title: String,
-        path: String,
-        kind_label: Option<String>,
-        excerpt: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-struct SurfaceSpec {
-    surface_id: String,
-    surface: Option<String>,
-    title: String,
-    status: Option<String>,
-    root: UiNode,
-}
-#[derive(Deserialize)]
-struct SeriesPoint {
-    label: String,
-    value: f64,
-    tone: Option<String>,
-}
-#[derive(Deserialize)]
-struct DiffRow {
-    label: String,
-    before: String,
-    after: String,
-}
-
-fn bounded(text: &str, max: usize) -> bool {
-    !text.trim().is_empty() && text.chars().count() <= max
-}
-fn opt_bounded(text: &Option<String>, max: usize) -> bool {
-    text.as_deref().is_none_or(|v| bounded(v, max))
-}
-fn safe_rel_path(path: &str) -> bool {
-    let p = path.trim();
-    !p.is_empty()
-        && p.len() <= 260
-        && !p.starts_with('/')
-        && !p.contains(['\\', '\0'])
-        && !p.contains("://")
-        && !p.chars().any(|c| c < ' ')
-        && p.split('/').all(|s| s != "..")
-}
-
-fn valid_series(
-    title: &Option<String>,
-    unit: &Option<String>,
-    pts: &[SeriesPoint],
-    max_lbl: usize,
-    non_neg: bool,
-) -> bool {
-    opt_bounded(title, 120)
-        && opt_bounded(unit, 24)
-        && (1..=MAX_SERIES).contains(&pts.len())
-        && pts.iter().all(|p| {
-            bounded(&p.label, max_lbl) && p.value.is_finite() && (!non_neg || p.value >= 0.0)
-        })
-}
-
-fn validate_surface(raw: &Value) -> Option<SurfaceSpec> {
-    let spec: SurfaceSpec = serde_json::from_value(raw.clone()).ok()?;
-    let id_ok = (1..=64).contains(&spec.surface_id.len())
-        && spec
-            .surface_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    if !id_ok
-        || !matches!(
-            spec.surface.as_deref(),
-            None | Some("chat" | "home" | "both")
-        )
-        || !matches!(
-            spec.status.as_deref(),
-            None | Some("active" | "done" | "needs_you")
-        )
-        || !bounded(&spec.title, 120)
-    {
-        return None;
-    }
-    let mut stack = vec![(&spec.root, 1usize)];
-    let mut count = 0usize;
-    while let Some((node, depth)) = stack.pop() {
-        count += 1;
-        if depth > MAX_DEPTH || count > MAX_NODES {
-            return None;
-        }
-        let ok = match node {
-            UiNode::Stack {
-                direction,
-                gap,
-                children,
-            } => {
-                stack.extend(children.iter().map(|c| (c, depth + 1)));
-                matches!(direction.as_deref(), None | Some("vertical" | "horizontal"))
-                    && matches!(gap.as_deref(), None | Some("sm" | "md" | "lg"))
-                    && (1..=MAX_CHILDREN).contains(&children.len())
-            }
-            UiNode::Card {
-                title,
-                subtitle,
-                tone,
-                children,
-                ..
-            } => {
-                stack.extend(children.iter().map(|c| (c, depth + 1)));
-                matches!(
-                    tone.as_deref(),
-                    None | Some("default" | "subtle" | "accent")
-                ) && opt_bounded(title, 120)
-                    && opt_bounded(subtitle, 240)
-                    && children.len() <= MAX_CHILDREN
-            }
-            UiNode::Badge { label, .. } => bounded(label, 48),
-            UiNode::Metric {
-                label,
-                value,
-                delta,
-                ..
-            } => bounded(label, 64) && bounded(value, 64) && opt_bounded(delta, 40),
-            UiNode::Breakdown { title, unit, items } => valid_series(title, unit, items, 64, true),
-            UiNode::Table {
-                columns,
-                rows,
-                caption,
-            } => {
-                (1..=MAX_COLS).contains(&columns.len())
-                    && columns.iter().all(|c| bounded(c, 80))
-                    && rows.len() <= MAX_ROWS
-                    && opt_bounded(caption, 200)
-                    && rows.iter().all(|r| {
-                        r.len() == columns.len() && r.iter().all(|c| c.chars().count() <= 240)
-                    })
-            }
-            UiNode::BarChart {
-                title, unit, bars, ..
-            } => valid_series(title, unit, bars, 48, false),
-            UiNode::Diff {
-                reference,
-                rows,
-                note,
-            } => {
-                opt_bounded(reference, 120)
-                    && (1..=MAX_SERIES).contains(&rows.len())
-                    && opt_bounded(note, 600)
-                    && rows.iter().all(|r| {
-                        bounded(&r.label, 48)
-                            && r.before.chars().count() <= 120
-                            && r.after.chars().count() <= 120
-                    })
-            }
-            UiNode::Markdown { body } => bounded(body, 8_000),
-            UiNode::Artifact {
-                title,
-                path,
-                kind_label,
-                excerpt,
-            } => {
-                bounded(title, 120)
-                    && safe_rel_path(path)
-                    && opt_bounded(kind_label, 32)
-                    && opt_bounded(excerpt, 2_400)
-            }
-        };
-        if !ok {
-            return None;
-        }
-    }
-    Some(spec)
-}
 
 fn series_color(tone: Option<&str>, idx: usize, t: Theme) -> Color {
     tone.filter(|s| *s != "series")
@@ -262,9 +36,21 @@ fn table_cell(text: &str, idx: usize, style: rune::tok::TextStyle, color: Color)
 fn boxed(t: Theme) -> El {
     col()
         .w_full()
-        .radius(10.0)
+        .radius(t.radius.lg)
         .border(1.0, t.rule)
-        .clip_rounded(10.0)
+        .clip_rounded(t.radius.lg)
+}
+
+fn progress_bar(frac: f64, fill: Color, t: Theme) -> El {
+    let clamped = frac.clamp(0.02, 1.0) as f32;
+    row()
+        .w_full()
+        .h(5.0)
+        .radius(2.5)
+        .fill(t.fill)
+        .clip_rounded(2.5)
+        .child(el().h_full().grow(clamped).radius(2.5).fill(fill))
+        .child(el().h_full().grow((1.0 - clamped).max(0.0)))
 }
 
 pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
@@ -272,7 +58,7 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
         let title = string(raw, "title");
         return card(t)
             .key("surface-fallback")
-            .padding(20.0)
+            .padding(t.space.xl)
             .gap(6.0)
             .child(label(
                 if title.trim().is_empty() {
@@ -284,40 +70,74 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
                 t.ink,
             ))
             .child(paragraph(
-                "This structured surface could not be validated cleanly.",
+                "This component uses an unrecognized shape or invalid field bounds.",
                 t.secondary,
             ));
     };
-    let (txt, col_c) = match spec.status.as_deref() {
-        Some("done") => ("Done", t.good),
-        Some("needs_you") => ("Needs review", t.warn),
-        _ => ("Live", t.accent),
-    };
-    let status = badge(txt, col_c, t);
+    let status_col = t.lifecycle_color(spec.status.as_str());
+    let status_badge = badge(spec.status.label(), status_col, t);
     let mut ctx = RenderCtx {
         state: s,
         surface_id: &spec.surface_id,
         theme: t,
         counter: 0,
     };
+
+    let mut header_tail = row().gap(6.0).items_center().shrink_by(0.0);
+    if let Some(tid) = spec.task_id {
+        header_tail = header_tail.child(label(format!("Task #{tid}"), MICRO, t.muted));
+    }
+    if spec.revision > 1 {
+        header_tail = header_tail.child(label(format!("v{}", spec.revision), MICRO, t.muted));
+    }
+    header_tail = header_tail.child(status_badge);
+
+    let extra_meta = (
+        spec.summary.as_deref(),
+        spec.error.as_deref(),
+        spec.progress,
+        spec.status,
+    );
+
     if matches!(&spec.root, UiNode::Card { .. }) {
         return ctx
-            .render_card(&spec.root, Some((&spec.title, status)))
+            .render_card(&spec.root, Some((&spec.title, header_tail)), extra_meta)
             .key(format!("surface-{}", spec.surface_id));
     }
-    card(t)
+
+    let mut shell = card(t)
         .key(format!("surface-{}", spec.surface_id))
-        .padding(20.0)
-        .gap(14.0)
+        .padding(t.space.xl)
+        .gap(12.0)
         .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(8.0)
                 .child(label(&spec.title, CARD_HEAD, t.ink).grow(1.0).min_w(0.0))
-                .child(status),
-        )
-        .child(ctx.render(&spec.root))
+                .child(header_tail),
+        );
+    if let Some(summary) = spec.summary.as_deref() {
+        shell = shell.child(paragraph(summary, t.secondary));
+    }
+    if let Some(p) = spec.progress {
+        shell = shell.child(progress_bar(p, status_col, t));
+    }
+    if let Some(err) = spec.error.as_deref() {
+        shell = shell.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(t.radius.md)
+                .fill(t.error.alpha(0.08))
+                .items_center()
+                .child(icon(ICON_ALERT, t.error))
+                .child(paragraph(err, t.error).grow(1.0).min_w(0.0)),
+        );
+    }
+    shell.child(ctx.render(&spec.root))
 }
 
 struct RenderCtx<'a> {
@@ -333,7 +153,12 @@ impl RenderCtx<'_> {
         format!("{}-{prefix}-{}", self.surface_id, self.counter)
     }
 
-    fn render_card(&mut self, node: &UiNode, surface_hdr: Option<(&str, El)>) -> El {
+    fn render_card(
+        &mut self,
+        node: &UiNode,
+        surface_hdr: Option<(&str, El)>,
+        meta: (Option<&str>, Option<&str>, Option<f64>, LifecycleState),
+    ) -> El {
         let UiNode::Card {
             title,
             subtitle,
@@ -348,11 +173,11 @@ impl RenderCtx<'_> {
         let items: Vec<El> = children.iter().map(|c| self.render(c)).collect();
         let mut shell = card(t)
             .fill(if tone == "subtle" { t.well } else { t.card })
-            .clip_rounded(14.0);
+            .clip_rounded(t.radius.card);
         if *shader_backdrop {
             shell = shell.child(dither_backdrop(t));
         }
-        let mut inner = col().w_full().gap(14.0);
+        let mut inner = col().w_full().gap(t.space.md);
         if let Some(heading) = title
             .as_deref()
             .or_else(|| surface_hdr.as_ref().map(|(h, _)| *h))
@@ -362,29 +187,40 @@ impl RenderCtx<'_> {
                 .items_center()
                 .gap(8.0)
                 .child(label(heading, CARD_HEAD, t.ink).grow(1.0).min_w(0.0));
-            if let Some((_, b)) = surface_hdr {
-                hdr = hdr.child(b);
+            if let Some((_, tail)) = surface_hdr {
+                hdr = hdr.child(tail);
             }
             let mut top = col().w_full().gap(4.0).child(hdr);
-            if let Some(sub) = subtitle {
+            if let Some(sub) = subtitle.as_deref().or(meta.0) {
                 top = top.child(paragraph(sub, t.secondary));
+            }
+            if let Some(p) = meta.2 {
+                top = top.child(progress_bar(p, t.lifecycle_color(meta.3.as_str()), t));
+            }
+            if let Some(err) = meta.1 {
+                top = top.child(paragraph(err, t.error));
             }
             if tone == "accent" {
                 let hdr_band = col()
                     .w_full()
-                    .px(20.0)
-                    .py(12.0)
+                    .px(t.space.xl)
+                    .py(t.space.md)
                     .fill(t.tint_header)
                     .child(top);
                 return shell.child(
-                    inner
-                        .child(hdr_band)
-                        .child(col().w_full().px(20.0).pb(20.0).gap(14.0).children(items)),
+                    inner.child(hdr_band).child(
+                        col()
+                            .w_full()
+                            .px(t.space.xl)
+                            .pb(t.space.xl)
+                            .gap(t.space.md)
+                            .children(items),
+                    ),
                 );
             }
             inner = inner.child(top);
         }
-        shell.child(inner.children(items).padding(20.0))
+        shell.child(inner.children(items).padding(t.space.xl))
     }
 
     fn render(&mut self, node: &UiNode) -> El {
@@ -413,9 +249,11 @@ impl RenderCtx<'_> {
                         .children(children.iter().map(|c| self.render(c)))
                 }
             }
-            UiNode::Card { .. } => self.render_card(node, None),
-            UiNode::Badge { label, tone } => {
-                badge(label, t.tone_color(tone.as_deref().unwrap_or("neutral")), t)
+            UiNode::Card { .. } => {
+                self.render_card(node, None, (None, None, None, LifecycleState::Working))
+            }
+            UiNode::Badge { label: txt, tone } => {
+                badge(txt, t.tone_color(tone.as_deref().unwrap_or("neutral")), t)
             }
             UiNode::Metric {
                 label: title,
@@ -425,9 +263,9 @@ impl RenderCtx<'_> {
             } => {
                 let mut out = col()
                     .w_full()
-                    .padding(12.0)
-                    .gap(4.0)
-                    .radius(10.0)
+                    .padding(t.space.md)
+                    .gap(t.space.xs)
+                    .radius(t.radius.lg)
                     .fill(t.well)
                     .child(label(title, MICRO, t.muted).truncate_fade())
                     .child(label(value, KPI, t.ink).truncate_fade());
@@ -468,19 +306,79 @@ impl RenderCtx<'_> {
                 path,
                 kind_label,
                 excerpt,
+                language,
             } => self.artifact(
                 title,
                 path,
                 kind_label.as_deref().unwrap_or("File"),
                 excerpt.as_deref(),
+                language.as_deref(),
             ),
+            UiNode::ChoiceList {
+                title,
+                selection_mode,
+                allow_skip,
+                submit_label,
+                options,
+            } => self.choice_list(
+                title.as_deref(),
+                selection_mode.as_deref() == Some("multiple"),
+                *allow_skip,
+                submit_label.as_deref(),
+                options,
+            ),
+            UiNode::FileList { title, items } => self.file_list(title.as_deref(), items),
+            UiNode::EventList { title, items } => self.event_list(title.as_deref(), items),
+            UiNode::PhotoCollection {
+                title,
+                layout,
+                items,
+            } => self.photo_collection(title.as_deref(), layout.as_deref(), items),
+            UiNode::StatusNotice {
+                state,
+                title,
+                detail,
+                progress,
+                recoverable,
+                retry_prompt,
+            } => self.status_notice(
+                *state,
+                title,
+                detail.as_deref(),
+                *progress,
+                *recoverable,
+                retry_prompt.as_deref(),
+            ),
+            UiNode::Receipt {
+                label: title,
+                decision,
+                status,
+                decided_at,
+                detail,
+                reversible_grant_tool,
+            } => {
+                let key = self.next_key("receipt");
+                receipt_el(
+                    self.state,
+                    ReceiptView {
+                        key,
+                        title,
+                        decision,
+                        status,
+                        decided_at: decided_at.as_deref(),
+                        detail: detail.as_deref(),
+                        reversible_grant_tool: reversible_grant_tool.as_deref(),
+                    },
+                    self.theme,
+                )
+            }
         }
     }
 
     fn breakdown(&self, title: Option<&str>, unit: Option<&str>, items: &[SeriesPoint]) -> El {
         let t = self.theme;
         let total: f64 = items.iter().map(|i| i.value).sum::<f64>().max(0.0001);
-        let mut out = col().w_full().gap(8.0);
+        let mut out = col().w_full().gap(t.space.sm);
         if let Some(title) = title {
             out = out.child(section_header(
                 title,
@@ -527,7 +425,7 @@ impl RenderCtx<'_> {
             .px(10.0)
             .py(7.0)
             .gap(8.0)
-            .radius(8.0)
+            .radius(t.radius.md)
             .fill(t.well)
             .children(
                 columns
@@ -536,6 +434,9 @@ impl RenderCtx<'_> {
                     .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.muted)),
             );
         let mut tbl = col().w_full().child(hdr);
+        if rows.is_empty() {
+            tbl = tbl.child(label("No entries.", META, t.muted).px(10.0).py(10.0));
+        }
         for (idx, cells) in rows.iter().enumerate() {
             if idx > 0 {
                 tbl = tbl.child(hairline(t));
@@ -574,7 +475,7 @@ impl RenderCtx<'_> {
         sparkline: bool,
     ) -> El {
         let t = self.theme;
-        let mut out = col().w_full().gap(8.0);
+        let mut out = col().w_full().gap(t.space.sm);
         if let Some(title) = title {
             out = out.child(section_header(title, unit, t));
         }
@@ -668,6 +569,7 @@ impl RenderCtx<'_> {
                 || after_low.contains("done")
                 || after_low.contains("in progress")
                 || after_low.contains("approved")
+                || after_low.contains("confirmed")
             {
                 t.good
             } else {
@@ -700,16 +602,27 @@ impl RenderCtx<'_> {
         out
     }
 
-    fn artifact(&mut self, title: &str, path: &str, kind_label: &str, excerpt: Option<&str>) -> El {
+    fn artifact(
+        &mut self,
+        title: &str,
+        path: &str,
+        kind_label: &str,
+        excerpt: Option<&str>,
+        language: Option<&str>,
+    ) -> El {
         let t = self.theme;
         let copy_id = self.next_key("artifact");
+        let open_id = format!("{copy_id}-open");
+        let reveal_id = format!("{copy_id}-reveal");
         let copied = self.state.copied_block.as_ref() == Some(&copy_id);
-        let rel = path.to_owned();
+        let rel_copy = path.to_owned();
+        let rel_open = path.to_owned();
+        let rel_reveal = path.to_owned();
         let mut out = boxed(t).fill(t.well).child(
             row()
                 .w_full()
                 .px(11.0)
-                .py(8.0)
+                .py(9.0)
                 .gap(8.0)
                 .items_center()
                 .child(badge(kind_label, t.secondary, t))
@@ -722,20 +635,64 @@ impl RenderCtx<'_> {
                         .child(label(path, MICRO.mono(), t.muted).truncate_fade()),
                 )
                 .child(
-                    inline(if copied { "Copied" } else { "Copy path" }, t)
-                        .key(copy_id.clone())
-                        .h(24.0)
-                        .on_press(move |_: &mut State, tx: &mut Tx| {
-                            let id = copy_id.clone();
-                            tx.copy_then(rel.clone(), move |s: &mut State, res, _| {
-                                s.copied_block = res.is_ok().then_some(id)
-                            });
-                        }),
+                    row()
+                        .gap(4.0)
+                        .shrink_by(0.0)
+                        .child(
+                            inline("Open", t)
+                                .key(open_id)
+                                .h(24.0)
+                                .disabled(self.state.busy)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::OpenWorkspaceFile {
+                                            path: rel_open.clone(),
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(
+                            inline("Reveal", t)
+                                .key(reveal_id)
+                                .h(24.0)
+                                .disabled(self.state.busy)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::RevealInFinder {
+                                            path: rel_reveal.clone(),
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(
+                            inline(if copied { "Copied" } else { "Copy path" }, t)
+                                .key(copy_id.clone())
+                                .h(24.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::CopyText {
+                                            block_id: copy_id.clone(),
+                                            text: rel_copy.clone(),
+                                        },
+                                    );
+                                }),
+                        ),
                 ),
         );
         if let Some(excerpt) = excerpt {
+            let trimmed = excerpt.trim_end();
+            let spans = language
+                .map(|lang| chat::highlight(trimmed, &lang.to_ascii_lowercase(), t))
+                .unwrap_or_default();
             out = out.child(hairline(t)).child(
-                label(excerpt.trim_end(), META.mono().lh(18.0), t.prose)
+                label(trimmed, META.mono().lh(18.0), t.prose)
+                    .spans(spans)
                     .w_full()
                     .wrap_anywhere()
                     .selectable(true)
@@ -746,148 +703,789 @@ impl RenderCtx<'_> {
         }
         out
     }
-}
 
-pub fn gallery_surfaces() -> Vec<Value> {
-    serde_json::from_str(
-        r#"[
-        {"surface_id":"weekly-usage","surface":"both","title":"Workspace telemetry","status":"done",
-         "root":{"kind":"card","title":"Q4 Launch Cost & Latency","subtitle":"Model spend and p95 latency across connected tools","shader_backdrop":true,"children":[
-            {"kind":"stack","direction":"horizontal","gap":"md","children":[
-                {"kind":"metric","label":"TOTAL SPEND","value":"$14.82","delta":"-18% vs last wk","tone":"good"},
-                {"kind":"metric","label":"APPROVALS","value":"12","delta":"2 waiting","tone":"warn"},
-                {"kind":"metric","label":"CACHE HIT","value":"89.4%","delta":"+4.2%","tone":"good"}]},
-            {"kind":"breakdown","title":"Spend by provider","unit":"USD","items":[
-                {"label":"Opus 5.5","value":8.4},{"label":"Sonnet 5.5","value":4.2},{"label":"Local cache","value":2.22,"tone":"good"}]}]}},
-        {"surface_id":"latency-and-files","surface":"chat","title":"Latency & rollout diff","status":"active",
-         "root":{"kind":"stack","direction":"vertical","gap":"md","children":[
-            {"kind":"bar_chart","title":"Response trend","unit":"ms","sparkline":true,"bars":[
-                {"label":"Mon","value":410},{"label":"Tue","value":365},{"label":"Wed","value":390},{"label":"Thu","value":280},{"label":"Fri","value":240}]},
-            {"kind":"table","columns":["Service","Status","P95","Owner"],"rows":[
-                ["Gmail Drafts","Ready","142 ms","Priya Nair"],["Linear Sync","Pending","218 ms","Dana Kim"],["Calendar","Ready","96 ms","Viktor"]]},
-            {"kind":"diff","reference":"GLASS-412 Pricing page for launch →","rows":[
-                {"label":"Assignee","before":"Unassigned","after":"Dana Kim"},{"label":"Due","before":"None","after":"Thu, Nov 12"},
-                {"label":"Status","before":"Triage","after":"In progress"}]}]}},
-        {"surface_id":"handoff-artifact","surface":"chat","title":"Workspace file","status":"done",
-         "root":{"kind":"artifact","title":"Handoff config","path":"configs/northwind.toml","kind_label":"TOML",
-                 "excerpt":"[handoff]\ndate = \"2026-12-11\"\nmilestones = 4"}}
-    ]"#,
-    )
-    .expect("valid gallery fixture")
-}
+    fn choice_list(
+        &mut self,
+        title: Option<&str>,
+        multi: bool,
+        allow_skip: bool,
+        submit_label: Option<&str>,
+        options: &[crate::schema::ChoiceOption],
+    ) -> El {
+        let t = self.theme;
+        let group_key = self.next_key("choice");
+        let defaults: Vec<String> = options
+            .iter()
+            .filter(|o| o.selected)
+            .map(|o| o.id.clone())
+            .collect();
+        let active_picks = self
+            .state
+            .choices
+            .get(&group_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&defaults);
+        let skipped = self.state.flags.contains(&format!("{group_key}-skipped"));
 
-pub fn gallery_view(s: &State, t: Theme) -> El {
-    let mut left = col().grow(1.0).min_w(0.0).gap(14.0);
-    for surface in s.snapshot.surfaces.iter().take(2) {
-        left = left.child(render_surface(s, surface, t));
+        let mut out = col().key(group_key.clone()).w_full().gap(t.space.sm);
+        if let Some(heading) = title {
+            out = out.child(label(heading, ROW_TITLE, t.ink).w_full().wrap());
+        }
+        let mut rows = col().w_full().gap(4.0);
+        for opt in options {
+            let picked = !skipped && active_picks.contains(&opt.id);
+            let g_key = group_key.clone();
+            let skip_flag = format!("{group_key}-skipped");
+            let val = opt.id.clone();
+            let init = defaults.clone();
+            let mut copy = col().grow(1.0).min_w(0.0).gap(2.0).child(label(
+                &opt.label,
+                LABEL,
+                if opt.disabled { t.muted } else { t.ink },
+            ));
+            if let Some(sub) = opt.subtitle.as_deref() {
+                copy = copy.child(label(sub, META, t.secondary).w_full().wrap());
+            }
+            let indicator = if picked {
+                icon(CHECK, t.accent)
+            } else {
+                el().size(16.0, 16.0).shrink_by(0.0).center().child(
+                    el().size(12.0, 12.0)
+                        .radius(if multi { 3.0 } else { 6.0 })
+                        .border(1.0, if opt.disabled { t.rule } else { t.muted }),
+                )
+            };
+            let mut row_el = action(&opt.label, t)
+                .key(format!("{group_key}-{}", opt.id))
+                .role(if multi { "checkbox" } else { "radio" })
+                .a11y_selected(picked)
+                .disabled(opt.disabled)
+                .w_full()
+                .min_h(34.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(10.0)
+                .radius(t.radius.md)
+                .fill(if picked { t.fill } else { t.well })
+                .child(indicator)
+                .child(copy);
+            if let Some(detail) = opt.detail.as_deref() {
+                row_el = row_el.child(label(detail, META, t.muted).shrink_by(0.0));
+            }
+            row_el = row_el.on_press(move |st: &mut State, tx: &mut Tx| {
+                st.flags.remove(&skip_flag);
+                st.choices
+                    .entry(g_key.clone())
+                    .or_insert_with(|| init.clone());
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::Select {
+                        group: g_key.clone(),
+                        value: val.clone(),
+                        multi,
+                    },
+                );
+            });
+            rows = rows.child(row_el);
+        }
+        out = out.child(rows);
+        if allow_skip || submit_label.is_some() {
+            let mut footer = row().w_full().gap(8.0).items_center().pt(2.0);
+            if allow_skip {
+                let sf = format!("{group_key}-skipped");
+                footer = footer.child(
+                    inline(if skipped { "Skipped" } else { "Skip" }, t)
+                        .key(format!("{group_key}-skip"))
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(st, tx, ComponentAction::ToggleFlag { key: sf.clone() });
+                        }),
+                );
+            }
+            if let Some(lbl) = submit_label {
+                let enabled = !active_picks.is_empty() && !skipped && !self.state.busy;
+                let note_text = format!(
+                    "Selected choice ({}): {}",
+                    group_key,
+                    active_picks.join(", ")
+                );
+                footer = footer.child(space()).child(
+                    button(lbl, t, enabled)
+                        .key(format!("{group_key}-submit"))
+                        .disabled(!enabled)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::RetryPrompt {
+                                    prompt: note_text.clone(),
+                                },
+                            );
+                        }),
+                );
+            }
+            out = out.child(footer);
+        }
+        out
     }
-    let mut right = col().grow(1.0).min_w(0.0).gap(14.0);
-    for call in &s.activities {
-        right = right.child(crate::cards::activity(s, call, t));
+
+    fn file_list(&mut self, title: Option<&str>, items: &[FileEntry]) -> El {
+        let t = self.theme;
+        let list_key = self.next_key("files");
+        let mut out = col().key(list_key.clone()).w_full().gap(t.space.sm);
+        if let Some(heading) = title {
+            out = out.child(label(heading, ROW_TITLE, t.ink));
+        }
+        if items.is_empty() {
+            return out.child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(t.radius.md)
+                    .fill(t.well)
+                    .child(label("No files matching this request.", META, t.muted)),
+            );
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let folder = item.entry_kind == "folder";
+            let row_key = format!("{list_key}-{idx}");
+            let rel_open = item.path.clone();
+            let rel_reveal = item.path.clone();
+            let rel_copy = item.path.clone();
+            let copy_key = format!("{row_key}-copy");
+            let copied = self.state.copied_block.as_ref() == Some(&copy_key);
+            let mut sub_parts = vec![item.path.clone()];
+            if let Some(sz) = item.size_label.as_deref() {
+                sub_parts.push(sz.to_owned());
+            }
+            if let Some(mod_at) = item.modified_label.as_deref() {
+                sub_parts.push(mod_at.to_owned());
+            }
+            let mut info = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(&item.name, LABEL, t.ink).truncate_fade())
+                .child(label(sub_parts.join(" · "), MICRO, t.muted).truncate_fade());
+            if let Some(ex) = item.excerpt.as_deref() {
+                info = info.child(label(ex, META, t.secondary).w_full().wrap().max_lines(2));
+            }
+            let mut actions = row().gap(4.0).shrink_by(0.0);
+            if !folder {
+                actions = actions.child(
+                    inline("Open", t)
+                        .key(format!("{row_key}-open"))
+                        .h(24.0)
+                        .disabled(self.state.busy)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::OpenWorkspaceFile {
+                                    path: rel_open.clone(),
+                                },
+                            );
+                        }),
+                );
+            }
+            actions = actions
+                .child(
+                    inline("Reveal", t)
+                        .key(format!("{row_key}-reveal"))
+                        .h(24.0)
+                        .disabled(self.state.busy)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::RevealInFinder {
+                                    path: rel_reveal.clone(),
+                                },
+                            );
+                        }),
+                )
+                .child(
+                    inline(if copied { "Copied" } else { "Copy" }, t)
+                        .key(copy_key.clone())
+                        .h(24.0)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::CopyText {
+                                    block_id: copy_key.clone(),
+                                    text: rel_copy.clone(),
+                                },
+                            );
+                        }),
+                );
+            out = out.child(
+                row()
+                    .key(row_key)
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .gap(10.0)
+                    .radius(t.radius.md)
+                    .fill(t.well)
+                    .items_center()
+                    .child(icon(
+                        if folder { ICON_FOLDER } else { ICON_FILE },
+                        t.secondary,
+                    ))
+                    .child(info)
+                    .child(actions),
+            );
+        }
+        out
     }
-    for card in &s.snapshot.pending_approvals {
-        right = right.child(crate::cards::approval(s, card, t));
+
+    fn event_list(&mut self, title: Option<&str>, items: &[EventEntry]) -> El {
+        let t = self.theme;
+        let list_key = self.next_key("events");
+        let mut out = col().key(list_key).w_full().gap(t.space.sm);
+        if let Some(heading) = title {
+            out = out.child(label(heading, ROW_TITLE, t.ink));
+        }
+        if items.is_empty() {
+            return out.child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(t.radius.md)
+                    .fill(t.well)
+                    .child(label("Nothing scheduled for this window.", META, t.muted)),
+            );
+        }
+        for ev in items {
+            let status_color = match ev.status.as_str() {
+                "free" | "confirmed" => t.good,
+                "tentative" => t.warn,
+                _ => t.secondary,
+            };
+            let status_label = match ev.status.as_str() {
+                "tentative" => "Tentative",
+                "free" => "Available",
+                "busy" => "Busy",
+                _ => "Confirmed",
+            };
+            let stamp = col()
+                .size(44.0, 44.0)
+                .shrink_by(0.0)
+                .center()
+                .radius(t.radius.md)
+                .fill(t.card)
+                .child(label(ev.date_month.to_uppercase(), MICRO, t.rose))
+                .child(label(&ev.date_day, LABEL, t.ink));
+            let mut meta_parts = vec![ev.time_range.clone()];
+            if let Some(loc) = ev.location.as_deref() {
+                meta_parts.push(loc.to_owned());
+            }
+            if !ev.attendees.is_empty() {
+                meta_parts.push(ev.attendees.join(", "));
+            }
+            let mut detail = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(label(&ev.title, LABEL, t.ink).grow(1.0).min_w(0.0))
+                        .child(badge(status_label, status_color, t)),
+                )
+                .child(
+                    label(meta_parts.join(" · "), META, t.secondary)
+                        .w_full()
+                        .wrap(),
+                );
+            if let Some(summary) = ev.summary.as_deref() {
+                detail = detail.child(label(summary, META, t.muted).w_full().wrap());
+            }
+            out = out.child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(12.0)
+                    .radius(t.radius.md)
+                    .fill(t.well)
+                    .items_start()
+                    .child(stamp)
+                    .child(detail),
+            );
+        }
+        out
     }
-    if let Some(extra) = s.snapshot.surfaces.get(2) {
-        right = right.child(render_surface(s, extra, t));
+
+    fn photo_collection(
+        &mut self,
+        title: Option<&str>,
+        layout: Option<&str>,
+        items: &[PhotoEntry],
+    ) -> El {
+        let t = self.theme;
+        let group_key = self.next_key("photos");
+        let defaults: Vec<String> = items
+            .iter()
+            .filter(|p| p.selected)
+            .map(|p| p.path.clone())
+            .collect();
+        let active_picks = self
+            .state
+            .choices
+            .get(&group_key)
+            .map(Vec::as_slice)
+            .unwrap_or(&defaults);
+        let compare = layout == Some("compare");
+        let mut out = col().key(group_key.clone()).w_full().gap(t.space.sm);
+        if let Some(heading) = title {
+            out = out.child(section_header(
+                heading,
+                compare.then_some("Side-by-side compare"),
+                t,
+            ));
+        }
+        if items.is_empty() {
+            return out.child(
+                row()
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(t.radius.md)
+                    .fill(t.well)
+                    .child(label("No photos in this set.", META, t.muted)),
+            );
+        }
+
+        let tiles: Vec<El> = items
+            .iter()
+            .enumerate()
+            .map(|(idx, photo)| {
+                let picked = active_picks.contains(&photo.path);
+                let g_key = group_key.clone();
+                let init = defaults.clone();
+                let p_val = photo.path.clone();
+                let p_open = photo.path.clone();
+                let p_reveal = photo.path.clone();
+                let mut tile = col()
+                    .key(format!("{group_key}-item-{idx}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(t.radius.lg)
+                    .fill(if picked { t.fill } else { t.well })
+                    .border(1.0, if picked { t.accent } else { t.rule })
+                    .child(
+                        row()
+                            .w_full()
+                            .h(58.0)
+                            .radius(t.radius.md)
+                            .fill(t.card)
+                            .center()
+                            .gap(6.0)
+                            .child(icon(ICON_IMAGE, t.secondary))
+                            .child(label(
+                                photo.metadata.as_deref().unwrap_or(&photo.path),
+                                MICRO,
+                                t.muted,
+                            )),
+                    )
+                    .child(label(&photo.title, LABEL, t.ink).truncate_fade());
+                if let Some(cap) = photo.caption.as_deref() {
+                    tile = tile.child(label(cap, META, t.secondary).w_full().wrap());
+                }
+                tile.child(
+                    row()
+                        .w_full()
+                        .gap(4.0)
+                        .items_center()
+                        .child(
+                            inline(if picked { "Selected" } else { "Select" }, t)
+                                .h(24.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    st.choices
+                                        .entry(g_key.clone())
+                                        .or_insert_with(|| init.clone());
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::Select {
+                                            group: g_key.clone(),
+                                            value: p_val.clone(),
+                                            multi: true,
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(space())
+                        .child(
+                            inline("Open", t)
+                                .h(24.0)
+                                .disabled(self.state.busy)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::OpenWorkspaceFile {
+                                            path: p_open.clone(),
+                                        },
+                                    );
+                                }),
+                        )
+                        .child(
+                            inline("Reveal", t)
+                                .h(24.0)
+                                .disabled(self.state.busy)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::RevealInFinder {
+                                            path: p_reveal.clone(),
+                                        },
+                                    );
+                                }),
+                        ),
+                )
+            })
+            .collect();
+
+        if compare || tiles.len() == 2 {
+            return out.child(row().w_full().gap(10.0).items_stretch().children(tiles));
+        }
+        out.children(tiles)
     }
-    crate::scroll(
-        col()
+
+    fn status_notice(
+        &mut self,
+        state: LifecycleState,
+        title: &str,
+        detail: Option<&str>,
+        progress: Option<f64>,
+        recoverable: bool,
+        retry_prompt: Option<&str>,
+    ) -> El {
+        let t = self.theme;
+        let k = self.next_key("status-notice");
+        let color = t.lifecycle_color(state.as_str());
+        let glyph = match state {
+            LifecycleState::Completed => ICON_CHECK_CIRCLE,
+            LifecycleState::Failed | LifecycleState::Interrupted => ICON_ALERT,
+            LifecycleState::AwaitingInput => ICON_USER,
+            LifecycleState::AwaitingApproval => ICON_LOCK,
+            _ => ICON_REFRESH,
+        };
+        let mut box_el = col()
+            .key(k.clone())
             .w_full()
-            .max_w(1040.0)
-            .px(24.0)
-            .pt(20.0)
-            .gap(14.0)
+            .padding(12.0)
+            .gap(8.0)
+            .radius(t.radius.lg)
+            .fill(t.well)
             .child(
                 row()
                     .w_full()
-                    .gap(16.0)
-                    .items_start()
-                    .child(left)
-                    .child(right),
+                    .gap(8.0)
+                    .items_center()
+                    .child(icon(glyph, color))
+                    .child(label(title, LABEL, t.ink).grow(1.0).min_w(0.0))
+                    .child(badge(state.label(), color, t)),
+            );
+        if let Some(det) = detail {
+            box_el = box_el.child(paragraph(det, t.secondary));
+        }
+        if let Some(p) = progress {
+            box_el = box_el.child(progress_bar(p, color, t));
+        }
+        if recoverable && let Some(prompt) = retry_prompt {
+            let prompt_owned = prompt.to_owned();
+            box_el = box_el.child(
+                row().w_full().child(
+                    inline("Retry / Resume", t)
+                        .key(format!("{k}-retry"))
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::RetryPrompt {
+                                    prompt: prompt_owned.clone(),
+                                },
+                            );
+                        }),
+                ),
+            );
+        }
+        box_el
+    }
+}
+
+struct ReceiptView<'a> {
+    key: String,
+    title: &'a str,
+    decision: &'a str,
+    status: &'a str,
+    decided_at: Option<&'a str>,
+    detail: Option<&'a str>,
+    reversible_grant_tool: Option<&'a str>,
+}
+
+fn receipt_el(s: &State, view: ReceiptView<'_>, t: Theme) -> El {
+    let badge_color = match (view.decision, view.status) {
+        ("approved", "confirmed") => t.good,
+        ("denied", _) | (_, "denied") => t.error,
+        _ => t.warn,
+    };
+    let status_text = match (view.decision, view.status) {
+        ("approved", "confirmed") => "Confirmed",
+        ("approved", _) => "Approved",
+        ("denied", _) => "Declined",
+        ("expired", _) => "Expired",
+        _ => "Recorded",
+    };
+    let mut row_col = col()
+        .key(view.key.clone())
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(t.radius.lg)
+        .fill(t.well)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(ICON_CHECK_CIRCLE, badge_color))
+                .child(label(view.title, LABEL, t.ink).grow(1.0).min_w(0.0))
+                .child(badge(status_text, badge_color, t)),
+        );
+    let mut sub_parts = Vec::new();
+    if let Some(ts) = view.decided_at {
+        sub_parts.push(ts.to_owned());
+    }
+    if let Some(det) = view.detail {
+        sub_parts.push(det.to_owned());
+    }
+    if !sub_parts.is_empty() {
+        row_col = row_col.child(
+            label(sub_parts.join(" · "), META, t.secondary)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if let Some(tool) = view.reversible_grant_tool {
+        let revoked = s.flags.contains(&format!("grant-revoked-{tool}"));
+        let tool_name = tool.to_owned();
+        row_col = row_col.child(
+            row().w_full().pt(2.0).child(
+                inline(
+                    if revoked {
+                        "Always-allow revoked"
+                    } else {
+                        "Undo always-allow"
+                    },
+                    t,
+                )
+                .key(format!("{}-undo", view.key))
+                .disabled(revoked || s.busy)
+                .child(icon(ICON_UNDO, t.secondary).size(t.icon.sm, t.icon.sm))
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::RevokeGrant {
+                            tool: tool_name.clone(),
+                        },
+                    );
+                }),
             ),
+        );
+    }
+    row_col
+}
+
+pub fn receipt_card(s: &State, receipt: &Value, t: Theme) -> El {
+    let id = string(receipt, "approval_id");
+    receipt_el(
+        s,
+        ReceiptView {
+            key: format!("receipt-{id}"),
+            title: string(receipt, "label"),
+            decision: string(receipt, "decision"),
+            status: string(receipt, "status"),
+            decided_at: receipt["decided_at"].as_str(),
+            detail: None,
+            reversible_grant_tool: None,
+        },
+        t,
     )
 }
 
-fn init_gallery(s: &mut State, mode: &str) {
-    chat::preview(s);
-    s.page = crate::state::Page::Gallery;
-    s.docs.insert(
-        "settings",
-        json!({"owner_name": "Alex", "default_model": "gpt-6-luna", "appearance": {"theme": "studio", "mode": mode}}),
+pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
+    let capability = string(item, "capability").to_owned();
+    let site = string(item, "url").to_owned();
+    let cap_check = capability.clone();
+    let cap_cancel = capability.clone();
+    let mut actions = row().gap(8.0).items_center().child(
+        button("Not now", t, false)
+            .key(format!("setup-cancel-{capability}"))
+            .disabled(s.busy)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::CancelAccess {
+                        capability: cap_cancel.clone(),
+                    },
+                );
+            }),
     );
-    s.snapshot.surfaces = gallery_surfaces();
-    s.snapshot.pending_approvals.push(json!({
-        "approval_id": "linear-sync",
-        "tool": "update_linear_issue",
-        "title": "Two launch decisions",
-        "grantable": true,
-        "reference": "GLASS-412 Pricing page for launch →",
-        "review": {"reason": "Updating ticket metadata from #launch-glass triage."},
-        "preview": {
-            "rows": [
-                {"label": "Owner", "before": "Unassigned", "after": "Dana Kim"},
-                {"label": "Handoff date", "before": "TBD", "after": "Dec 11 · 4 milestones"},
-                {"label": "Status", "before": "Triage", "after": "Ready for review"}
-            ]
-        },
-        "args": {
-            "owner": {"before": "Unassigned", "after": "Dana Kim"},
-            "handoff_date": {"before": "TBD", "after": "Dec 11 · 4 milestones"},
-            "status": {"before": "Triage", "after": "Ready for review"}
+    if !site.is_empty() {
+        actions = actions.child(
+            button("Open sign-in", t, false)
+                .key(format!("setup-open-{capability}"))
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    crate::onboarding::open_link(st, tx, &site);
+                }),
+        );
+    }
+    card(t)
+        .key(format!("setup-{capability}"))
+        .gap(10.0)
+        .padding(t.space.xl)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(ICON_LOCK, t.warn))
+                .child(
+                    label(string(item, "label"), CARD_HEAD, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(badge("Access needed", t.warn, t)),
+        )
+        .child(paragraph(string(item, "reason"), t.secondary))
+        .child(
+            actions.child(
+                button("Verify connection", t, true)
+                    .key(format!("setup-check-{capability}"))
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::CheckAccess {
+                                capability: cap_check.clone(),
+                            },
+                        );
+                    }),
+            ),
+        )
+}
+
+pub fn task_bar(s: &State, t: Theme) -> Option<El> {
+    if s.snapshot.background_items.is_empty() && s.snapshot.tasks.is_empty() {
+        return None;
+    }
+    let mut list = col().key("task-bar").w_full().gap(6.0);
+    for item in &s.snapshot.background_items {
+        let item_id = item["id"].as_i64().unwrap_or(0);
+        let title = item["title"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("Background task");
+        let status = string(item, "status");
+        let mut bar = row()
+            .key(format!("bg-task-{item_id}"))
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(10.0)
+            .radius(t.radius.md)
+            .fill(t.well)
+            .items_center()
+            .child(dot(t.lifecycle_color(status), 6.0))
+            .child(
+                label(title, LABEL, t.ink)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            )
+            .child(label(Theme::lifecycle_label(status), META, t.muted).shrink_by(0.0));
+        if item_id > 0 {
+            bar = bar.child(
+                inline("Cancel task", t)
+                    .key(format!("bg-cancel-{item_id}"))
+                    .h(24.0)
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(st, tx, ComponentAction::CancelTask { item_id });
+                    }),
+            );
         }
-    }));
-}
-
-pub fn gallery_preview(s: &mut State) {
-    init_gallery(s, "dark");
-}
-
-pub fn gallery_light_preview(s: &mut State) {
-    init_gallery(s, "light");
+        list = list.child(bar);
+    }
+    for (idx, task) in s.snapshot.tasks.iter().enumerate() {
+        let tid = task["task_id"].as_i64().unwrap_or(idx as i64 + 1);
+        let text = task["prompt"]
+            .as_str()
+            .or_else(|| task["title"].as_str())
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or("Queued request");
+        let task_status = task["status"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or(s.snapshot.status.as_str());
+        list = list.child(
+            row()
+                .key(format!("queued-task-{tid}"))
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(10.0)
+                .radius(t.radius.md)
+                .fill(t.well)
+                .items_center()
+                .child(dot(t.lifecycle_color(task_status), 6.0))
+                .child(
+                    label(text, META, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade(),
+                )
+                .child(label(Theme::lifecycle_label(task_status), MICRO, t.muted).shrink_by(0.0)),
+        );
+    }
+    Some(list)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::state::Page;
     use rune::Env;
+    use serde_json::json;
 
     #[test]
     fn malformed_or_deep_surface_renders_read_only_fallback() {
-        let mut state = State::default();
+        let mut state = crate::state::State::default();
         state.session = "preview".into();
         state.page = Page::Chat;
-        let deep = json!({"surface_id": "bad", "title": "Too deep", "root": {
-            "kind": "stack", "children": [{"kind": "stack", "children": [{"kind": "stack", "children": [
-                {"kind": "stack", "children": [{"kind": "stack", "children": [{"kind": "badge", "label": "X"}]}]}
-            ]}]}]
-        }});
-        assert!(validate_surface(&deep).is_none());
         let traversal = json!({
             "surface_id": "badpath", "surface": "chat", "title": "Bad artifact",
             "root": {"kind": "artifact", "title": "Secrets", "path": "../.env"}
         });
-        assert!(validate_surface(&traversal).is_none());
         state.snapshot.surfaces.push(traversal);
         let mut rt = crate::app()
             .init(move || state)
             .headless_runtime((720.0, 510.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("surface-fallback").is_some());
-    }
-
-    #[test]
-    fn gallery_and_light_scenes_render_without_error() {
-        for mode_setup in [gallery_preview, gallery_light_preview] {
-            let mut state = State::default();
-            mode_setup(&mut state);
-            let mut rt = crate::app()
-                .init(move || state)
-                .headless_runtime((1120.0, 780.0), Env::default());
-            rt.frame(0.0);
-            assert!(rt.find("surface-weekly-usage").is_some());
-            assert!(rt.find("surface-latency-and-files").is_some());
-        }
     }
 }

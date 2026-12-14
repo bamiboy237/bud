@@ -39,6 +39,82 @@ pub const ICON_COMPOSE: &str = "M11 4.25H5.75C4.65 4.25 3.75 5.15 3.75 6.25V14.2
 pub const ICON_SEARCH: &str =
     "M13.7 8.5a5.2 5.2 0 1 1-10.4 0 5.2 5.2 0 0 1 10.4 0Z M12.4 12.4l4.2 4.2";
 pub const ICON_SLIDERS: &str = "M3.75 6.5H16.25 M3.75 13.5H16.25 M9.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z M14.5 13.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z";
+pub const ICON_FILE: &str = "M5.25 3.5h5.5l4 4v9h-9.5z M10.75 3.5v4h4";
+pub const ICON_FOLDER: &str = "M3.25 5.75h4.5l1.5 1.75h7.5v8.75H3.25z";
+pub const ICON_IMAGE: &str =
+    "M3.5 5h13v10h-13z M6.75 8.5a1 1 0 1 0 0 .01 M4.5 13.5l3.5-3.2 2.5 2.3 2-1.8 3 2.7";
+pub const ICON_ALERT: &str = "M10 3.75l6.75 12H3.25z M10 8.5v3.25 M10 14v.1";
+pub const ICON_REFRESH: &str = "M15.75 10a5.75 5.75 0 1 1-1.6-3.98 M15.75 4.25v2.75h-2.75";
+pub const ICON_UNDO: &str = "M6.5 7.5H12a4 4 0 1 1 0 8H8.5 M6.5 7.5l2.5-2.5 M6.5 7.5l2.5 2.5";
+pub const ICON_LOCK: &str = "M5.5 9.25h9v7h-9z M7.25 9.25V7a2.75 2.75 0 1 1 5.5 0v2.25";
+pub const ICON_USER: &str =
+    "M10 9.75a2.75 2.75 0 1 0 0-5.5 2.75 2.75 0 0 0 0 5.5z M4.75 16.25a5.25 5.25 0 0 1 10.5 0";
+
+#[derive(Clone, Copy)]
+pub struct SpaceTokens {
+    pub xs: f32,
+    pub sm: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub xl: f32,
+    pub xxl: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct RadiusTokens {
+    pub sm: f32,
+    pub md: f32,
+    pub lg: f32,
+    pub card: f32,
+    pub pill: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct IconTokens {
+    pub sm: f32,
+    pub md: f32,
+    pub stroke: f32,
+}
+
+#[derive(Clone, Copy)]
+pub struct ElevationTokens {
+    pub card_y: f32,
+    pub card_blur: f32,
+    pub card_shadow: Color,
+    pub floating_y: f32,
+    pub floating_blur: f32,
+    pub floating_shadow: Color,
+}
+
+#[derive(Clone, Copy)]
+pub struct InteractionTokens {
+    pub hover: Color,
+    pub press: Color,
+    pub focus_ring: Color,
+}
+
+const DEFAULT_SPACE: SpaceTokens = SpaceTokens {
+    xs: 4.0,
+    sm: 8.0,
+    md: 12.0,
+    lg: 16.0,
+    xl: 20.0,
+    xxl: 28.0,
+};
+
+const DEFAULT_RADII: RadiusTokens = RadiusTokens {
+    sm: 6.0,
+    md: 8.0,
+    lg: 10.0,
+    card: 14.0,
+    pill: 999.0,
+};
+
+const DEFAULT_ICONS: IconTokens = IconTokens {
+    sm: 13.0,
+    md: 16.0,
+    stroke: 1.25,
+};
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -81,6 +157,11 @@ pub struct Theme {
     pub rose_bg: Color,
     pub inverted: Color,
     pub series: [Color; 6],
+    pub space: SpaceTokens,
+    pub radius: RadiusTokens,
+    pub icon: IconTokens,
+    pub elevation: ElevationTokens,
+    pub interaction: InteractionTokens,
 }
 
 fn hex_color(rgb: u32) -> Color {
@@ -95,7 +176,20 @@ impl Theme {
             _ => false,
         };
         let pick = |light, night| hex_color(if dark { night } else { light });
-        match string(appearance, "theme") {
+        let placeholder_elevation = ElevationTokens {
+            card_y: 5.0,
+            card_blur: 16.0,
+            card_shadow: Color::TRANSPARENT,
+            floating_y: 12.0,
+            floating_blur: 34.0,
+            floating_shadow: Color::BLACK.alpha(0.25),
+        };
+        let placeholder_interaction = InteractionTokens {
+            hover: Color::TRANSPARENT,
+            press: Color::TRANSPARENT,
+            focus_ring: Color::TRANSPARENT,
+        };
+        let mut theme = match string(appearance, "theme") {
             "paper" => Self {
                 dark,
                 reduced_motion: false,
@@ -143,6 +237,11 @@ impl Theme {
                     pick(0x5F5E5A, 0xADABA5),
                     pick(0xA54453, 0xEC7C8A),
                 ],
+                space: DEFAULT_SPACE,
+                radius: DEFAULT_RADII,
+                icon: DEFAULT_ICONS,
+                elevation: placeholder_elevation,
+                interaction: placeholder_interaction,
             },
             "stone" => Self {
                 dark,
@@ -191,6 +290,11 @@ impl Theme {
                     pick(0x6B6A66, 0x9898A0),
                     pick(0xB42318, 0xF87171),
                 ],
+                space: DEFAULT_SPACE,
+                radius: DEFAULT_RADII,
+                icon: DEFAULT_ICONS,
+                elevation: placeholder_elevation,
+                interaction: placeholder_interaction,
             },
             _ => Self {
                 dark,
@@ -239,8 +343,38 @@ impl Theme {
                     pick(0x66645C, 0xAEABA1),
                     pick(0x8D5555, 0xCE8D8D),
                 ],
+                space: DEFAULT_SPACE,
+                radius: DEFAULT_RADII,
+                icon: DEFAULT_ICONS,
+                elevation: placeholder_elevation,
+                interaction: placeholder_interaction,
             },
-        }
+        };
+        theme.elevation = if dark {
+            ElevationTokens {
+                card_y: 6.0,
+                card_blur: 18.0,
+                card_shadow: Color::BLACK.alpha(0.28),
+                floating_y: 12.0,
+                floating_blur: 34.0,
+                floating_shadow: Color::BLACK.alpha(0.32),
+            }
+        } else {
+            ElevationTokens {
+                card_y: 5.0,
+                card_blur: 16.0,
+                card_shadow: theme.ink.alpha(0.055),
+                floating_y: 12.0,
+                floating_blur: 34.0,
+                floating_shadow: Color::BLACK.alpha(0.22),
+            }
+        };
+        theme.interaction = InteractionTokens {
+            hover: theme.fill,
+            press: theme.hover,
+            focus_ring: theme.accent,
+        };
+        theme
     }
 
     pub fn reduced_motion(mut self, reduced: bool) -> Self {
@@ -255,6 +389,30 @@ impl Theme {
             "warn" => self.warn,
             "error" => self.error,
             _ => self.secondary,
+        }
+    }
+
+    pub fn lifecycle_color(&self, state: &str) -> Color {
+        match state {
+            "completed" | "done" => self.good,
+            "awaiting_input" | "awaiting_approval" | "needs_you" | "interrupted" => self.warn,
+            "failed" => self.error,
+            "cancelled" | "preparing" => self.secondary,
+            _ => self.accent,
+        }
+    }
+
+    pub fn lifecycle_label(state: &str) -> &'static str {
+        match state {
+            "preparing" => "Preparing",
+            "working" | "active" => "Working",
+            "awaiting_input" | "needs_you" => "Needs input",
+            "awaiting_approval" => "Needs approval",
+            "completed" | "done" => "Completed",
+            "interrupted" => "Interrupted",
+            "failed" => "Failed",
+            "cancelled" => "Cancelled",
+            _ => "Working",
         }
     }
 }
@@ -301,13 +459,19 @@ pub fn hairline(t: Theme) -> El {
 }
 
 pub fn card(t: Theme) -> El {
-    let base = col().w_full().radius(14.0).fill(t.card);
+    let base = col().w_full().radius(t.radius.card).fill(t.card);
     if t.dark {
-        base.border(1.0, t.card_border)
-            .shadow(6.0, 18.0, Color::BLACK.alpha(0.28))
+        base.border(1.0, t.card_border).shadow(
+            t.elevation.card_y,
+            t.elevation.card_blur,
+            t.elevation.card_shadow,
+        )
     } else {
-        base.border(1.0, t.ink.alpha(0.05))
-            .shadow(5.0, 16.0, t.ink.alpha(0.055))
+        base.border(1.0, t.ink.alpha(0.05)).shadow(
+            t.elevation.card_y,
+            t.elevation.card_blur,
+            t.elevation.card_shadow,
+        )
     }
 }
 
@@ -328,11 +492,19 @@ pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
         .h(32.0)
         .min_w(44.0)
         .px(14.0)
-        .radius(8.0)
+        .radius(t.radius.md)
         .fill(fill)
         .border(1.0, border)
-        .hover_fill(if primary { fill.alpha(0.90) } else { t.fill })
-        .press_fill(if primary { fill.alpha(0.80) } else { t.hover })
+        .hover_fill(if primary {
+            fill.alpha(0.90)
+        } else {
+            t.interaction.hover
+        })
+        .press_fill(if primary {
+            fill.alpha(0.80)
+        } else {
+            t.interaction.press
+        })
         .child(label(
             title,
             LABEL,
@@ -346,17 +518,17 @@ pub fn ghost_icon(key: impl Into<String>, title: impl Into<String>, path: &str, 
         .role("button")
         .label(title)
         .focusable(true)
-        .focus_ring(1.0, 1.0, t.accent)
+        .focus_ring(1.0, 1.0, t.interaction.focus_ring)
         .cursor(Cursor::Pointer)
         .size(28.0, 28.0)
         .shrink_by(0.0)
         .center()
         .radius(7.0)
         .fill(Color::TRANSPARENT)
-        .hover_fill(t.fill)
-        .press_fill(t.hover)
+        .hover_fill(t.interaction.hover)
+        .press_fill(t.interaction.press)
         .motion(motion::SNAPPY)
-        .child(icon(path, t.secondary))
+        .child(icon_sized(path, t.icon.md, t.icon.stroke, t.secondary))
 }
 
 pub fn action(title: &str, t: Theme) -> El {
@@ -366,11 +538,11 @@ pub fn action(title: &str, t: Theme) -> El {
         .label(title.to_owned())
         .focusable(true)
         .cursor(Cursor::Pointer)
-        .radius(6.0)
+        .radius(t.radius.sm)
         .items_center()
-        .hover_fill(t.fill)
-        .press_fill(t.hover)
-        .focus_ring(1.0, 1.0, t.accent)
+        .hover_fill(t.interaction.hover)
+        .press_fill(t.interaction.press)
+        .focus_ring(1.0, 1.0, t.interaction.focus_ring)
         .motion(motion::SNAPPY)
 }
 
@@ -406,7 +578,11 @@ pub fn floating(t: Theme) -> El {
         .fill(t.floating)
         .border(1.0, t.composer_border)
         .radius(12.0)
-        .shadow(12.0, 34.0, Color::BLACK.alpha(0.25))
+        .shadow(
+            t.elevation.floating_y,
+            t.elevation.floating_blur,
+            t.elevation.floating_shadow,
+        )
         .transition(Transition::opacity().combined(Transition::offset(0.0, 5.0)))
         .transition_motion(motion::SNAPPY, motion::SNAPPY)
 }
@@ -421,9 +597,9 @@ pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El 
         .color(t.ink)
         .caret(t.ink, t.accent.alpha(0.24))
         .fill(t.well)
-        .radius(6.0)
+        .radius(t.radius.sm)
         .border(1.0, t.strong_rule)
-        .focus_ring(1.0, 0.0, t.accent)
+        .focus_ring(1.0, 0.0, t.interaction.focus_ring)
         .px(10.0)
         .py(4.0)
         .min_h(30.0)
@@ -431,9 +607,13 @@ pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El 
 }
 
 pub fn icon(path: &str, color: Color) -> El {
-    el().size(16.0, 16.0).shrink_by(0.0).shape(
+    icon_sized(path, DEFAULT_ICONS.md, DEFAULT_ICONS.stroke, color)
+}
+
+pub fn icon_sized(path: &str, size: f32, stroke: f32, color: Color) -> El {
+    el().size(size, size).shrink_by(0.0).shape(
         Shape::new()
-            .stroke_svg(path, 1.2, LineCap::Round, color)
+            .stroke_svg(path, stroke, LineCap::Round, color)
             .view_box(20.0, 20.0),
     )
 }

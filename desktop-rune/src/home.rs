@@ -4,6 +4,7 @@ use rune::{El, Span, TextEdit, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
+    actions::{ComponentAction, dispatch},
     cards, components,
     state::{Page, State, items, string},
     theme::{
@@ -267,14 +268,41 @@ pub fn view(s: &State, t: Theme) -> El {
                                 .h(24.0)
                                 .px(9.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
-                                    st.snoozed.remove(&item_id);
-                                    tx.animated();
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::RestoreItem {
+                                            item_id: item_id.clone(),
+                                        },
+                                    );
                                 }),
                         ),
                 );
             }
         }
         left_col = left_col.child(later);
+    }
+    if let Some(last) = s.last_dismissed.clone() {
+        left_col = left_col.child(
+            row().px(12.0).child(
+                action("Undo mark done", t)
+                    .key("home-undo-dismiss")
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(t.radius.sm)
+                    .fill(t.well)
+                    .child(label("Undo last completed", META, t.secondary))
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::UndoDismiss {
+                                item_id: last.clone(),
+                            },
+                        );
+                    }),
+            ),
+        );
     }
 
     let mut right_col = col()
@@ -473,15 +501,25 @@ fn calendar_card(event: &Value, t: Theme) -> El {
             .child(
                 ghost_icon("event-snooze", "Snooze", ICON_CLOCK, t).on_press(
                     |st: &mut State, tx: &mut Tx| {
-                        st.snoozed.insert("event:next".to_owned());
-                        tx.animated();
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: "event:next".to_owned(),
+                            },
+                        );
                     },
                 ),
             )
             .child(ghost_icon("event-done", "Mark done", CHECK, t).on_press(
                 |st: &mut State, tx: &mut Tx| {
-                    st.dismissed.insert("event:next".to_owned());
-                    tx.animated();
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::DismissItem {
+                            item_id: "event:next".to_owned(),
+                        },
+                    );
                 },
             )),
     )

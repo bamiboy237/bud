@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
 
+mod actions;
 mod api;
 mod cards;
 mod chat;
 mod components;
+mod gallery;
 mod home;
 mod onboarding;
 mod palette;
 mod questions;
 mod routines;
+mod schema;
 mod settings;
 mod state;
 mod theme;
@@ -17,7 +20,7 @@ use std::path::Path;
 
 use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
-use state::{Page, State, browser_active, items, string};
+use state::{Page, State, items, string};
 use theme::{
     BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, LABEL, META, MICRO,
     ROW_TITLE, TITLE, Theme, action, button, content, ghost_icon, hairline, icon, icon_button,
@@ -28,8 +31,6 @@ const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 
 const CHAT: &str = "M16.9 9.3a6.9 6.9 0 0 1-7 6.6c-.9 0-1.8-.2-2.6-.5L3 16.7l1.2-3.6A6.7 6.7 0 0 1 3 9.3a7 7 0 0 1 13.9 0Z";
 const ROUTINES: &str = ICON_CLOCK;
 const SETTINGS: &str = ICON_SLIDERS;
-const BROWSER: &str =
-    "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z M3 10h14 M10 3c4 4 4 10 0 14-4-4-4-10 0-14Z";
 
 fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Theme) -> El {
     let mut item = action(title, t)
@@ -96,7 +97,7 @@ fn sidebar(s: &State, t: Theme) -> El {
             icon_button(title, glyph, t, s.page == page)
                 .on_press(move |s: &mut State| s.navigate(page))
         };
-        let mut rail = col()
+        let rail = col()
             .key("sidebar")
             .w(52.0)
             .h_full()
@@ -113,9 +114,6 @@ fn sidebar(s: &State, t: Theme) -> El {
             )
             .child(nav("Routines", ROUTINES, Page::Routines))
             .child(space());
-        if browser_active(s.doc("browser/view")) {
-            rail = rail.child(nav("Browser", BROWSER, Page::Browser));
-        }
         return rail.child(nav("Settings", SETTINGS, Page::Settings));
     }
 
@@ -146,7 +144,7 @@ fn sidebar(s: &State, t: Theme) -> El {
             }),
         );
 
-    let mut primary = col()
+    let primary = col()
         .w_full()
         .gap(2.0)
         .child(
@@ -163,12 +161,6 @@ fn sidebar(s: &State, t: Theme) -> El {
             )
             .on_press(|s: &mut State| s.navigate(Page::Routines)),
         );
-    if browser_active(s.doc("browser/view")) {
-        primary = primary.child(
-            nav_row("Browser", BROWSER, s.page == Page::Browser, None, t)
-                .on_press(|s: &mut State| s.navigate(Page::Browser)),
-        );
-    }
 
     let mut top = col()
         .w_full()
@@ -269,7 +261,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => browser(s, t).key("browser-page"),
-            Page::Gallery => components::gallery_view(s, t).key("gallery-page"),
+            Page::Gallery => gallery::view(s, t).key("gallery-page"),
         }
     };
     let mut panel = col()
@@ -396,8 +388,10 @@ fn spec() -> AppSpec<State> {
             ("home", home::preview),
             ("home-dark", home::preview_dark),
             ("chat", chat::preview),
-            ("gallery", components::gallery_preview),
-            ("gallery-light", components::gallery_light_preview),
+            ("gallery", gallery::preview_dark),
+            ("gallery-light", gallery::preview_light),
+            ("gallery-states-light", gallery::preview_states_light),
+            ("gallery-states-dark", gallery::preview_states_dark),
             ("question", questions::preview),
             ("settings", settings::preview),
             ("settings-general", settings::preview),

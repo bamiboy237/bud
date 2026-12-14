@@ -1,11 +1,11 @@
-use reqwest::Method;
 use rune::{
     El, TextEdit, Tx, auto_grow, col, row, text_input,
     tok::{TextStyle, motion},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
+    actions::{ComponentAction, dispatch},
     questions,
     state::{Activity, State, items, string},
     theme::{
@@ -16,25 +16,6 @@ use crate::{
 };
 
 const TOOL: &str = "M4 5h12v10H4z M6.8 8l2 2-2 2 M10.5 12h2.7";
-const ORIGIN: (&str, &str) = ("desktop", "bud-rune");
-
-fn origin_json() -> Value {
-    json!({"channel": ORIGIN.0, "client_id": ORIGIN.1})
-}
-
-fn approval_path(s: &State, session: &str, id: &str, suffix: &str) -> Option<String> {
-    (s.session == session
-        && !session.is_empty()
-        && !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && s.snapshot
-            .pending_approvals
-            .iter()
-            .any(|req| string(req, "approval_id") == id))
-    .then(|| format!("sessions/{session}/approvals/{id}{suffix}"))
-}
 
 fn clean_tool_title(tool: &str) -> String {
     match tool {
@@ -110,10 +91,7 @@ pub fn activity(s: &State, call: &Activity, t: Theme) -> El {
                 .rotate_motion(motion::SNAPPY),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if !s.disclosed.remove(&seq) {
-                s.disclosed.insert(seq);
-            }
-            tx.animated();
+            dispatch(s, tx, ComponentAction::ToggleActivity { seq });
         });
     let mut out = col()
         .key(format!("activity-{seq}"))
@@ -275,20 +253,6 @@ fn inline_draft_field(
     auto_grow(field.w_full(), 2, 12).min_w(0.0)
 }
 
-fn dismiss_or_deny(st: &mut State, session: &str, id: &str) {
-    if let Some(path) = approval_path(st, session, id, "") {
-        st.mutate(
-            Method::POST,
-            path,
-            Some(json!({"approved": false, "origin": origin_json()})),
-            None,
-            |_, _, _| {},
-        );
-    } else {
-        st.dismissed.insert(format!("approval:{id}"));
-    }
-}
-
 pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
     let id = string(item, "approval_id");
     let (orig_to, orig_subject, orig_body, header_label, cc_label) = email_origin(item);
@@ -325,7 +289,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                     .min_w(0.0)
                     .px(9.0)
                     .py(2.0)
-                    .radius(999.0)
+                    .radius(t.radius.pill)
                     .fill(t.well)
                     .child(inline_draft_field(
                         s,
@@ -405,19 +369,15 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                 .child(
                     button("Send note", t, !rev_txt.is_empty())
                         .disabled(s.busy || rev_txt.is_empty())
-                        .on_press(move |st: &mut State| {
-                            let Some(path) = approval_path(st, &s_rev, &id_rev, "/revise") else {
-                                return;
-                            };
-                            let (rk, ro) = (r_key.clone(), r_open.clone());
-                            st.mutate(
-                                Method::POST,
-                                path,
-                                Some(json!({"text": rev_txt, "origin": origin_json()})),
-                                None,
-                                move |st, _, _| {
-                                    st.fields.remove(&rk);
-                                    st.flags.remove(&ro);
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::ReviseAction {
+                                    session: s_rev.clone(),
+                                    approval_id: id_rev.clone(),
+                                    text: rev_txt.clone(),
+                                    clear_keys: vec![r_key.clone(), r_open.clone()],
                                 },
                             );
                         }),
@@ -426,7 +386,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
     }
 
     let (session_deny, id_deny) = (s.session.clone(), id.to_owned());
-    let (session_snooze, id_snooze) = (s.session.clone(), id.to_owned());
+    let id_snooze = id.to_owned();
     let ro = rev_open_key;
 
     let footer = if edited {
@@ -444,32 +404,45 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                 button("Update & Re-verify", t, true)
                     .key(format!("email-revise-{id}"))
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| {
-                        let Some(path) = approval_path(st, &session_rev, &id_rev, "/revise") else {
-                            return;
-                        };
-                        st.mutate(
-                            Method::POST,
-                            path,
-                            Some(json!({"text": revise_text, "origin": origin_json()})),
-                            None,
-                            |_, _, _| {},
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ReviseAction {
+                                session: session_rev.clone(),
+                                approval_id: id_rev.clone(),
+                                text: revise_text.clone(),
+                                clear_keys: vec![],
+                            },
                         );
                     }),
             )
             .child(
                 button("Reset", t, false)
                     .key(format!("email-reset-{id}"))
-                    .on_press(move |st: &mut State| {
-                        st.fields.remove(&rt);
-                        st.fields.remove(&rs);
-                        st.fields.remove(&rb);
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ResetDraft {
+                                keys: vec![rt.clone(), rs.clone(), rb.clone()],
+                            },
+                        );
                     }),
             )
             .child(
                 ghost_icon(format!("email-deny-{id}"), "Deny", CHECK, t)
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| dismiss_or_deny(st, &session_deny, &id_deny)),
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::DeclineAction {
+                                session: session_deny.clone(),
+                                approval_id: id_deny.clone(),
+                            },
+                        );
+                    }),
             )
     } else {
         let (session_send, id_send) = (s.session.clone(), id.to_owned());
@@ -483,42 +456,51 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                     .key(format!("email-send-{id}"))
                     .mr(4.0)
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| {
-                        let Some(path) = approval_path(st, &session_send, &id_send, "") else {
-                            return;
-                        };
-                        st.mutate(
-                            Method::POST,
-                            path,
-                            Some(json!({"approved": true, "origin": origin_json()})),
-                            None,
-                            |_, _, _| {},
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ApproveAction {
+                                session: session_send.clone(),
+                                approval_id: id_send.clone(),
+                                remember: false,
+                            },
                         );
                     }),
             )
             .child(
                 ghost_icon(format!("email-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
                     move |st: &mut State, tx: &mut Tx| {
-                        if !st.flags.remove(&ro) {
-                            st.flags.insert(ro.clone());
-                        }
-                        tx.animated();
+                        dispatch(st, tx, ComponentAction::ToggleFlag { key: ro.clone() });
                     },
                 ),
             )
             .child(
                 ghost_icon(format!("email-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
                     move |st: &mut State, tx: &mut Tx| {
-                        let _ = &session_snooze;
-                        st.snoozed.insert(format!("approval:{id_snooze}"));
-                        tx.animated();
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: format!("approval:{id_snooze}"),
+                            },
+                        );
                     },
                 ),
             )
             .child(
                 ghost_icon(format!("email-deny-{id}"), "Mark done", CHECK, t)
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| dismiss_or_deny(st, &session_deny, &id_deny)),
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::DeclineAction {
+                                session: session_deny.clone(),
+                                approval_id: id_deny.clone(),
+                            },
+                        );
+                    }),
             )
     };
     body_col = body_col.child(footer);
@@ -612,22 +594,35 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
             grid = grid.child(
                 row()
                     .w_full()
-                    .gap(12.0)
-                    .items_center()
+                    .gap(10.0)
+                    .items_start()
                     .child(
                         label(lbl, META, t.secondary)
-                            .w(108.0)
+                            .w(84.0)
                             .shrink_by(0.0)
                             .truncate_fade(),
                     )
-                    .child(label(before, LABEL, t.secondary).truncate_fade())
-                    .child(label("→", META, t.muted).shrink_by(0.0))
-                    .child(
-                        label(after, LABEL, after_col)
+                    .child(if before.len() + after.len() > 28 {
+                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .truncate_fade(),
-                    ),
+                            .gap(2.0)
+                            .child(
+                                label(format!("{before} →"), LABEL, t.secondary)
+                                    .w_full()
+                                    .wrap(),
+                            )
+                            .child(label(after, LABEL, after_col).w_full().wrap())
+                    } else {
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(label(before, LABEL, t.secondary).shrink_by(0.0))
+                            .child(label("→", META, t.muted).shrink_by(0.0))
+                            .child(label(after, LABEL, after_col).grow(1.0).min_w(0.0).wrap())
+                    }),
             );
         }
         body = body.child(grid);
@@ -715,19 +710,15 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                 .child(
                     button("Send note", t, !rev_txt.is_empty())
                         .disabled(s.busy || rev_txt.is_empty())
-                        .on_press(move |st: &mut State| {
-                            let Some(path) = approval_path(st, &s_rev, &id_rev, "/revise") else {
-                                return;
-                            };
-                            let (rk, ro) = (r_key.clone(), r_open.clone());
-                            st.mutate(
-                                Method::POST,
-                                path,
-                                Some(json!({"text": rev_txt, "origin": origin_json()})),
-                                None,
-                                move |st, _, _| {
-                                    st.fields.remove(&rk);
-                                    st.flags.remove(&ro);
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::ReviseAction {
+                                    session: s_rev.clone(),
+                                    approval_id: id_rev.clone(),
+                                    text: rev_txt.clone(),
+                                    clear_keys: vec![r_key.clone(), r_open.clone()],
                                 },
                             );
                         }),
@@ -748,10 +739,8 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                     .child(
                         toggle("Always allow", remember, t)
                             .key(format!("always-allow-{id}"))
-                            .on_press(move |st: &mut State| {
-                                if !st.flags.remove(&rk) {
-                                    st.flags.insert(rk.clone());
-                                }
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                dispatch(st, tx, ComponentAction::ToggleFlag { key: rk.clone() });
                             }),
                     ),
             );
@@ -779,40 +768,51 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                     .key(format!("approval-ok-{id}"))
                     .mr(4.0)
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| {
-                        let Some(path) = approval_path(st, &s_ok, &id_ok, "") else {
-                            return;
-                        };
-                        st.mutate(
-                            Method::POST,
-                            path,
-                            Some(json!({"approved": true, "remember": remember, "origin": origin_json()})),
-                            None,
-                            |_, _, _| {},
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ApproveAction {
+                                session: s_ok.clone(),
+                                approval_id: id_ok.clone(),
+                                remember,
+                            },
                         );
                     }),
             )
             .child(
-                ghost_icon(format!("approval-comment-{id}"), "Comment", ICON_COMMENT, t)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        if !st.flags.remove(&ro) {
-                            st.flags.insert(ro.clone());
-                        }
-                        tx.animated();
-                    }),
+                ghost_icon(format!("approval-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        dispatch(st, tx, ComponentAction::ToggleFlag { key: ro.clone() });
+                    },
+                ),
             )
             .child(
                 ghost_icon(format!("approval-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
                     move |st: &mut State, tx: &mut Tx| {
-                        st.snoozed.insert(format!("approval:{id_snooze}"));
-                        tx.animated();
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: format!("approval:{id_snooze}"),
+                            },
+                        );
                     },
                 ),
             )
             .child(
                 ghost_icon(format!("approval-deny-{id}"), "Mark done", CHECK, t)
                     .disabled(s.busy)
-                    .on_press(move |st: &mut State| dismiss_or_deny(st, &s_deny, &id_deny)),
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::DeclineAction {
+                                session: s_deny.clone(),
+                                approval_id: id_deny.clone(),
+                            },
+                        );
+                    }),
             ),
     );
     card(t)
@@ -827,6 +827,7 @@ mod tests {
     use super::*;
     use crate::state::Page;
     use rune::Env;
+    use serde_json::json;
 
     #[test]
     fn email_draft_edit_switches_primary_action_and_reset_restores_send() {
@@ -870,6 +871,7 @@ mod tests {
 
     #[test]
     fn approval_path_requires_viewed_session_and_pending_id() {
+        use crate::actions::approval_path;
         let mut state = State::default();
         crate::home::preview(&mut state);
         state.snapshot.pending_approvals =

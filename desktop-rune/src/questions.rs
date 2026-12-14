@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
-use reqwest::Method;
-use rune::{El, col, row};
+use rune::{El, Tx, col, row};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    actions::{ComponentAction, answer_path, dispatch, origin_json},
     state::{State, items, string},
-    theme::{CHECK, LABEL, Theme, action, button, icon, input, label, paragraph},
+    theme::{CHECK, LABEL, META, Theme, action, button, icon, input, label, paragraph},
 };
 
 const MAX_QUESTIONS: usize = 10;
@@ -94,19 +94,6 @@ fn decode(args: &Value) -> Option<Vec<Question>> {
         .then_some(questions)
 }
 
-fn answer_path(s: &State, session: &str, id: &str) -> Option<String> {
-    (s.session == session
-        && !session.is_empty()
-        && !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && s.snapshot.pending_approvals.iter().any(|request| {
-            string(request, "tool") == "ask_user" && string(request, "approval_id") == id
-        }))
-    .then(|| format!("sessions/{session}/approvals/{id}/answer"))
-}
-
 pub fn view(s: &State, request: &Value, t: Theme) -> El {
     let id = string(request, "approval_id");
     let args = &request["args"];
@@ -120,7 +107,7 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
     };
 
     let mut answers = Vec::with_capacity(questions.len());
-    let mut body = base;
+    let mut body = base.child(label("Question", META, t.secondary));
     for (index, question) in questions.into_iter().enumerate() {
         let key = format!("answer-{id}-{index}");
         let custom = s.field(&key);
@@ -159,6 +146,8 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
             options = options.child(
                 action(&value, t)
                     .key(format!("{key}-option-{option_index}"))
+                    .role(if multi { "checkbox" } else { "radio" })
+                    .a11y_selected(picked)
                     .label(if picked {
                         format!("{value}, selected")
                     } else {
@@ -185,17 +174,16 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                         )
                     })
                     .child(content)
-                    .on_press(move |s: &mut State| {
-                        s.fields.remove(&key);
-                        let selected = s.choices.entry(key.clone()).or_default();
-                        if let Some(index) = selected.iter().position(|v| v == &value) {
-                            selected.remove(index);
-                        } else {
-                            if !multi {
-                                selected.clear();
-                            }
-                            selected.push(value.clone());
-                        }
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            ComponentAction::Select {
+                                group: key.clone(),
+                                value: value.clone(),
+                                multi,
+                            },
+                        );
                     }),
             );
         }
@@ -225,35 +213,21 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
     });
     let session = s.session.clone();
     let id = id.to_owned();
-    let payload =
-        json!({"answers": answers, "origin": {"channel": "desktop", "client_id": "bud-rune"}});
+    let payload = json!({"answers": answers, "origin": origin_json()});
     let enabled = complete && !s.busy;
     body.child(
         row().justify_end().child(
             button("Answer", t, enabled)
                 .key(format!("answer-submit-{id}"))
                 .disabled(!enabled)
-                .on_press(move |s: &mut State| {
-                    let Some(path) = answer_path(s, &session, &id) else {
-                        return;
-                    };
-                    let id = id.clone();
-                    s.mutate(
-                        Method::POST,
-                        path,
-                        Some(payload.clone()),
-                        None,
-                        move |s, result, _| {
-                            if let Some(answered) = result["answered"].as_bool() {
-                                s.snapshot
-                                    .pending_approvals
-                                    .retain(|item| string(item, "approval_id") != id);
-                                if !answered {
-                                    s.error = Some("That question is no longer open.".into());
-                                }
-                            } else {
-                                s.error = Some("Bud did not confirm the answer.".into());
-                            }
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        ComponentAction::SubmitQuestion {
+                            session: session.clone(),
+                            approval_id: id.clone(),
+                            payload: payload.clone(),
                         },
                     );
                 }),
@@ -313,6 +287,7 @@ pub fn preview(s: &mut State) {
         role: "user".into(),
         text: "Make a six-slide renewal deck from the project notes.".into(),
         seq: Some(1),
+        approval_receipts: vec![],
     });
 }
 

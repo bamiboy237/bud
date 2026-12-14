@@ -7,9 +7,10 @@ from contextlib import suppress
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, ValidationError, model_validator
 from pydantic_ai import RunContext
 
+SCHEMA_VERSION = 2
 MAX_DEPTH = 4
 MAX_NODES = 64
 MAX_CHILDREN = 24
@@ -19,7 +20,33 @@ MAX_COLS = 8
 
 Tone = Literal["neutral", "accent", "good", "warn", "error"]
 SurfaceTarget = Literal["chat", "home", "both"]
-SurfaceStatus = Literal["active", "done", "needs_you"]
+_LEGACY_STATES = {
+    "active": "working",
+    "done": "completed",
+    "needs_you": "awaiting_input",
+}
+
+
+def _normalize_lifecycle(value: Any) -> Any:
+    if isinstance(value, str):
+        return _LEGACY_STATES.get(value, value)
+    return value
+
+
+LifecycleState = Annotated[
+    Literal[
+        "preparing",
+        "working",
+        "awaiting_input",
+        "awaiting_approval",
+        "completed",
+        "interrupted",
+        "failed",
+        "cancelled",
+    ],
+    BeforeValidator(_normalize_lifecycle),
+]
+SurfaceStatus = LifecycleState
 
 
 def _non_blank(value: str, field_name: str) -> str:
@@ -173,6 +200,144 @@ class ArtifactNode(BaseModel):
         return self
 
 
+class ChoiceOption(BaseModel):
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
+    label: str = Field(min_length=1, max_length=120)
+    subtitle: str | None = Field(default=None, min_length=1, max_length=160)
+    detail: str | None = Field(default=None, min_length=1, max_length=120)
+    selected: bool = False
+    disabled: bool = False
+
+    @model_validator(mode="after")
+    def _validate(self) -> ChoiceOption:
+        _non_blank(self.label, "Option label")
+        return self
+
+
+class ChoiceListNode(BaseModel):
+    kind: Literal["choice_list"] = "choice_list"
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    selection_mode: Literal["single", "multiple"] = "single"
+    allow_skip: bool = False
+    submit_label: str | None = Field(default=None, min_length=1, max_length=40)
+    options: list[ChoiceOption] = Field(min_length=1, max_length=MAX_SERIES)
+
+    @model_validator(mode="after")
+    def _validate(self) -> ChoiceListNode:
+        ids = [option.id for option in self.options]
+        labels = [option.label.strip() for option in self.options]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Choice option IDs must be unique.")
+        if len(set(labels)) != len(labels):
+            raise ValueError("Choice option labels must be unique.")
+        if self.selection_mode == "single" and sum(1 for o in self.options if o.selected) > 1:
+            raise ValueError("Single-choice lists allow at most one pre-selected option.")
+        return self
+
+
+class FileEntry(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    path: str = Field(min_length=1, max_length=260)
+    entry_kind: Literal["file", "folder"] = "file"
+    size_label: str | None = Field(default=None, min_length=1, max_length=32)
+    modified_label: str | None = Field(default=None, min_length=1, max_length=48)
+    excerpt: str | None = Field(default=None, min_length=1, max_length=240)
+
+    @model_validator(mode="after")
+    def _validate(self) -> FileEntry:
+        _non_blank(self.name, "File name")
+        self.path = _safe_rel_path(self.path)
+        return self
+
+
+class FileListNode(BaseModel):
+    kind: Literal["file_list"] = "file_list"
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    items: list[FileEntry] = Field(default_factory=list, max_length=MAX_CHILDREN)
+
+
+class EventEntry(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    date_month: str = Field(min_length=1, max_length=12)
+    date_day: str = Field(min_length=1, max_length=8)
+    time_range: str = Field(min_length=1, max_length=64)
+    location: str | None = Field(default=None, min_length=1, max_length=120)
+    attendees: list[str] = Field(default_factory=list, max_length=8)
+    status: Literal["confirmed", "tentative", "free", "busy"] = "confirmed"
+    summary: str | None = Field(default=None, min_length=1, max_length=240)
+
+    @model_validator(mode="after")
+    def _validate(self) -> EventEntry:
+        _non_blank(self.title, "Event title")
+        _non_blank(self.time_range, "Event time range")
+        if any(not a.strip() or len(a) > 80 for a in self.attendees):
+            raise ValueError("Attendee names must be 1 to 80 non-blank characters.")
+        return self
+
+
+class EventListNode(BaseModel):
+    kind: Literal["event_list"] = "event_list"
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    items: list[EventEntry] = Field(default_factory=list, max_length=MAX_SERIES)
+
+
+class PhotoEntry(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    path: str = Field(min_length=1, max_length=260)
+    caption: str | None = Field(default=None, min_length=1, max_length=160)
+    metadata: str | None = Field(default=None, min_length=1, max_length=80)
+    selected: bool = False
+
+    @model_validator(mode="after")
+    def _validate(self) -> PhotoEntry:
+        _non_blank(self.title, "Photo title")
+        self.path = _safe_rel_path(self.path)
+        return self
+
+
+class PhotoCollectionNode(BaseModel):
+    kind: Literal["photo_collection"] = "photo_collection"
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    layout: Literal["grid", "compare"] = "grid"
+    items: list[PhotoEntry] = Field(default_factory=list, max_length=MAX_SERIES)
+
+
+class StatusNoticeNode(BaseModel):
+    kind: Literal["status_notice"] = "status_notice"
+    state: LifecycleState
+    title: str = Field(min_length=1, max_length=120)
+    detail: str | None = Field(default=None, min_length=1, max_length=320)
+    progress: float | None = Field(default=None, ge=0.0, le=1.0)
+    recoverable: bool = False
+    retry_prompt: str | None = Field(default=None, min_length=1, max_length=240)
+
+    @model_validator(mode="after")
+    def _validate(self) -> StatusNoticeNode:
+        _non_blank(self.title, "Status title")
+        if self.progress is not None and not math.isfinite(self.progress):
+            raise ValueError("Progress must be finite.")
+        if self.retry_prompt is not None:
+            _non_blank(self.retry_prompt, "Retry prompt")
+        return self
+
+
+class ReceiptNode(BaseModel):
+    kind: Literal["receipt"] = "receipt"
+    label: str = Field(min_length=1, max_length=140)
+    decision: Literal["approved", "denied", "expired"]
+    status: Literal["confirmed", "denied", "unknown"]
+    decided_at: str | None = Field(default=None, min_length=1, max_length=48)
+    detail: str | None = Field(default=None, min_length=1, max_length=240)
+    reversible_grant_tool: str | None = Field(
+        default=None, min_length=1, max_length=80, pattern=r"^[a-zA-Z0-9_-]{1,80}$"
+    )
+
+    @model_validator(mode="after")
+    def _validate(self) -> ReceiptNode:
+        _non_blank(self.label, "Receipt label")
+        return self
+
+
 class StackNode(BaseModel):
     kind: Literal["stack"] = "stack"
     direction: Literal["vertical", "horizontal"] = "vertical"
@@ -199,7 +364,13 @@ UiNode = Annotated[
     | BarChartNode
     | DiffNode
     | MarkdownNode
-    | ArtifactNode,
+    | ArtifactNode
+    | ChoiceListNode
+    | FileListNode
+    | EventListNode
+    | PhotoCollectionNode
+    | StatusNoticeNode
+    | ReceiptNode,
     Field(discriminator="kind"),
 ]
 
@@ -208,15 +379,26 @@ CardNode.model_rebuild()
 
 
 class SurfacePayload(BaseModel):
+    schema_version: Literal[1, 2] = SCHEMA_VERSION
     surface_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     surface: SurfaceTarget = "chat"
     title: str = Field(min_length=1, max_length=120)
-    status: SurfaceStatus = "active"
+    status: LifecycleState = "working"
+    task_id: int | None = None
+    approval_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]{1,128}$"
+    )
+    summary: str | None = Field(default=None, min_length=1, max_length=240)
+    error: str | None = Field(default=None, min_length=1, max_length=400)
+    progress: float | None = Field(default=None, ge=0.0, le=1.0)
+    updated_at: str | None = Field(default=None, min_length=1, max_length=64)
     root: UiNode
 
     @model_validator(mode="after")
     def _check_bounds(self) -> SurfacePayload:
         _non_blank(self.title, "Surface title")
+        if self.progress is not None and not math.isfinite(self.progress):
+            raise ValueError("Surface progress must be finite.")
         pending: list[tuple[UiNode, int]] = [(self.root, 1)]
         count = 0
         while pending:
@@ -241,35 +423,58 @@ def extract_surfaces(
     """Fold stored present_ui tool calls into deduplicated validated surface records."""
     by_id: dict[str, dict[str, Any]] = {}
     for event in events:
-        if getattr(event, "type", None) != "tool.call":
+        etype = getattr(event, "type", None)
+        data = event.data if isinstance(getattr(event, "data", None), dict) else {}
+        run_id = data.get("run_id")
+        if etype in ("run.failed", "run.cancelled") and run_id:
+            terminal = (
+                "failed"
+                if etype == "run.failed"
+                else ("interrupted" if data.get("uncertain_tools") else "cancelled")
+            )
+            reason = data.get("reason") or data.get("error")
+            for record in by_id.values():
+                if record.get("run_id") == run_id and record.get("status") in (
+                    "preparing",
+                    "working",
+                ):
+                    record["status"] = terminal
+                    if isinstance(reason, str) and reason.strip() and not record.get("error"):
+                        record["error"] = reason.strip()[:400]
             continue
-        data = event.data
-        if data.get("tool") != "present_ui":
+        if etype != "tool.call" or data.get("tool") != "present_ui":
             continue
-        if hidden_runs and data.get("run_id") in hidden_runs:
+        if hidden_runs and run_id in hidden_runs:
             continue
         args = data.get("args") or {}
         raw = args.get("payload") if isinstance(args, dict) and "payload" in args else args
         with suppress(ValidationError, ValueError, TypeError):
             validated = SurfacePayload.model_validate(raw)
             record = validated.model_dump()
+            prev = by_id.get(validated.surface_id)
             record["seq"] = event.seq
+            record["created_seq"] = prev["created_seq"] if prev else event.seq
+            record["revision"] = (prev["revision"] + 1) if prev else 1
+            if isinstance(run_id, str) and run_id:
+                record["run_id"] = run_id
             by_id[validated.surface_id] = record
-    items = list(by_id.values())
+    items = [{k: v for k, v in record.items() if k != "run_id"} for record in by_id.values()]
     if surface_filter is not None:
         return [item for item in items if item["surface"] in surface_filter]
     return items
 
 
 def present_ui(ctx: RunContext[None], payload: SurfacePayload) -> str:
-    """Present a structured native UI surface in Bud instead of raw markdown tables or ASCII.
+    """Present a persistent, structured native UI component in Bud instead of markdown walls.
 
-    Use this for concise metrics, cost/usage breakdowns, structured comparisons (tables or diffs),
-    compact charts, or workspace artifact cards that benefit from visual hierarchy or persistence
-    on Home. Reusing the same `surface_id` updates the existing card cleanly in place.
+    Supports reusable personal-assistant primitives (choice lists, workspace files, calendar
+    events, photo collections, status notices, receipts, diffs, tables, and workspace artifacts)
+    across the 8-state work lifecycle (`preparing`, `working`, `awaiting_input`,
+    `awaiting_approval`, `completed`, `interrupted`, `failed`, `cancelled`). Reusing the same
+    `surface_id` updates the component cleanly in place across Chat and Home.
 
     Args:
-        payload: Validated surface title, target (`chat`, `home`, or `both`), status, and node tree.
+        payload: Validated surface schema, target (`chat`, `home`, or `both`), status, and tree.
     """
     _ = ctx
     return f"Presented '{payload.title}' on {payload.surface} (id: {payload.surface_id})."

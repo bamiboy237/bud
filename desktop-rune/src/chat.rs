@@ -3,11 +3,13 @@ use rune::{El, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input};
 use serde_json::json;
 
 use crate::{
+    actions::{ComponentAction, dispatch},
     cards,
+    components::{permission_card, receipt_card, render_surface, task_bar},
     state::{Activity, ModelMenu, Page, State, string},
     theme::{
-        BODY, LABEL, MARKDOWN_WEIGHT, META, Theme, action, button, card, content, dot, hairline,
-        icon, inline, label, paragraph, space,
+        BODY, LABEL, MARKDOWN_WEIGHT, META, Theme, action, content, dot, hairline, icon, inline,
+        label, space,
     },
 };
 
@@ -38,10 +40,15 @@ pub fn view(s: &State, t: Theme) -> El {
                     .fill(t.fill),
             )
         } else {
-            col()
-                .child(markdown(s, &key, &turn.text, t))
-                .key(key)
+            let mut block = col()
+                .key(key.clone())
                 .w_full()
+                .gap(8.0)
+                .child(markdown(s, &key, &turn.text, t));
+            for receipt in &turn.approval_receipts {
+                block = block.child(receipt_card(s, receipt, t));
+            }
+            block
         });
     }
     timeline = timeline.children(activities.map(|call| cards::activity(s, call, t)));
@@ -63,35 +70,7 @@ pub fn view(s: &State, t: Theme) -> El {
         timeline = timeline.child(cards::approval(s, card, t));
     }
     for item in &s.snapshot.pending_setup {
-        let capability = string(item, "capability");
-        let site = string(item, "url").to_owned();
-        let check = format!("setup/{capability}/check");
-        let cancel = format!("setup/{capability}/cancel");
-        let mut actions = row().gap(8.0).child(
-            button("Dismiss setup", t, false)
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| s.session_action(&cancel, None)),
-        );
-        if !site.is_empty() {
-            actions = actions.child(button("Open setup", t, false).on_press(
-                move |s: &mut State, tx: &mut rune::Tx| crate::onboarding::open_link(s, tx, &site),
-            ));
-        }
-        timeline = timeline.child(
-            card(t)
-                .key(format!("setup-{capability}"))
-                .gap(8.0)
-                .padding(15.0)
-                .child(label(string(item, "label"), LABEL, t.ink))
-                .child(paragraph(string(item, "reason"), t.secondary))
-                .child(
-                    actions.child(
-                        button("Check connection", t, true)
-                            .disabled(s.busy)
-                            .on_press(move |s: &mut State| s.session_action(&check, None)),
-                    ),
-                ),
-        );
+        timeline = timeline.child(permission_card(s, item, t));
     }
     for surface in s
         .snapshot
@@ -99,7 +78,7 @@ pub fn view(s: &State, t: Theme) -> El {
         .iter()
         .filter(|surface| matches!(string(surface, "surface"), "" | "chat" | "both"))
     {
-        timeline = timeline.child(crate::components::render_surface(s, surface, t));
+        timeline = timeline.child(render_surface(s, surface, t));
     }
     if s.snapshot.run_active && s.stream.is_empty() {
         timeline = timeline.child(
@@ -123,23 +102,21 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
 
-    col()
-        .w_full()
-        .min_h(0.0)
-        .grow(1.0)
-        .items_center()
-        .child(
-            col()
-                .key("transcript")
-                .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
-                .items_center()
-                .scroll(ScrollSpec::stick_bottom())
-                .child(timeline),
-        )
-        .child(composer(s, t))
+    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center().child(
+        col()
+            .key("transcript")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec::stick_bottom())
+            .child(timeline),
+    );
+    if let Some(tasks) = task_bar(s, t) {
+        root = root.child(content(592.0).pb(6.0).child(tasks));
+    }
+    root.child(composer(s, t))
 }
 
 pub fn composer(s: &State, t: Theme) -> El {
@@ -208,23 +185,24 @@ pub fn composer(s: &State, t: Theme) -> El {
                     "Pause queued messages"
                 })
                 .disabled(s.busy)
-                .on_press(move |s: &mut State| {
-                    s.session_action(
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    dispatch(
+                        s,
+                        tx,
                         if paused {
-                            "queue/resume"
+                            ComponentAction::ResumeQueue
                         } else {
-                            "queue/pause"
+                            ComponentAction::PauseQueue
                         },
-                        None,
                     );
                 }),
         );
         if active {
-            footer = footer.child(
-                inline("Stop", t)
-                    .disabled(s.busy)
-                    .on_press(|s: &mut State| s.session_action("stop", None)),
-            );
+            footer = footer.child(inline("Stop", t).disabled(s.busy).on_press(
+                |s: &mut State, tx: &mut rune::Tx| {
+                    dispatch(s, tx, ComponentAction::StopSession);
+                },
+            ));
         }
     }
     dock.child(
@@ -380,7 +358,7 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
         .child(body)
 }
 
-fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
+pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
     let hash_comments = matches!(
         language,
         "py" | "python" | "sh" | "bash" | "ruby" | "rb" | "yaml" | "toml"
