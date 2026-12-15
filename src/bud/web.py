@@ -1,6 +1,7 @@
 """Bounded public research through Exa's hosted MCP service."""
 
 import asyncio
+import contextlib
 import json
 import socket
 from hashlib import sha256
@@ -85,7 +86,50 @@ class Cassette:
         self.path.write_text(json.dumps(self.entries, indent=1, default=str))
 
 
+class ExaToolset(FunctionToolset[None]):
+    """Exa FunctionToolset with an explicit close hook for its shared MCP session."""
+
+    def __init__(self, tools: list[Any], *, close_client: Any) -> None:
+        super().__init__(tools)
+        self._close_client = close_client
+
+    async def aclose(self) -> None:
+        await self._close_client()
+
+
 def build_tools(settings: Settings, *, cassette: Cassette | None = None) -> FunctionToolset[None]:
+    client: MCPToolset | None = None
+    lock = asyncio.Lock()
+
+    async def _ensure_client() -> MCPToolset:
+        nonlocal client
+        async with lock:
+            if client is None:
+                key = settings.exa_api_key
+                candidate = MCPToolset(
+                    "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa",
+                    headers={"x-api-key": key.get_secret_value()} if key else None,
+                    id="exa",
+                    init_timeout=15,
+                    read_timeout=30,
+                    max_retries=0,
+                    tool_error_behavior="error",
+                    include_instructions=False,
+                    prefer_tasks=False,
+                )
+                await candidate.__aenter__()
+                client = candidate
+            return client
+
+    async def _reset_client(broken: MCPToolset | None = None) -> None:
+        nonlocal client
+        async with lock:
+            if client is None or (broken is not None and client is not broken):
+                return
+            old, client = client, None
+        with contextlib.suppress(Exception):
+            await old.__aexit__(None, None, None)
+
     async def call(name: str, arguments: dict[str, Any]) -> Any:
         if cassette is not None:
             found, result = cassette.get(name, arguments)
@@ -97,28 +141,21 @@ def build_tools(settings: Settings, *, cassette: Cassette | None = None) -> Func
         return result
 
     async def live(name: str, arguments: dict[str, Any]) -> Any:
-        key = settings.exa_api_key
-        remote = MCPToolset(
-            "https://mcp.exa.ai/mcp?tools=web_search_exa,web_fetch_exa",
-            headers={"x-api-key": key.get_secret_value()} if key else None,
-            id="exa",
-            init_timeout=15,
-            read_timeout=30,
-            max_retries=0,
-            tool_error_behavior="error",
-            include_instructions=False,
-            prefer_tasks=False,
-        )
-        try:
-            async with remote:
-                return await remote.direct_call_tool(name, arguments)
-        except Exception:
-            # Transport errors can include headers. Do not expose their text to the model or log.
-            return {
-                "available": False,
-                "error": "Exa could not return this result. The page may be unavailable, or the "
-                "service may be rate-limited or unreachable.",
-            }
+        for attempt in range(2):
+            active: MCPToolset | None = None
+            try:
+                active = await _ensure_client()
+                return await active.direct_call_tool(name, arguments)
+            except Exception:
+                await _reset_client(active)
+                if attempt == 0:
+                    continue
+                # Transport errors can include headers; never expose them to the model or log.
+                return {
+                    "available": False,
+                    "error": "Exa could not return this result. The page may be unavailable, or "
+                    "the service may be rate-limited or unreachable.",
+                }
 
     async def search_web(
         query: Annotated[str, Field(min_length=1, max_length=2000)],
@@ -147,4 +184,4 @@ def build_tools(settings: Settings, *, cassette: Cassette | None = None) -> Func
             return {"available": False, "error": str(exc), "executed": False}
         return await call("web_fetch_exa", {"urls": urls, "maxCharacters": max_characters})
 
-    return FunctionToolset([search_web, read_webpage])
+    return ExaToolset([search_web, read_webpage], close_client=_reset_client)

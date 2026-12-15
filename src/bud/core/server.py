@@ -201,6 +201,10 @@ class EditMessage(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
 
 
+class StopRequest(BaseModel):
+    run_id: str | None = None
+
+
 class Decision(BaseModel):
     approved: bool
     origin: MessageOrigin = Field(default_factory=MessageOrigin)
@@ -1630,15 +1634,27 @@ def _create_app(
         return {"changed": runner.pause_queue(session_id, False), "queue_paused": False}
 
     @app.post("/sessions/{session_id}/stop", status_code=202)
-    async def stop_session(session_id: str) -> dict:
+    async def stop_session(
+        session_id: str,
+        run_id: str | None = None,
+        body: StopRequest | None = None,
+    ) -> dict:
         require_session(session_id)
-        background.stop_commands(session_id)
-        return await runner.stop_session(session_id)
+        target_run_id = run_id or (body.run_id if body is not None else None)
+        result = await runner.stop_session(session_id, run_id=target_run_id)
+        if target_run_id is None or result.get("stop_requested"):
+            background.stop_commands(session_id)
+        return result
 
     @app.post("/sessions/{session_id}/stop-response", status_code=202)
-    async def stop_session_response(session_id: str) -> dict:
+    async def stop_session_response(
+        session_id: str,
+        run_id: str | None = None,
+        body: StopRequest | None = None,
+    ) -> dict:
         require_session(session_id)
-        return await runner.stop_session(session_id, include_children=False)
+        target_run_id = run_id or (body.run_id if body is not None else None)
+        return await runner.stop_session(session_id, include_children=False, run_id=target_run_id)
 
     @app.post("/sessions/{session_id}/approvals/{approval_id}")
     def decide(session_id: str, approval_id: str, decision: Decision) -> dict[str, bool]:

@@ -31,6 +31,7 @@ from bud.config import Settings
 from bud.gateway.chatgpt import ChatGPTError, ChatGPTStore
 from bud.gateway.errors import NoModelAvailable
 from bud.gateway.ledger import Ledger
+from bud.gateway.ratelimit import KeyRateLimiter, key_fingerprint
 from bud.gateway.registry import ModelSpec, Registry, Tier
 from bud.gateway.tracked import TrackedModel
 
@@ -139,6 +140,7 @@ def should_fall_back(exc: Exception, *, subscription: bool = False) -> bool:
 
 def provider_model_factory(settings: Settings, chatgpt: ChatGPTStore) -> ModelFactory:
     providers = {}
+    rate_limit_keys: dict[tuple[str, str | None], str] = {}
 
     def build(spec: ModelSpec) -> Model | None:
         if spec.provider == "openai-chatgpt" and not chatgpt.connected:
@@ -148,11 +150,13 @@ def provider_model_factory(settings: Settings, chatgpt: ChatGPTStore) -> ModelFa
             return None
         key = (spec.provider, spec.base_url)
         if key not in providers:
+            secret_value: str | None = None
             if spec.base_url:
                 endpoint = MistralChatProvider if spec.provider == "mistral" else EndpointProvider
+                secret_value = secret.get_secret_value() if secret else None
                 providers[key] = endpoint(
                     base_url=spec.base_url,
-                    api_key=secret.get_secret_value() if secret else "local-no-key",
+                    api_key=secret_value or "local-no-key",
                 )
             elif spec.provider == "openai-chatgpt":
                 chatgpt.acquire()
@@ -160,26 +164,32 @@ def provider_model_factory(settings: Settings, chatgpt: ChatGPTStore) -> ModelFa
             elif spec.provider == "deepseek":
                 if not settings.deepseek_api_key:
                     return None
-                providers[key] = DeepSeekProvider(
-                    api_key=settings.deepseek_api_key.get_secret_value()
-                )
+                secret_value = settings.deepseek_api_key.get_secret_value()
+                providers[key] = DeepSeekProvider(api_key=secret_value)
             elif spec.provider == "openai":
                 if not settings.openai_api_key:
                     return None
-                providers[key] = OpenAIProvider(api_key=settings.openai_api_key.get_secret_value())
+                secret_value = settings.openai_api_key.get_secret_value()
+                providers[key] = OpenAIProvider(api_key=secret_value)
             elif spec.provider == "meta":
                 if not settings.muse_api_key:
                     return None
-                providers[key] = MetaProvider(api_key=settings.muse_api_key.get_secret_value())
+                secret_value = settings.muse_api_key.get_secret_value()
+                providers[key] = MetaProvider(api_key=secret_value)
             elif spec.provider == "mistral":
                 if not settings.mistral_api_key:
                     return None
+                secret_value = settings.mistral_api_key.get_secret_value()
                 providers[key] = MistralChatProvider(
                     base_url="https://api.mistral.ai/v1",
-                    api_key=settings.mistral_api_key.get_secret_value(),
+                    api_key=secret_value,
                 )
             else:
                 raise ValueError(f"unknown provider in registry: {spec.provider}")
+            rate_limit_keys[key] = key_fingerprint(
+                spec.provider, secret_value, spec.base_url, spec.billing
+            )
+            providers[key]._bud_rate_limit_key = rate_limit_keys[key]  # type: ignore[attr-defined]
         protocol = spec.protocol or (
             "chat" if spec.provider in {"deepseek", "mistral"} else "responses"
         )
@@ -222,6 +232,7 @@ class Gateway:
         chatgpt: ChatGPTStore | None = None,
         fallback: bool = True,
         explicit_models: frozenset[str] = frozenset(),
+        rate_limiter: KeyRateLimiter | None = None,
     ) -> None:
         self.registry = registry
         self.ledger = ledger
@@ -230,6 +241,7 @@ class Gateway:
         self.chatgpt = chatgpt
         self.fallback = fallback
         self.explicit_models = explicit_models
+        self.rate_limiter = rate_limiter if rate_limiter is not None else KeyRateLimiter()
 
     def close(self, *, preserve_chatgpt: ChatGPTStore | None = None) -> None:
         if self.chatgpt is not None and self.chatgpt is not preserve_chatgpt:
@@ -320,8 +332,19 @@ class Gateway:
                     raise NoModelAvailable(
                         f"{spec.id} does not support tools. Select a tool-capable model."
                     )
+                rl_key = getattr(
+                    getattr(model, "provider", None), "_bud_rate_limit_key", None
+                ) or key_fingerprint(spec.provider, base_url=spec.base_url, billing=spec.billing)
                 chain.append(
-                    TrackedModel(model, spec, self.ledger, session_id, workspace=workspace)
+                    TrackedModel(
+                        model,
+                        spec,
+                        self.ledger,
+                        session_id,
+                        workspace=workspace,
+                        rate_limiter=self.rate_limiter,
+                        rate_limit_key=rl_key,
+                    )
                 )
                 if not self.fallback or (target and not fallback_ids):
                     break

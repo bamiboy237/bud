@@ -361,13 +361,29 @@ async def run(
                 await asyncio.wait_for(process.wait(), 5)  # reap it; no zombie is left
         if proxy is not None:
             await proxy.close()
+    stdout_text = stdout.decode("utf-8", "replace")
+    stderr_text = stderr.decode("utf-8", "replace")
     result: dict[str, Any] = {
         "exit_code": process.returncode,
-        "stdout": stdout.decode("utf-8", "replace")[-OUTPUT_CHARS:],
-        "stderr": stderr.decode("utf-8", "replace")[-OUTPUT_CHARS:],
+        "stdout": stdout_text[-OUTPUT_CHARS:],
+        "stderr": stderr_text[-OUTPUT_CHARS:],
     }
+    if len(stdout_text) > OUTPUT_CHARS:
+        result["stdout_truncated"] = True
+        result["stdout_total_chars"] = len(stdout_text)
+    if len(stderr_text) > OUTPUT_CHARS:
+        result["stderr_truncated"] = True
+        result["stderr_total_chars"] = len(stderr_text)
     if timed_out:
         result["timed_out"] = f"Stopped after {timeout:g} seconds."
+        result["terminated"] = True
+        if process.returncode is None or process.returncode < 0:
+            result["exit_code_lost"] = True
+    elif process.returncode is None:
+        result["exit_code_lost"] = True
+    elif process.returncode < 0:
+        result["terminated"] = True
+        result["signal"] = -process.returncode
     if proxy is not None and proxy.blocked:
         result["blocked_sites"] = sorted(proxy.blocked)
         result["note"] = "To use a blocked site, call allow_network so the person can allow it."

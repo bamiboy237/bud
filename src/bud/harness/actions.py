@@ -217,6 +217,7 @@ class ActionGateway(WrapperToolset[None]):
     facts: Callable[[], str] = field(kw_only=True, default=lambda: "")
     grants: SessionGrants = field(kw_only=True, default_factory=SessionGrants)
     prior_dispatch: PriorDispatchCheck | None = field(kw_only=True, default=None)
+    write_lock: asyncio.Lock = field(kw_only=True, default_factory=asyncio.Lock)
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
         tools = await super().get_tools(ctx)
@@ -567,48 +568,56 @@ class ActionGateway(WrapperToolset[None]):
                 tool_call_metadata={"approval_id": f"auto:{ctx.run_id}:{ctx.tool_call_id}"},
             )
 
-        # Check before recording this attempt: if a prior crash happened mid-tool after
-        # recording permission, DBOS step replay enters `_dispatch` only when the step never
-        # recorded an output, so we inspect and refuse rather than repeating the side effect.
-        session_id = (ctx.metadata or {}).get("bud_session_id")
-        prior_uncertain = (
-            self.prior_dispatch(session_id, ctx.run_id, ctx.tool_call_id)
-            if self.prior_dispatch is not None
-            and isinstance(session_id, str)
-            and ctx.run_id is not None
-            and ctx.tool_call_id is not None
-            and action != "deny"
-            and name not in self_hosted_writes()
-            and name not in {"install_skill", "disable_skill", "remind_me", "run_in_background"}
-            and (self._checks_targets(tool.tool_def) or name in consequential_tools())
-            else None
+        serialize_write = (
+            action != "allow"
+            or ctx.tool_call_approved
+            or self._checks_targets(tool.tool_def)
+            or name in self_hosted_writes()
         )
-
-        # The record comes first, so no tool can act without leaving a trace.
-        record: dict[str, Any] = {
-            "call_id": ctx.tool_call_id,
-            "tool": name,
-            "rule": rule,
-            "outcome": outcome,
-        }
-        if review is not None:
-            record["review"] = review
-        self.record(record)
-        if action == "deny":
-            return refusal or f"Refused by policy: {name} is not allowed."
-
-        async def _dispatch() -> Any:
-            if prior_uncertain is not None:
-                raise UncertainSideEffectError(name, ctx.tool_call_id or "")
-            return await super(ActionGateway, self).call_tool(name, tool_args, ctx, tool)
-
-        if DBOS.workflow_id is not None and DBOS.step_id is None:
-            result = await DBOS.run_step_async(
-                {"name": "bud.tool_call", "retries_allowed": False},
-                _dispatch,
+        lock_cm: Any = self.write_lock if serialize_write else contextlib.nullcontext()
+        async with lock_cm:
+            # Check before recording this attempt: if a prior crash happened mid-tool after
+            # recording permission, DBOS step replay enters `_dispatch` only when the step never
+            # recorded an output, so we inspect and refuse rather than repeating the side effect.
+            session_id = (ctx.metadata or {}).get("bud_session_id")
+            prior_uncertain = (
+                self.prior_dispatch(session_id, ctx.run_id, ctx.tool_call_id)
+                if self.prior_dispatch is not None
+                and isinstance(session_id, str)
+                and ctx.run_id is not None
+                and ctx.tool_call_id is not None
+                and action != "deny"
+                and name not in self_hosted_writes()
+                and name not in {"install_skill", "disable_skill", "remind_me", "run_in_background"}
+                and (self._checks_targets(tool.tool_def) or name in consequential_tools())
+                else None
             )
-        else:
-            result = await _dispatch()
+
+            # The record comes first, so no tool can act without leaving a trace.
+            record: dict[str, Any] = {
+                "call_id": ctx.tool_call_id,
+                "tool": name,
+                "rule": rule,
+                "outcome": outcome,
+            }
+            if review is not None:
+                record["review"] = review
+            self.record(record)
+            if action == "deny":
+                return refusal or f"Refused by policy: {name} is not allowed."
+
+            async def _dispatch() -> Any:
+                if prior_uncertain is not None:
+                    raise UncertainSideEffectError(name, ctx.tool_call_id or "")
+                return await super(ActionGateway, self).call_tool(name, tool_args, ctx, tool)
+
+            if DBOS.workflow_id is not None and DBOS.step_id is None:
+                result = await DBOS.run_step_async(
+                    {"name": "bud.tool_call", "retries_allowed": False},
+                    _dispatch,
+                )
+            else:
+                result = await _dispatch()
         # Only after the tool ran: an approval the account tools refused (another account,
         # a stale card) raises above and teaches nothing.
         if learned and self.known is not None and not _failed(result):
@@ -662,6 +671,7 @@ class GuardTools(AbstractCapability[None]):
     # One set of grants for the life of the process, shared by every wrapper built from this.
     grants: SessionGrants = field(default_factory=SessionGrants)
     prior_dispatch: PriorDispatchCheck | None = None
+    _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     id: str | None = "bud_action_gateway"
 
     async def before_tool_execute(
@@ -701,4 +711,5 @@ class GuardTools(AbstractCapability[None]):
             facts=self.facts,
             grants=self.grants,
             prior_dispatch=self.prior_dispatch,
+            write_lock=self._write_lock,
         )

@@ -77,6 +77,7 @@ _SELF_AUTHORED_TOOLS = frozenset(
         "read_document",
         "workspace_create",
         "workspace_update",
+        "workspace_edit",
         "read_memory",
         "search_memory",
         "write_memory",
@@ -165,7 +166,7 @@ FILE_ENDINGS = frozenset(
 # such tag on is read content: a closing tag inside it may be forged, so it is never trusted
 # to mark where the context ends.
 ADDED = re.compile(
-    r"<(job_updates|setup_updates|parked_decisions|still_open|recalled|surface|time)>"
+    r"<(job_updates|setup_updates|parked_decisions|still_open|recalled|surface|time|recent_lessons)>"
 )
 SYSTEM_NOTE = "[bud system note]"
 # Combining marks that draw nothing: the grapheme joiner and variation selectors.

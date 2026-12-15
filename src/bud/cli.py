@@ -4,36 +4,24 @@ import argparse
 import asyncio
 import os
 import webbrowser
-
-import httpx
-import uvicorn
-from openai import OpenAIError
-from pydantic import ValidationError
-from pydantic_ai import Agent
-from pydantic_ai.exceptions import ModelAPIError, UserError
-from pydantic_settings.exceptions import SettingsError
+from typing import TYPE_CHECKING, NoReturn
 
 from bud import __version__
-from bud.composio.binding import ConnectionError
 from bud.config import LOCAL_URL, get_settings
 from bud.core import handoff_client
-from bud.core.auth import OwnerAuthError
-from bud.core.client import chat
-from bud.evals.runner import evaluate
-from bud.gateway import Ledger, NoModelAvailable, build_gateway
-from bud.gateway.chatgpt import ChatGPTError, ChatGPTStore, login, refresh_models
-from bud.gateway.errors import error_summary
-from bud.gateway.registry import ModelConfigurationError, Tier, load_registry
-from bud.photon_config import PhotonSetupError
-from bud.release import ReleaseError
 from bud.release import commands as release_commands
-from bud.tracing import TracingSetupError
-from bud.world.store import World
+
+if TYPE_CHECKING:
+    from bud.gateway.registry import Tier
 
 SHUTDOWN_SECONDS = 3
 
 
-async def ask(prompt: str, tier: Tier, model_id: str | None) -> None:
+async def ask(prompt: str, tier: "Tier", model_id: str | None) -> None:
+    from pydantic_ai import Agent
+
+    from bud.gateway import build_gateway
+
     gateway = build_gateway(model_id=model_id)
     try:
         agent = Agent(gateway.model(tier))
@@ -43,6 +31,9 @@ async def ask(prompt: str, tier: Tier, model_id: str | None) -> None:
 
 
 async def models(*, cached: bool = False) -> None:
+    from bud.gateway.chatgpt import ChatGPTStore, refresh_models
+    from bud.gateway.registry import load_registry
+
     settings = get_settings()
     store = ChatGPTStore(settings.data_dir)
     print(f"{'Model ID':<48} {'Billing':<14} Status")
@@ -83,6 +74,8 @@ async def models(*, cached: bool = False) -> None:
 
 
 def costs() -> None:
+    from bud.gateway import Ledger
+
     rows = Ledger(get_settings().data_dir / "bud.db").costs_by_day_and_model()
     if not rows:
         print("No requests recorded.")
@@ -109,6 +102,8 @@ def costs() -> None:
 
 
 def world(action: str) -> None:
+    from bud.world.store import World
+
     store = World(get_settings().data_dir / "world.db")
     if action == "reset":
         store.reset()
@@ -126,6 +121,7 @@ def world(action: str) -> None:
 
 
 def connect(toolkit: str, no_browser: bool) -> None:
+    from bud.composio.binding import ConnectionError
     from bud.composio.connection import Connections
 
     try:
@@ -142,6 +138,7 @@ def connect(toolkit: str, no_browser: bool) -> None:
 
 
 def connections() -> None:
+    from bud.composio.binding import ConnectionError
     from bud.composio.connection import Connections
 
     try:
@@ -280,8 +277,12 @@ def _main(argv: list[str] | None = None) -> None:
     if args.command == "ask":
         asyncio.run(ask(args.prompt, args.tier, args.model))
     elif args.command == "login":
+        from bud.gateway.chatgpt import login
+
         asyncio.run(login(get_settings().data_dir, no_browser=args.no_browser))
     elif args.command == "logout":
+        from bud.gateway.chatgpt import ChatGPTStore
+
         ChatGPTStore(get_settings().data_dir).logout()
         print("Local ChatGPT credentials removed.")
     elif args.command == "models":
@@ -302,8 +303,12 @@ def _main(argv: list[str] | None = None) -> None:
 
             probe(args.trials)
         else:
+            from bud.evals.runner import evaluate
+
             evaluate(args.trials, args.task, args.mode, profile_selector=args.profile)
     elif args.command == "serve":
+        import uvicorn
+
         from bud.core.server import create_app
         from bud.harness.operating_profile import OperatingProfileStore, resolve_operating_profile
         from bud.tracing import tracing
@@ -349,6 +354,8 @@ def _main(argv: list[str] | None = None) -> None:
     elif args.command == "desktop":
         handoff_client.main(args)
     elif args.command == "chat":
+        from bud.core.client import chat
+
         if args.new and args.session:
             parser.error("Use either a session ID or --new, not both.")
         asyncio.run(chat(args.url, args.session, new=args.new))
@@ -358,30 +365,57 @@ def _main(argv: list[str] | None = None) -> None:
         parser.print_help()
 
 
-def main(argv: list[str] | None = None) -> None:
-    try:
-        _main(argv)
-    except (ValidationError, SettingsError):
+def _exit_on_known_error(exc: BaseException) -> NoReturn:
+    import httpx
+    from openai import OpenAIError
+    from pydantic import ValidationError
+    from pydantic_ai.exceptions import ModelAPIError, UserError
+    from pydantic_settings.exceptions import SettingsError
+
+    from bud.composio.binding import ConnectionError
+    from bud.core.auth import OwnerAuthError
+    from bud.gateway import NoModelAvailable
+    from bud.gateway.chatgpt import ChatGPTError
+    from bud.gateway.errors import error_summary
+    from bud.gateway.registry import ModelConfigurationError
+    from bud.photon_config import PhotonSetupError
+    from bud.release import ReleaseError
+    from bud.tracing import TracingSetupError
+
+    if isinstance(exc, (ValidationError, SettingsError)):
         raise SystemExit(
             "Invalid settings. Check your environment and .env configuration."
         ) from None
-    except (
-        ChatGPTError,
-        NoModelAvailable,
-        OwnerAuthError,
-        ConnectionError,
-        PhotonSetupError,
-        ModelConfigurationError,
-        TracingSetupError,
-        ReleaseError,
-    ) as exc:
+    if isinstance(
+        exc,
+        (
+            ChatGPTError,
+            NoModelAvailable,
+            OwnerAuthError,
+            ConnectionError,
+            PhotonSetupError,
+            ModelConfigurationError,
+            TracingSetupError,
+            ReleaseError,
+        ),
+    ):
         raise SystemExit(str(exc)) from None
-    except httpx.HTTPStatusError as exc:
+    if isinstance(exc, httpx.HTTPStatusError):
         if exc.response.status_code == 401:
             raise SystemExit(
                 "Owner authentication failed (HTTP 401). "
                 "Use the server's DATA_DIR or securely supply its matching OWNER_TOKEN."
             ) from None
         raise SystemExit(error_summary(exc)) from None
-    except (ModelAPIError, UserError, OpenAIError, httpx.HTTPError, OSError, ExceptionGroup) as exc:
+    if isinstance(
+        exc, (ModelAPIError, UserError, OpenAIError, httpx.HTTPError, OSError, ExceptionGroup)
+    ):
         raise SystemExit(error_summary(exc)) from None
+    raise exc
+
+
+def main(argv: list[str] | None = None) -> None:
+    try:
+        _main(argv)
+    except Exception as exc:
+        _exit_on_known_error(exc)
