@@ -1,11 +1,23 @@
 #![forbid(unsafe_code)]
 
+mod actions;
 mod api;
+mod artifacts;
+mod cards;
 mod chat;
+mod components;
+mod computer_flow;
+mod decisions;
+mod file_flow;
+mod gallery;
 mod home;
+#[cfg(test)]
+mod offline;
 mod onboarding;
 mod palette;
+mod questions;
 mod routines;
+mod schema;
 mod settings;
 mod state;
 mod theme;
@@ -13,44 +25,276 @@ mod theme;
 use std::path::Path;
 
 use rune::render::{cpu_boot, write_png};
-use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, Tx, col, row};
-use state::{Page, State, browser_active, items, string};
+use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
+use state::{Page, State, items, string};
 use theme::{
-    BODY, LABEL, META, TITLE, Theme, button, content, hairline, icon_button, label, space,
+    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, LABEL, META, MICRO,
+    ROW_TITLE, TITLE, Theme, action, button, ghost_icon, icon, icon_button, label, space,
 };
 
-const HOME: &str = "M2.9 9.2 10 3l7.1 6.2 M4.7 8v8.5h4.1v-4.8h2.4v4.8h4.1V8";
+const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
 const CHAT: &str = "M16.9 9.3a6.9 6.9 0 0 1-7 6.6c-.9 0-1.8-.2-2.6-.5L3 16.7l1.2-3.6A6.7 6.7 0 0 1 3 9.3a7 7 0 0 1 13.9 0Z";
-const ROUTINES: &str = "M16.8 10a6.8 6.8 0 1 1-13.6 0 6.8 6.8 0 0 1 13.6 0Z M10 6v4l2.6 1.8";
-const SETTINGS: &str = "M8.6 3h2.8l.5 2 1.3.6 1.9-1 2 2-1 1.9.5 1.4 2 .5v2.7l-2 .5-.6 1.3 1 1.8-1.9 1.9-1.9-.9-1.3.5-.5 2H8.6l-.5-2-1.3-.5-1.9.9L3 16.7l1-1.8-.6-1.3-2-.5v-2.7l2-.5.5-1.4-1-1.9 2-2 1.9 1L8 5z M12.3 11.7a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0Z";
-const BROWSER: &str =
-    "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z M3 10h14 M10 3c4 4 4 10 0 14-4-4-4-10 0-14Z";
+const ROUTINES: &str = ICON_CLOCK;
+const SETTINGS: &str = ICON_SLIDERS;
 
-fn rail(s: &State, t: Theme) -> El {
-    let nav = |title, icon, page| {
-        icon_button(title, icon, t, s.page == page).on_press(move |s: &mut State| s.navigate(page))
+fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Theme) -> El {
+    let mut item = action(title, t)
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(10.0)
+        .radius(6.0)
+        .fill(if active {
+            t.selected
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(if active {
+            t.selected
+        } else {
+            t.fill.alpha(0.6)
+        })
+        .a11y_selected(active)
+        .child(icon(glyph, if active { t.ink } else { t.rail_icon }))
+        .child(
+            label(
+                title,
+                if active { ROW_TITLE } else { LABEL },
+                if active { t.ink } else { t.secondary },
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate_fade(),
+        );
+    if let Some(tail) = trailing {
+        item = item.child(tail);
+    }
+    item
+}
+
+fn routines_badge(s: &State, t: Theme) -> Option<El> {
+    let list = items(&s.doc("routines")["routines"]);
+    let count = if !list.is_empty() {
+        list.iter().filter(|r| routines::needs_review(r)).count() as u64
+    } else {
+        s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
     };
-    let mut rail = col()
-        .key("rail")
-        .w(52.0)
+    (count > 0).then(|| {
+        row()
+            .min_w(18.0)
+            .h(18.0)
+            .px(5.0)
+            .radius(9.0)
+            .center()
+            .shrink_by(0.0)
+            .fill(t.rose_bg)
+            .child(label(count.to_string(), MICRO, t.rose))
+    })
+}
+
+fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
+    let toggle = ghost_icon("toggle-sidebar", "Toggle sidebar", ICON_SIDEBAR, t).on_press(
+        |s: &mut State, tx: &mut Tx| {
+            s.sidebar_collapsed = !s.sidebar_collapsed;
+            tx.animated();
+        },
+    );
+    if s.sidebar_collapsed || compact {
+        let nav = |title, glyph, page| {
+            icon_button(title, glyph, t, s.page == page)
+                .on_press(move |s: &mut State| s.navigate(page))
+        };
+        let rail = col()
+            .key("sidebar")
+            .w(52.0)
+            .h_full()
+            .shrink_by(0.0)
+            .py(12.0)
+            .gap(7.0)
+            .items_center()
+            .fill(t.rail)
+            .child(if compact { rune::el() } else { toggle })
+            .child(
+                icon_button("New chat", ICON_COMPOSE, t, false)
+                    .on_press(|s: &mut State| s.open_chat(None)),
+            )
+            .child(icon_button("Commands", ICON_SEARCH, t, false).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    s.filter = palette::Filter::All;
+                    s.palette = Some((TextEdit::default(), 0));
+                    tx.focus("palette-query", true);
+                },
+            ))
+            .child(nav("Home", HOME, Page::Home))
+            .child(nav("Chat", CHAT, Page::Chat))
+            .child(nav("Routines", ROUTINES, Page::Routines))
+            .child(space());
+        return rail.child(nav("Settings", SETTINGS, Page::Settings));
+    }
+
+    let owner = string(s.doc("settings"), "owner_name");
+    let host_line = if owner.is_empty() {
+        "Local Mac".to_owned()
+    } else {
+        format!("{owner} · Local Mac")
+    };
+    let new_chat = nav_row("New chat", ICON_COMPOSE, false, None, t)
+        .on_press(|s: &mut State| s.open_chat(None));
+    let quick = col()
+        .w_full()
+        .gap(2.0)
+        .child(if aether_sheet {
+            new_chat.fill(t.card).border(1.0, t.strong_rule)
+        } else {
+            new_chat
+        })
+        .child(
+            nav_row(
+                "Commands",
+                ICON_SEARCH,
+                false,
+                Some(label("⌘K", MICRO.mono(), t.muted).shrink_by(0.0)),
+                t,
+            )
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.filter = palette::Filter::All;
+                s.palette = Some((TextEdit::default(), 0));
+                tx.focus("palette-query", true);
+            }),
+        );
+
+    let routine_nav = nav_row(
+        "Routines",
+        ROUTINES,
+        s.page == Page::Routines,
+        routines_badge(s, t),
+        t,
+    )
+    .on_press(|s: &mut State| s.navigate(Page::Routines));
+    let primary = col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            nav_row("Home", HOME, s.page == Page::Home, None, t)
+                .on_press(|s: &mut State| s.navigate(Page::Home)),
+        )
+        .child(if aether_sheet && s.page == Page::Routines {
+            routine_nav.border(1.0, t.strong_rule)
+        } else {
+            routine_nav
+        });
+
+    let mut top = col()
+        .w_full()
+        .pt(4.0)
+        .gap(16.0)
+        .child(row().w_full().px(4.0).child(space()).child(toggle))
+        .child(quick)
+        .child(primary);
+
+    let recents = items(&s.doc("sessions")["conversations"]);
+    if !recents.is_empty() {
+        let mut recent_col = col()
+            .w_full()
+            .gap(2.0)
+            .pt(2.0)
+            .child(label("Recents", MICRO, t.muted).px(10.0).pb(2.0));
+        for conv in recents.iter() {
+            let sid = string(conv, "session_id").to_owned();
+            let title = {
+                let raw = string(conv, "title").trim();
+                if raw.is_empty() { "Untitled chat" } else { raw }
+            };
+            let active = s.page == Page::Chat && s.session == sid;
+            recent_col = recent_col.child(
+                action(title, t)
+                    .key(format!("recent-{sid}"))
+                    .a11y_selected(active)
+                    .w_full()
+                    .h(32.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .fill(if active {
+                        t.selected
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(if active {
+                        t.selected
+                    } else {
+                        t.fill.alpha(0.6)
+                    })
+                    .child(
+                        label(title, META, if active { t.ink } else { t.secondary })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate_fade(),
+                    )
+                    .on_press(move |s: &mut State| s.open_chat(Some(sid.clone()))),
+            );
+        }
+        top = top.child(recent_col);
+    }
+
+    col()
+        .key("sidebar")
+        .w(240.0)
         .h_full()
         .shrink_by(0.0)
-        .py(12.0)
-        .gap(7.0)
-        .items_center()
+        .px(12.0)
+        .py(14.0)
         .fill(t.rail)
-        .child(nav("Home", HOME, Page::Home))
-        .child(nav("Chat", CHAT, Page::Chat))
-        .child(nav("Routines", ROUTINES, Page::Routines))
-        .child(space());
-    if browser_active(s.doc("browser/view")) {
-        rail = rail.child(nav("Browser", BROWSER, Page::Browser));
-    }
-    rail.child(nav("Settings", SETTINGS, Page::Settings))
+        .child(
+            col()
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .child(top),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .border_sides(
+                    [if aether_sheet { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                    t.strong_rule,
+                )
+                .child(
+                    nav_row("Settings", SETTINGS, s.page == Page::Settings, None, t)
+                        .on_press(|s: &mut State| s.navigate(Page::Settings)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .h(28.0)
+                        .px(10.0)
+                        .items_center()
+                        .child(label(host_line, META, t.muted).truncate_fade()),
+                ),
+        )
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = Theme::new(&s.doc("settings")["appearance"], cx.system_dark());
+    let appearance = &s.doc("settings")["appearance"];
+    let theme = Theme::new(appearance, cx.system_dark());
+    let aether_sheet = (matches!(s.page, Page::Routines | Page::Settings)
+        || s.needs_onboarding
+        || s.onboarding_open)
+        && !theme.dark
+        && !matches!(string(appearance, "theme"), "paper" | "stone");
+    let theme = if aether_sheet {
+        theme.aether_sheet()
+    } else {
+        theme
+    };
+    let t = theme.accessibility(
+        cx.system_reduced_motion(),
+        cx.system_reduced_transparency(),
+        cx.system_increased_contrast(),
+    );
+    let width = cx.window_size().0;
+    let compact = width < 1020.0;
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -67,11 +311,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         onboarding::view(s, t).key("onboarding-page")
     } else {
         match s.page {
-            Page::Home => home::view(s, t).key("home-page"),
+            Page::Home => home::view(s, t, width < 840.0).key("home-page"),
             Page::Chat => chat::view(s, t).key("chat-page"),
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
-            Page::Browser => browser(s, t).key("browser-page"),
+            Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
+            Page::Gallery => gallery::view(s, t).key("gallery-page"),
         }
     };
     let mut panel = col()
@@ -83,8 +328,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .mr(8.0)
         .fill(t.canvas)
         .border(1.0, t.canvas_border)
-        .radius(10.0)
-        .clip_rounded(10.0)
+        .radius(12.0)
+        .clip_rounded(12.0)
         .items_center()
         .child(page);
     if let Some(error) = &s.error {
@@ -98,49 +343,34 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(12.0)
                 .fill(t.card)
                 .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
-                .child(theme::paragraph(error, t.error).grow(1.0))
-                .child(button("Dismiss", t, false).on_press(|s: &mut State| s.error = None)),
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_h(88.0)
+                        .scroll(ScrollSpec::default())
+                        .child(theme::paragraph(error, t.error).wrap_anywhere()),
+                )
+                .child(
+                    ghost_icon("Dismiss", "Dismiss error", crate::theme::ICON_CLOSE, t)
+                        .on_press(|s: &mut State| s.error = None),
+                ),
         );
     }
     let mut app = row().w_full().h_full().fill(t.rail);
-    app = if !s.session.is_empty() && !s.needs_onboarding {
-        app.child(rail(s, t))
+    app = if !s.session.is_empty() && !s.needs_onboarding && !artifacts::is_open(s) {
+        app.child(sidebar(s, t, compact, aether_sheet))
     } else {
         app.pl(8.0)
     };
     app = app.child(panel);
-    if let Some(menu) = s.model_menu {
-        app = app.child(settings::model_popover(s, menu, t));
+    if s.snooze_target.is_some() {
+        return app.child(home::snooze_menu(t));
     }
     if let Some((edit, selection)) = &s.palette {
         app = app.child(palette::view(s, t, edit, *selection));
     }
     app
-}
-
-fn browser(s: &State, t: Theme) -> El {
-    let doc = s.doc("browser/view");
-    let mut body = content(640.0)
-        .pt(44.0)
-        .gap(18.0)
-        .child(label("Browser", TITLE, t.ink));
-    if doc["private"] == true {
-        body = body.child(label(
-            "Bud paused browser access for private input.",
-            BODY,
-            t.secondary,
-        ));
-    } else {
-        body = body.children(items(&doc["tabs"]).iter().map(|tab| {
-            col()
-                .key(string(tab, "id"))
-                .gap(6.0)
-                .child(hairline(t))
-                .child(label(string(tab, "title"), LABEL, t.ink))
-                .child(label(string(tab, "host"), META, t.secondary))
-        }));
-    }
-    scroll(body)
 }
 
 fn scroll(body: El) -> El {
@@ -158,7 +388,13 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.session.is_empty() || s.needs_onboarding {
         return false;
     }
+    if s.snooze_target.is_some() {
+        return false;
+    }
     if palette::key(s, event, tx) {
+        return true;
+    }
+    if s.palette.is_none() && event.key == Key::Escape && artifacts::back(s) {
         return true;
     }
     if s.palette.is_some()
@@ -183,6 +419,9 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     };
     s.onboarding_open = false;
     s.navigate(page);
+    if page == Page::Chat {
+        tx.focus("draft", false);
+    }
     true
 }
 
@@ -196,18 +435,157 @@ fn spec() -> AppSpec<State> {
         families: ("Inter", "OpenMono"),
         scenes: &[
             ("home", home::preview),
+            ("home_refined_v3", home::preview),
+            ("home-dark", home::preview_dark),
             ("chat", chat::preview),
+            ("chat_refined_v3", chat::preview),
+            ("chat_activity_expanded_v2", chat::preview_activity_expanded),
+            ("working_v2", file_flow::preview_working),
+            ("work-activity", file_flow::preview_work_activity),
+            ("completed_v2", file_flow::preview_completed),
+            ("interrupted_v2", file_flow::preview_interrupted),
+            ("needs_attention_v2", file_flow::preview_needs_attention),
+            ("single_choice_v2", questions::preview_single_choice),
+            ("multiple_choice_v2", questions::preview_multiple_choice),
+            (
+                "contextual_clarification_v2",
+                questions::preview_contextual_clarification,
+            ),
+            ("custom_answer_v2", questions::preview_custom_answer),
+            ("send_approval_v2", decisions::preview_photo_review),
+            ("sent_confirmation", decisions::preview_no_photo_receipt),
+            ("action_cancelled", decisions::preview_photo_cancelled),
+            ("file_changes_v2", file_flow::preview_file_changes),
+            (
+                "file_changes_confirmed",
+                file_flow::preview_file_changes_confirmed,
+            ),
+            (
+                "destructive_action_v2",
+                file_flow::preview_destructive_action,
+            ),
+            (
+                "destructive_action_completed",
+                file_flow::preview_destructive_action_completed,
+            ),
+            ("application_access", decisions::preview_application_access),
+            (
+                "application_access_granted_v2",
+                decisions::preview_application_access_granted,
+            ),
+            ("calendar_event_added", decisions::preview_event_added),
+            (
+                "permission_declined_v2",
+                decisions::preview_permission_declined,
+            ),
+            ("artifact_preview_v2", artifacts::preview_artifact),
+            ("shopping_guide_v2", artifacts::preview_shopping_guide),
+            (
+                "product_comparison_v2",
+                artifacts::preview_product_comparison,
+            ),
+            (
+                "artifact_follow_up_v2",
+                artifacts::preview_artifact_follow_up,
+            ),
+            ("mac_access_v2", computer_flow::preview_mac_access),
+            (
+                "computer_use_preview_v2",
+                computer_flow::preview_computer_use,
+            ),
+            (
+                "active_desktop_control_v2",
+                computer_flow::preview_active_desktop_control,
+            ),
+            ("user_takeover_v2", computer_flow::preview_user_takeover),
+            (
+                "presentation_ready_v2",
+                computer_flow::preview_presentation_ready,
+            ),
+            ("chat-dark", |s| {
+                chat::preview(s);
+                s.docs.get_mut("settings").unwrap()["appearance"]["mode"] =
+                    serde_json::json!("dark");
+            }),
+            ("chat-code", chat::preview_code),
+            ("routines", routines::preview),
+            ("gallery", gallery::preview_dark),
+            ("gallery-light", gallery::preview_light),
+            ("gallery-states-light", gallery::preview_states_light),
+            ("gallery-states-dark", gallery::preview_states_dark),
+            ("question", questions::preview),
+            ("calendar", decisions::preview),
+            ("guide", artifacts::preview_gallery),
             ("settings", settings::preview),
             ("settings-general", settings::preview),
             ("settings-appearance", settings::preview_appearance),
+            ("settings-shortcuts", settings::preview_shortcuts),
+            ("settings-permissions", settings::preview_permissions),
+            ("settings-memory", settings::preview_memory),
+            ("onboarding", |s| {
+                home::preview(s);
+                s.needs_onboarding = true;
+                s.docs.insert(
+                    "onboarding",
+                    serde_json::json!({"chatgpt":{"status":"disconnected"},"keys":{
+                        "openai":{"label":"OpenAI","group":"model"},
+                        "anthropic":{"label":"Anthropic","group":"model"}
+                    }}),
+                );
+            }),
+            ("settings-integrations", |s| {
+                settings::preview(s);
+                s.tab = state::Tab::Integrations;
+                s.docs.insert(
+                    "connections",
+                    serde_json::json!({"statuses":{"gmail":"ACTIVE"}}),
+                );
+                s.docs.insert("onboarding", serde_json::json!({"keys":{}}));
+            }),
+            ("settings-computers", |s| {
+                settings::preview(s);
+                s.tab = state::Tab::Computers;
+                s.docs.insert(
+                    "macs",
+                    serde_json::json!({"macs":[{"id":"m1","name":"Studio Mac","online":true}]}),
+                );
+            }),
+            ("chat-active", |s| {
+                chat::preview(s);
+                s.snapshot.run_active = true;
+                s.disclosed.insert(4);
+                s.draft =
+                    TextEdit::new("Include the updated checklist.\nUse the latest handoff notes.");
+            }),
+            ("browser", |s| {
+                home::preview(s);
+                s.page = Page::Browser;
+                s.docs.insert("browser/view",serde_json::json!({"connected":true,"tabs":[{"id":"1","title":"Project brief","host":"northwind.example"}]}));
+            }),
+            ("routine-detail", |s| {
+                routines::preview(s);
+                routines::open(s, "daily");
+            }),
+            ("routine-review", |s| {
+                routines::preview(s);
+                routines::open(s, "weekly");
+            }),
+            ("routine-form", |s| {
+                routines::preview(s);
+                routines::start_form(s);
+            }),
             ("palette", palette::preview),
+            ("command_palette", palette::preview),
         ],
         ..AppSpec::new("Bud", (1120.0, 780.0), State::default, view)
     }
 }
 
 fn app() -> App<State> {
-    App::new(spec()).font_smoothing(rune::FontSmoothing::Off)
+    App::new(spec())
+        .transparent(true)
+        .tab_visits_controls(true)
+        .font_smoothing(rune::FontSmoothing::Off)
 }
 
 fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, String> {
@@ -234,7 +612,8 @@ fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, Strin
     )
     .srgb_blend(blend)
     .fade_stops(fades)
-    .font_smoothing(smoothing);
+    .font_smoothing(smoothing)
+    .degraded(true);
     let mut pixels = vec![0; size.0 as usize * size.1 as usize * 4];
     cpu_boot::paint(
         &scene,
@@ -251,8 +630,14 @@ fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, Strin
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) {
-        let (Some(scene), Some(path), None) = (args.next(), args.next(), args.next()) else {
-            return Err("Usage: bud-rune --snap-cpu SCENE PATH".into());
+        let (Some(scene), Some(path)) = (args.next(), args.next()) else {
+            return Err("Usage: bud-rune --snap-cpu SCENE PATH [--compact|--wide]".into());
+        };
+        let (w, h, scale) = match (args.next().as_deref(), args.next()) {
+            (None, None) => (2240, 1560, 2.0),
+            (Some(flag), None) if flag == "--compact" => (1440, 1020, 2.0),
+            (Some(flag), None) if flag == "--wide" => (1440, 1024, 1.0),
+            _ => return Err("Expected --compact, --wide or no additional arguments".into()),
         };
         let spec = spec();
         let (_, setup) = spec
@@ -264,12 +649,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         setup(&mut state);
         let env = Env {
             system_dark: true,
-            scale: 2.0,
+            scale,
         };
         let mut runtime = app()
             .init(move || state)
-            .headless_runtime((1120.0, 780.0), env);
-        let (w, h) = (2240, 1560);
+            .headless_runtime((w as f32 / scale, h as f32 / scale), env);
         let pixels = cpu_frame(&mut runtime, (w, h))?;
         write_png(Path::new(&path), w, h, &pixels)?;
         return Ok(());
@@ -297,6 +681,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_stitch_palettes_keep_chat_and_routines_roles_distinct() {
+        let light = Theme::new(&serde_json::json!({"theme":"studio","mode":"light"}), false);
+        for (actual, expected) in [
+            (light.rail, "#f5f4f2ff"),
+            (light.canvas, "#f7f7f5ff"),
+            (light.card, "#ffffffff"),
+            (light.ink, "#393831ff"),
+            (light.secondary, "#66645cff"),
+            (light.selected, "#e5e3d2ff"),
+            (light.tint_header, "#faf6f4ff"),
+            (light.primary, "#5f5f52ff"),
+            (light.on_primary, "#faf8e7ff"),
+            (light.user_bubble, "#ecebe6ff"),
+            (light.floating, "#fcfcfaff"),
+            (light.send_idle, "#e5e4dfff"),
+            (light.good, "#4e6a52ff"),
+            (light.switch_off, "#ece8ddff"),
+        ] {
+            assert_eq!(actual.hex(), expected);
+        }
+        let sheet = light.aether_sheet();
+        assert_eq!(sheet.rail.hex(), "#f7f3ebff");
+        assert_eq!(sheet.canvas.hex(), "#ffffffff");
+        assert_eq!(sheet.selected.hex(), "#ffffffff");
+        assert_eq!(sheet.canvas_border.hex(), "#bcb9afb3");
+        let dark = Theme::new(&serde_json::json!({"theme":"studio","mode":"dark"}), false);
+        for (foreground, background) in [
+            (dark.ink, dark.user_bubble),
+            (dark.on_primary, dark.primary),
+        ] {
+            let (fg, bg) = (foreground.luminance(), background.luminance());
+            assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn chat_renders_a_warm_user_bubble_and_preserves_read_activity_details() {
+        let mut state = State::default();
+        chat::preview_activity_expanded(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .headless_runtime((1440.0, 1024.0), Env::default());
+        let pixels = cpu_frame(&mut rt, (1440, 1024)).unwrap();
+        let ([x, y, _, h], _) = rt.presented("turn-2/user-bubble").unwrap();
+        let start = ((y + h / 2.0) as usize * 1440 + x as usize + 5) * 4;
+        let rgb = &pixels[start..start + 3];
+        assert!(
+            rgb.iter()
+                .zip([0xEC, 0xEB, 0xE6])
+                .all(|(&actual, expected)| actual.abs_diff(expected) <= 2),
+            "sampled bubble RGB {rgb:?}"
+        );
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Checked 2 files · Read 1 email") })
+        );
+        for key in [
+            "activity-source-4-0",
+            "activity-source-4-1",
+            "activity-source-4-2",
+        ] {
+            assert!(rt.find(key).is_some());
+        }
+        assert!(rt.find("source-log").is_none());
+        rt.click("activity-trigger");
+        assert!(rt.find("activity-details").is_none());
+        assert!(rt.find("composer-model").is_none());
+    }
 
     #[test]
     fn headless_text_uses_the_bundled_faces_and_distinct_ui_weights() {
@@ -392,13 +848,30 @@ mod tests {
             mods: rune::Mods::default(),
         });
         rt.frame(0.016);
-        assert_eq!(rt.state.palette.as_ref().unwrap().1, 10);
+        assert_eq!(rt.state.palette.as_ref().unwrap().1, 21);
         rt.key(KeyEvent {
             key: Key::Down,
             mods: rune::Mods::default(),
         });
         rt.frame(0.016);
         assert_eq!(rt.state.palette.as_ref().unwrap().1, 0);
+        for expected in [
+            palette::Filter::Chats,
+            palette::Filter::Actions,
+            palette::Filter::Pages,
+            palette::Filter::People,
+            palette::Filter::Routines,
+            palette::Filter::Settings,
+            palette::Filter::Results,
+            palette::Filter::All,
+        ] {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Default::default(),
+            });
+            rt.frame(0.016);
+            assert_eq!(rt.state.filter, expected);
+        }
         for ch in ["r", "t", "n"] {
             rt.key(KeyEvent {
                 key: Key::Text(ch.into()),
@@ -425,9 +898,9 @@ mod tests {
     }
 
     #[test]
-    fn chat_activity_discloses_and_model_picker_stays_above_the_composer() {
+    fn chat_activity_discloses_without_a_model_selector() {
         let mut state = State::default();
-        chat::preview(&mut state);
+        chat::preview_code(&mut state);
         let mut rt = app()
             .init(move || state)
             .headless_runtime((1120.0, 780.0), Env::default());
@@ -438,15 +911,138 @@ mod tests {
         assert!(rt.find("activity-details").is_some());
         rt.click("activity-trigger");
         assert!(!rt.state.disclosed.contains(&4));
-        rt.click("composer-model");
-        let (menu, _) = rt.presented("model-popover").unwrap();
-        let (trigger, _) = rt.presented("composer-model").unwrap();
-        assert!(menu[1] + menu[3] <= trigger[1]);
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: rune::Mods::default(),
+        assert!(rt.find("composer-model").is_none());
+        assert!(rt.find("model-popover").is_none());
+    }
+
+    #[test]
+    fn ordinary_work_keeps_evidence_without_rendering_execution_payloads() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                file_flow::preview_work_activity(&mut s);
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("activity-details").is_some());
+        assert!(rt.find("working").is_none());
+        assert!(rt.find("Stop").is_some());
+        let tree = rt.accessibility_tree();
+        let labels = tree
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|text| **text == "Search · Downloads · 12 found")
+                .count(),
+            1
+        );
+        assert!(labels.iter().any(|text| text.contains("Amazon")));
+        assert!(!labels.iter().any(|text| {
+            [
+                "INTERNAL_STEP",
+                "stdout",
+                "printf",
+                "exit_code",
+                "Run shell",
+            ]
+            .iter()
+            .any(|token| text.contains(token))
+        }));
+        assert_eq!(
+            rt.state.activities.last().unwrap().args["command"],
+            "printf INTERNAL_STEP"
+        );
+        rt.update(|s, _| {
+            s.snapshot.surfaces.clear();
+            s.activities.last_mut().unwrap().result = None;
         });
-        rt.frame(0.016);
-        assert!(rt.state.model_menu.is_none());
+        rt.frame(0.1);
+        assert!(rt.find("working").is_some());
+        rt.update(|s, _| s.snapshot.run_active = false);
+        rt.frame(0.2);
+        assert!(rt.find("working").is_none());
+    }
+
+    #[test]
+    fn compact_review_keeps_edits_and_restores_the_queue() {
+        let mut state = State::default();
+        home::preview(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .on_key_capture(shortcut)
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        rt.click("queue-approval:email-jordan");
+        assert!(rt.find("review-back").is_some());
+        rt.click("email-original-email-jordan");
+        assert!(rt.find("thread-email-jordan").is_some());
+        rt.click("draft-email-jordan-subject");
+        rt.key(KeyEvent {
+            key: Key::Text("!".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("email-revise-email-jordan").is_some());
+        for page in ['2', '1'] {
+            rt.key(KeyEvent {
+                key: Key::Command(page),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.0);
+            assert!(rt.find("email-revise-email-jordan").is_some());
+            assert!(rt.find("email-send-email-jordan").is_none());
+        }
+        rt.click("review-back");
+        assert!(rt.find("home-queue").is_some());
+    }
+
+    #[test]
+    fn queued_messages_do_not_push_stop_offscreen() {
+        let mut state = State::default();
+        chat::preview(&mut state);
+        state.draft = TextEdit::new("message\n".repeat(12));
+        state.snapshot.run_active = true;
+        state.snapshot.queued_messages = (0..12)
+            .map(|n| serde_json::json!({"text":"long".repeat(200),"message_id":n.to_string()}))
+            .collect();
+        let mut rt = app()
+            .init(move || state)
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        for key in ["draft-viewport", "Stop", "send", "transcript"] {
+            let ([x, y, w, h], _) = rt.presented(key).unwrap();
+            assert!(
+                x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= 720.0 && y + h <= 510.0,
+                "{key} {x} {y} {w} {h}"
+            );
+        }
+    }
+    #[test]
+    fn sidebar_toggles_between_expanded_and_collapsed() {
+        let mut state = State::default();
+        home::preview(&mut state);
+        let mut rt = app()
+            .init(move || state)
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(!rt.state.sidebar_collapsed);
+        let (wide, _) = rt.presented("sidebar").unwrap();
+        assert!((wide[2] - 240.0).abs() < 1.0);
+
+        rt.click("toggle-sidebar");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_collapsed);
+        let (slim, _) = rt.presented("sidebar").unwrap();
+        assert!((slim[2] - 52.0).abs() < 1.0, "slim={slim:?}");
     }
 }

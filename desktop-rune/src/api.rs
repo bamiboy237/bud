@@ -20,7 +20,7 @@ pub struct Api {
 }
 
 impl Api {
-    pub async fn connect() -> Result<(Self, bool, Option<Child>)> {
+    pub async fn connect() -> Result<(Self, Value, Option<Child>)> {
         let (url, token, server) = match env::var("BUD_URL") {
             Ok(url) => (
                 url,
@@ -68,14 +68,10 @@ impl Api {
             .filter(|scope| !scope.is_empty())
             .ok_or("The Bud server did not return an account scope.")?
             .to_owned();
-        Ok((
-            api,
-            runtime["needs_onboarding"].as_bool().unwrap_or(true),
-            server,
-        ))
+        Ok((api, runtime, server))
     }
 
-    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .expect("HTTP base URL")
@@ -93,6 +89,19 @@ impl Api {
         self.send(Method::GET, path, None).await
     }
 
+    pub async fn optional_doc(&self, path: &str) -> Result<Value> {
+        let response = self
+            .request(Method::GET, path)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await;
+        if matches!(&response, Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND)
+        {
+            return Ok(Value::Null);
+        }
+        decode(response).await
+    }
+
     pub async fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -103,11 +112,19 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        checked(request.send().await)
-            .await?
-            .json()
-            .await
-            .map_err(|_| format!("Invalid response from /{path}."))
+        decode(request.send().await).await
+    }
+
+    pub async fn upload(&self, session: &str, id: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
+        let response = self
+            .request(Method::PUT, &format!("sessions/{session}/attachments/{id}"))
+            .query(&[("name", name)])
+            .timeout(Duration::from_secs(60))
+            .body(bytes)
+            .send()
+            .await;
+        checked(response).await?;
+        Ok(())
     }
 
     pub async fn events(&self, session: &str, cursor: u64) -> Result<Response> {
@@ -122,6 +139,14 @@ impl Api {
     }
 }
 
+async fn decode<T: DeserializeOwned>(response: reqwest::Result<Response>) -> Result<T> {
+    checked(response)
+        .await?
+        .json()
+        .await
+        .map_err(|_| "Bud couldn’t read the response.".to_owned())
+}
+
 async fn checked(response: reqwest::Result<Response>) -> Result<Response> {
     let response = response.map_err(|error| {
         if error.is_timeout() {
@@ -134,11 +159,16 @@ async fn checked(response: reqwest::Result<Response>) -> Result<Response> {
     if status.is_success() {
         return Ok(response);
     }
-    let body = response.json::<Value>().await.unwrap_or_default();
-    Err(body["detail"]
-        .as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("Bud returned HTTP {status}.")))
+    Err(match status.as_u16() {
+        401 => "Bud could not confirm your sign-in.",
+        403 => "You don’t have access to this action.",
+        404 => "This item is no longer available.",
+        409 => "This item changed. Refresh before trying again.",
+        422 => "Bud couldn’t use these details. Check them and try again.",
+        429 => "Bud is busy. Try again shortly.",
+        _ => "Bud couldn’t complete the request.",
+    }
+    .to_owned())
 }
 
 async fn local_server() -> Result<(String, String, Child)> {
@@ -183,7 +213,7 @@ async fn local_server() -> Result<(String, String, Child)> {
     .await
     .ok()
     .flatten()
-    .ok_or("Local Bud did not start. Check the server log in the terminal and BUD_PYTHON.")?;
+    .ok_or("Local Bud did not start. Check your Bud installation and try again.")?;
     Ok((format!("http://127.0.0.1:{port}"), token, child))
 }
 

@@ -6,6 +6,7 @@ from typing import Any
 from pydantic_ai import RunContext, Tool
 
 from bud.harness.ask import ask_user
+from bud.harness.ui_catalog import present_ui
 from bud.world.store import World, WorldError
 
 READ_TOOLS = {
@@ -18,6 +19,7 @@ READ_TOOLS = {
     "read_event",
     "search_contacts",
     "list_tasks",
+    "present_ui",
 }
 
 # The profile matrix (bud.core.profiles) treats these as "simulated world
@@ -377,6 +379,7 @@ def build_tools(world: World, *, include_ask_user: bool = True) -> list[Tool[Non
         complete_task,
         update_contact_note,
         search_contacts,
+        present_ui,
     ]
     if include_ask_user:
         fns.append(ask_user)  # shared with the account tools: bud.harness.ask

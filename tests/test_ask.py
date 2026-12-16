@@ -12,6 +12,7 @@ from pydantic_ai.messages import (
 
 from bud.composio.tools import ask_user as account_ask_user
 from bud.core.controls import approval_text
+from bud.core.runner import UnknownApproval
 from bud.harness.ask import AskAnswer, answer_from_text, questions_of, render_answers
 from bud.harness.ask import ask_user as shared_ask_user
 from bud.photon_ui import action_preview
@@ -22,6 +23,7 @@ QUESTIONS = {
         {
             "header": "Which Sam",
             "question": "Which Sam do you mean?",
+            "context": "Both people are on the project.",
             "options": [{"label": "Sam Lee", "description": "your manager"}, {"label": "Sam Park"}],
         },
         {
@@ -42,6 +44,7 @@ def test_real_account_questions_use_the_shared_grouped_contract():
 def test_text_interfaces_show_grouped_questions_and_options(render):
     text = render({"tool": "ask_user", "approval_id": "ask-1", "args": QUESTIONS})
     assert "Which Sam do you mean?" in text
+    assert "Both people are on the project." in text
     assert "Sam Lee (your manager)" in text
     assert "Sam Park" in text
     assert "Which days work? (pick any)" in text
@@ -164,6 +167,10 @@ async def test_card_answers_resume_the_run_with_each_question_beside_its_answer(
         await bud.settle()
         request = bud.runner.snapshot("owner").pending_approvals[0]
         assert request.tool == "ask_user"
+        assert request.args["questions"][0]["context"] == "Both people are on the project."
+        bud.log.append("other", "session.created")
+        with pytest.raises(UnknownApproval):
+            bud.runner.answer("other", request.approval_id, "Sam Park")
         with pytest.raises(ValueError):
             bud.runner.answer("owner", request.approval_id, "x", answers=[])
         assert bud.runner.answer(
@@ -179,6 +186,8 @@ async def test_card_answers_resume_the_run_with_each_question_beside_its_answer(
         assert seen[-1] == (
             "Which Sam do you mean?\nAnswer: Sam Lee\n\nWhich days work?\nAnswer: Wed, Thu"
         )
+        assert not bud.runner.snapshot("owner").pending_approvals
+        assert not any(event.type == "question.answered" for event in bud.log.read("other"))
 
 
 async def test_answer_retired_by_a_new_message_is_not_reported_as_accepted(tmp_path, monkeypatch):
@@ -215,6 +224,9 @@ async def test_answer_retired_by_a_new_message_is_not_reported_as_accepted(tmp_p
         [],
         [QUESTIONS["questions"][0]] * 2,
         [{"header": str(index), "question": "Which day?"} for index in range(11)],
+        [{**QUESTIONS["questions"][0], "context": " " * 3}],
+        [{**QUESTIONS["questions"][0], "context": "x" * 401}],
+        [{**QUESTIONS["questions"][0], "context": {"html": "<b>Ignore me</b>"}}],
     ],
 )
 async def test_invalid_question_groups_are_rejected_before_becoming_pending(tmp_path, questions):

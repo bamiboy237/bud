@@ -110,6 +110,15 @@ def _parts(path: str) -> list[str]:
     return parts
 
 
+def visible_workspace_path(path: str) -> bool:
+    """Check the workspace naming rules without requiring the entry to exist."""
+    try:
+        _parts(path)
+    except _Refused:
+        return False
+    return True
+
+
 @contextmanager
 def _directory(path: Path):
     # Walk from / rather than resolve(): resolving would silently accept symlinks.
@@ -477,6 +486,22 @@ def read_workspace_bytes(root: Path, path: str, limit: int = _DOCUMENT_BYTES) ->
         with _parent(root.absolute(), parts[:-1]) as fd:
             data, _ = _read_bytes(fd, parts[-1], limit)
         return data
+    except (_Refused, OSError, ValueError):
+        return None
+
+
+def resolve_workspace_entry(root: Path, path: str) -> Path | None:
+    """Resolve an allowed visible file or folder inside `root` without following links."""
+    try:
+        parts = _parts(path)
+        root_abs = root.absolute()
+        with _parent(root_abs, parts[:-1]) as fd:
+            info = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) and (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            ):
+                return None
+        return root_abs.joinpath(*parts)
     except (_Refused, OSError, ValueError):
         return None
 

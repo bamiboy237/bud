@@ -1,0 +1,1784 @@
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::Arc,
+    time::Duration,
+};
+
+use reqwest::{Method, Url};
+use rune::{
+    Color, El, ImageCache, ImageLimits, Pixels, ScrollSpec, SurfaceFit, Tx, col, el, row,
+    tok::TextStyle,
+};
+use tokio::task::JoinHandle;
+
+use crate::{
+    actions::{ComponentAction, dispatch},
+    api::Api,
+    chat,
+    schema::{LifecycleState, SurfaceSpec, UiNode, safe_rel_path, validate_surface},
+    state::{Page, State, string},
+    theme::{
+        BODY, CHECK, ICON_CLOSE, ICON_FILE, ICON_IMAGE, LABEL, META, MICRO, ROW_TITLE, TITLE,
+        Theme, action, badge, button, card, ghost_icon, hairline, icon, inline, label, paragraph,
+        space,
+    },
+};
+
+const PAGE_SIZE: usize = 6;
+const SHORTLIST: usize = 3;
+const BOOKMARK: &str = "M5 3.44H15V16.56L10 13.13L5 16.56Z";
+const EXPAND: &str = "M11.875 4.375H15.625V8.125 M15.625 4.375L10.625 9.375 M8.125 15.625H4.375V11.875 M4.375 15.625L9.375 10.625";
+const EXTERNAL: &str = "M6.875 13.125L13.125 6.875 M8.75 6.875H13.125V11.25";
+const COMPARE: &str = "M3.5 5H16.5V15H3.5Z M10 5V15";
+const GUIDE_TITLE: TextStyle = TextStyle::new(34.0, 500.0).tracking(-0.68).lh(40.0);
+const GUIDE_BODY: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
+const PRODUCT_TITLE: TextStyle = TextStyle::new(15.5, 500.0).lh(21.0);
+const PRICE: TextStyle = TextStyle::new(18.0, 500.0).lh(24.0).features("tnum");
+
+#[derive(Default)]
+pub struct Browser {
+    pub saved: HashSet<String>,
+    active: Option<String>,
+    origin: Page,
+    guides: HashMap<String, Guide>,
+    images: HashMap<String, Pixels>,
+    loading: Option<JoinHandle<()>>,
+    collage: HashMap<String, Collage>,
+}
+
+struct Collage {
+    images: HashMap<String, Pixels>,
+    job: JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct Guide {
+    revision: u32,
+    category: Option<String>,
+    extra: usize,
+    selected: Vec<usize>,
+    comparing: bool,
+    replacing: Option<usize>,
+    detail: Option<usize>,
+    slide: usize,
+}
+
+impl Guide {
+    fn toggle(&mut self, index: usize) {
+        if let Some(slot) = self.selected.iter().position(|&i| i == index) {
+            self.selected.remove(slot);
+            self.comparing &= self.selected.len() >= 2;
+        } else if let Some(slot) = self.replacing.take() {
+            self.selected[slot] = index;
+        } else if self.selected.len() < SHORTLIST {
+            self.selected.push(index);
+        }
+    }
+
+    fn back(&mut self) -> bool {
+        self.detail.take().is_some()
+            || self.replacing.take().is_some()
+            || std::mem::take(&mut self.comparing)
+    }
+}
+
+impl Browser {
+    pub fn close(&mut self) {
+        if let Some(key) = self.active.take()
+            && let Some(g) = self.guides.get_mut(&key)
+        {
+            g.detail = None;
+            g.replacing = None;
+            g.comparing = false;
+        }
+        if let Some(job) = self.loading.take() {
+            job.abort();
+        }
+        self.images.clear();
+        for (_, item) in self.collage.drain() {
+            item.job.abort();
+        }
+    }
+
+    fn current(&mut self) -> Option<&mut Guide> {
+        self.guides.get_mut(self.active.as_ref()?)
+    }
+}
+
+pub fn back(s: &mut State) -> bool {
+    if !is_open(s) {
+        return false;
+    }
+    if !s.artifacts.current().is_some_and(Guide::back) {
+        leave(s);
+    }
+    true
+}
+
+pub fn is_open(s: &State) -> bool {
+    s.page == Page::Chat && s.artifacts.active.is_some()
+}
+
+fn leave(s: &mut State) {
+    let origin = s.artifacts.origin;
+    s.artifacts.close();
+    if origin == Page::Home {
+        s.navigate(origin);
+    }
+}
+
+struct Table<'a> {
+    columns: &'a [String],
+    rows: &'a [Vec<String>],
+    name: usize,
+    price: Option<usize>,
+    category: Option<usize>,
+    url: Option<usize>,
+    image: Option<usize>,
+    caption: Option<&'a str>,
+}
+
+impl<'a> Table<'a> {
+    fn parse(node: &'a UiNode) -> Option<Self> {
+        let UiNode::Table {
+            columns,
+            rows,
+            caption,
+        } = node
+        else {
+            return None;
+        };
+        let find = |names: &[&str]| {
+            columns
+                .iter()
+                .position(|c| names.iter().any(|n| c.trim().eq_ignore_ascii_case(n)))
+        };
+        let price = find(&["Price"]);
+        let name = if price.is_some() {
+            find(&["Product", "Item", "Name"])?
+        } else {
+            find(&["Content"])?;
+            find(&["Slide"])?
+        };
+        if rows.is_empty() || rows.iter().any(|r| r[name].trim().is_empty()) {
+            return None;
+        }
+        Some(Self {
+            columns,
+            rows,
+            name,
+            price,
+            category: find(&["Category", "Style"]),
+            url: find(&["URL", "Link"]),
+            image: find(&["Image", "Thumbnail"]),
+            caption: caption.as_deref(),
+        })
+    }
+
+    fn name(&self, i: usize) -> &str {
+        &self.rows[i][self.name]
+    }
+
+    fn field(&self, i: usize, column: Option<usize>) -> &str {
+        column.map_or("", |c| self.rows[i][c].trim())
+    }
+
+    fn image(&self, i: usize) -> &str {
+        self.field(i, self.image)
+    }
+
+    fn column(&self, names: &[&str]) -> Option<usize> {
+        self.columns.iter().position(|column| {
+            names
+                .iter()
+                .any(|name| column.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
+    fn categories(&self) -> Vec<Option<&str>> {
+        let mut values = vec![None];
+        for i in 0..self.rows.len() {
+            let category = self.field(i, self.category);
+            if !category.is_empty() && !values.contains(&Some(category)) {
+                values.push(Some(category));
+            }
+        }
+        values
+    }
+
+    fn representatives(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        let mut categories = HashSet::new();
+        for i in 0..self.rows.len() {
+            if categories.insert(self.field(i, self.category)) {
+                indices.push(i);
+            }
+            if indices.len() == SHORTLIST {
+                return indices;
+            }
+        }
+        for i in 0..self.rows.len() {
+            if !indices.contains(&i) {
+                indices.push(i);
+            }
+            if indices.len() == SHORTLIST {
+                break;
+            }
+        }
+        indices
+    }
+
+    fn comparable_attributes(&self) -> impl Iterator<Item = usize> + '_ {
+        let excluded = [
+            self.category,
+            self.column(&["Pick", "Recommendation"]),
+            self.column(&["Description"]),
+            self.column(&["Retailer", "Store"]),
+            self.column(&["Detail"]),
+            self.column(&["Detail image"]),
+            self.column(&["Alternate image"]),
+        ];
+        self.attributes()
+            .filter(move |c| !excluded.contains(&Some(*c)))
+    }
+
+    fn attributes(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.columns.len())
+            .filter(|&c| c != self.name && ![self.image, self.url, self.price].contains(&Some(c)))
+    }
+
+    fn bookmark(&self, session: &str, id: &str, i: usize) -> String {
+        let mut key = DefaultHasher::new();
+        (
+            session,
+            id,
+            self.name(i),
+            self.field(i, self.url),
+            self.field(i, self.category),
+        )
+            .hash(&mut key);
+        format!("{:016x}", key.finish())
+    }
+}
+
+fn image_path(path: &str) -> bool {
+    safe_rel_path(path)
+        && path.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png")
+        })
+}
+
+async fn thumbnail(api: &Api, path: &str) -> Option<Pixels> {
+    let mut response = api
+        .request(Method::GET, "workspace/file")
+        .query(&[("path", path)])
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"\xff\xd8\xff") {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || {
+        let limits = ImageLimits::new()
+            .with_max_source_side(4096)
+            .with_max_source_pixels(8_000_000)
+            .with_max_source_alloc(48 * 1024 * 1024)
+            .with_first_frame_only(true);
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let image = cache.load_scaled_with_limits(bytes, 480.0, 1.0, limits);
+        image.wait().ok()?;
+        Some(image.pixels().clone())
+    })
+    .await
+    .ok()?
+}
+
+fn open(s: &mut State, id: &str, revision: u32, paths: &[String]) {
+    let origin = s.page;
+    let collage = s
+        .artifacts
+        .collage
+        .remove(&format!("{}:{id}:{revision}", s.session));
+    s.navigate(Page::Chat);
+    if let Some(collage) = collage {
+        collage.job.abort();
+        s.artifacts.images = collage.images;
+    }
+    s.artifacts.origin = origin;
+    let key = format!("{}:{id}", s.session);
+    let g = s.artifacts.guides.entry(key.clone()).or_default();
+    if g.revision != revision {
+        *g = Guide {
+            revision,
+            ..Guide::default()
+        };
+    }
+    s.artifacts.active = Some(key.clone());
+    let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    let paths: Vec<_> = paths
+        .iter()
+        .filter(|p| {
+            image_path(p) && !s.artifacts.images.contains_key(p.as_str()) && seen.insert(p.as_str())
+        })
+        .take(24)
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    s.artifacts.loading = Some(tokio::spawn(async move {
+        for path in paths {
+            if let Some(image) = thumbnail(&api, &path).await {
+                let target = key.clone();
+                handle.update(move |s, _| {
+                    if s.artifacts.active.as_ref() == Some(&target)
+                        && s.artifacts
+                            .current()
+                            .is_some_and(|g| g.revision == revision)
+                    {
+                        s.artifacts.images.insert(path, image);
+                    }
+                });
+            }
+        }
+    }));
+}
+
+fn load_collage(s: &mut State, key: &str, paths: &[String]) {
+    let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
+        return;
+    };
+    if s.artifacts.collage.len() >= 4 || s.artifacts.collage.contains_key(key) {
+        return;
+    }
+    let paths: Vec<_> = paths.iter().filter(|p| image_path(p)).cloned().collect();
+    if paths.is_empty() {
+        return;
+    }
+    let target = key.to_owned();
+    let job = tokio::spawn(async move {
+        for path in paths {
+            if let Some(image) = thumbnail(&api, &path).await {
+                let target = target.clone();
+                handle.update(move |s, _| {
+                    if let Some(collage) = s.artifacts.collage.get_mut(&target) {
+                        collage.images.insert(path, image);
+                    }
+                });
+            }
+        }
+    });
+    s.artifacts.collage.insert(
+        key.to_owned(),
+        Collage {
+            images: HashMap::new(),
+            job,
+        },
+    );
+}
+
+fn product_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.domain().is_some_and(|host| {
+            host.contains('.') && !host.ends_with(".localhost") && !host.ends_with(".local")
+        })
+        && url.port().is_none()
+        && !raw.contains(['\\', '\n', '\r', '\t']))
+    .then_some(url)
+}
+
+fn product_link(raw: &str, icon_for: Option<usize>, t: Theme) -> Option<El> {
+    let url = product_url(raw)?;
+    let title = format!("View product at {}", url.domain()?);
+    let control = if let Some(i) = icon_for {
+        ghost_icon(format!("product-link-{i}"), &title, EXTERNAL, t).radius(14.0)
+    } else {
+        button("View product", t, true)
+            .key("product-link")
+            .label(&title)
+            .h(36.0)
+            .radius(9.0)
+            .gap(6.0)
+            .child(icon(EXTERNAL, t.on_primary))
+    };
+    Some(
+        control
+            .help(url.as_str().to_owned())
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let result = tx.open_url_redacted_then(url.as_str(), |s: &mut State, result, _| {
+                    if result.is_err() {
+                        s.error = Some("Couldn’t open this product link.".into());
+                    }
+                });
+                if result.is_err() {
+                    s.error = Some("Couldn’t open this product link.".into());
+                }
+            }),
+    )
+}
+
+fn file_actions(s: &State, path: &str, t: Theme) -> El {
+    let open = path.to_owned();
+    let reveal = path.to_owned();
+    let copy = path.to_owned();
+    let block_id = format!("artifact-path-{path}");
+    row()
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+        .child(
+            crate::theme::primary_icon("Open", "Open file", crate::theme::ICON_OPEN, t)
+                .disabled(s.busy)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        ComponentAction::OpenWorkspaceFile { path: open.clone() },
+                    )
+                }),
+        )
+        .child(
+            crate::theme::ghost_icon("Reveal", "Show in Finder", crate::theme::ICON_FOLDER, t)
+                .disabled(s.busy)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        ComponentAction::RevealInFinder {
+                            path: reveal.clone(),
+                        },
+                    )
+                }),
+        )
+        .child(
+            crate::theme::copy_icon(s.copied_block.as_ref() == Some(&block_id), "Copy path", t)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        ComponentAction::CopyText {
+                            block_id: block_id.clone(),
+                            text: copy.clone(),
+                        },
+                    )
+                }),
+        )
+}
+
+pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
+    if !s.snapshot.surfaces.iter().any(|raw| {
+        string(raw, "surface_id") == spec.surface_id
+            && string(raw, "title") == spec.title
+            && raw["revision"].as_u64().unwrap_or(1) == u64::from(spec.revision)
+    }) || spec.error.is_some()
+        || spec.approval_id.is_some()
+        || spec.progress.is_some_and(|p| p < 1.0)
+    {
+        return None;
+    }
+    if spec.status == LifecycleState::Completed
+        && let Some(table) = Table::parse(&spec.root)
+        && table.price.is_some()
+    {
+        return Some(shopping_preview(s, spec, &table, t));
+    }
+    let mut body = col().min_w(0.0).grow(1.0).gap(5.0);
+    let mut heading = row().w_full().gap(6.0).items_center().child(
+        label(&spec.title, ROW_TITLE, t.ink)
+            .min_w(0.0)
+            .grow(1.0)
+            .wrap_anywhere(),
+    );
+    if spec.status != LifecycleState::Completed {
+        heading = heading.child(badge(
+            spec.status.label(),
+            t.lifecycle_color(spec.status.as_str()),
+            t,
+        ));
+    }
+    body = body.child(heading);
+    let mut out = card(t)
+        .key(format!("surface-{}", spec.surface_id))
+        .padding(14.0)
+        .gap(10.0);
+    let mut paths = Vec::new();
+    if let UiNode::Artifact {
+        title,
+        path,
+        excerpt,
+        kind_label,
+        ..
+    } = &spec.root
+    {
+        if title != &spec.title {
+            body = body.child(label(title, LABEL, t.ink).wrap_anywhere());
+        }
+        if let Some(text) = excerpt {
+            body = body.child(label(text, META, t.secondary).wrap_anywhere().max_lines(3));
+        }
+        body = body.child(
+            label(
+                format!("{} · {path}", kind_label.as_deref().unwrap_or("File")),
+                META,
+                t.secondary,
+            )
+            .wrap_anywhere(),
+        );
+        paths.push(path.clone());
+    } else {
+        let table = Table::parse(&spec.root)?;
+        let kind = if table.price.is_some() {
+            "options"
+        } else {
+            "slides"
+        };
+        body = body.child(label(
+            format!("{} {kind}", table.rows.len()),
+            META,
+            t.secondary,
+        ));
+        let mut samples = row().w_full().gap(6.0);
+        for i in 0..table.rows.len().min(3) {
+            let mut tile = col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .radius(8.0)
+                .padding(10.0)
+                .gap(4.0)
+                .fill(t.fill)
+                .child(
+                    label(table.name(i), LABEL, t.ink)
+                        .wrap_anywhere()
+                        .max_lines(2),
+                );
+            if let Some(price) = table.price {
+                tile = tile.child(label(&table.rows[i][price], META, t.secondary).truncate_fade());
+            }
+            samples = samples.child(tile);
+        }
+        body = body.child(samples);
+        paths.extend((0..table.rows.len()).map(|i| table.image(i).to_owned()));
+    }
+    let id = spec.surface_id.clone();
+    let revision = spec.revision;
+    out = out.child(
+        action(&format!("View {}", spec.title), t)
+            .key(format!("artifact-preview-{id}"))
+            .help(format!("View {}", spec.title))
+            .w_full()
+            .gap(12.0)
+            .child(icon(ICON_FILE, t.secondary))
+            .child(body)
+            .child(icon(crate::theme::ICON_FORWARD, t.accent))
+            .on_press(move |s: &mut State| open(s, &id, revision, &paths)),
+    );
+    if let Some(summary) = &spec.summary {
+        out = out.child(paragraph(summary, t.secondary));
+    }
+    if let UiNode::Artifact { path, .. } = &spec.root {
+        out = out.child(file_actions(s, path, t));
+    }
+    Some(out)
+}
+
+fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> El {
+    let id = spec.surface_id.clone();
+    let revision = spec.revision;
+    let key = format!("{}:{id}:{revision}", s.session);
+    let reps = table.representatives();
+    let media = reps
+        .iter()
+        .map(|&i| table.image(i).to_owned())
+        .collect::<Vec<_>>();
+    let pixels = |path: &str| {
+        s.artifacts
+            .collage
+            .get(&key)
+            .and_then(|item| item.images.get(path))
+    };
+    let mut mosaic = row()
+        .key(format!("artifact-mosaic-{key}"))
+        .w_full()
+        .padding(4.0)
+        .gap(4.0)
+        .fill(artifact_color(t, "#F4F2EC", t.well));
+    let lead = photo(pixels(&media[0]), t).radius(0.0).clip_rounded(0.0);
+    if media.len() > 1 {
+        let rest = col()
+            .w(0.0)
+            .min_w(0.0)
+            .grow(1.0)
+            .gap(4.0)
+            .children(media[1..].iter().map(|path| {
+                photo(pixels(path), t)
+                    .h(0.0)
+                    .grow(1.0)
+                    .aspect_ratio(0.0)
+                    .radius(0.0)
+                    .clip_rounded(0.0)
+            }));
+        mosaic = mosaic
+            .child(col().w(0.0).min_w(0.0).grow(1.35).child(lead))
+            .child(rest);
+    } else {
+        mosaic = mosaic.child(lead);
+    }
+    let paths = (0..table.rows.len())
+        .flat_map(|i| {
+            [
+                table.image(i),
+                table.field(i, table.column(&["Detail image"])),
+                table.field(i, table.column(&["Alternate image"])),
+            ]
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    card(t)
+        .key(format!("surface-{id}"))
+        .max_w(472.0)
+        .radius(14.0)
+        .clip_rounded(14.0)
+        .child(
+            action(&format!("View {}", spec.title), t)
+                .key(format!("artifact-preview-{id}"))
+                .w_full()
+                .on_press(move |s: &mut State| open(s, &id, revision, &paths))
+                .child(
+                    col()
+                        .w_full()
+                        .child(mosaic.on_mount(move |s: &mut State, tx: &mut Tx| {
+                            load_collage(s, &key, &media);
+                            tx.live_only();
+                        }))
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(12.0)
+                                .px(16.0)
+                                .py(14.0)
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            label(&spec.title, PRODUCT_TITLE, t.ink)
+                                                .truncate_fade(),
+                                        )
+                                        .child(label(
+                                            format!(
+                                                "{} option{}",
+                                                table.rows.len(),
+                                                if table.rows.len() == 1 { "" } else { "s" }
+                                            ),
+                                            LABEL,
+                                            t.secondary,
+                                        )),
+                                )
+                                .child(
+                                    el().size(32.0, 32.0)
+                                        .shrink_by(0.0)
+                                        .center()
+                                        .radius(16.0)
+                                        .fill(artifact_color(t, "#F5F3ED", t.well))
+                                        .child(icon(EXPAND, t.secondary)),
+                                ),
+                        ),
+                ),
+        )
+}
+
+fn follow_up(subject: &str, t: Theme) -> El {
+    let prompt = format!("About {subject}: ");
+    inline("Ask Bud", t)
+        .key("artifact-ask")
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.artifacts.close();
+            dispatch(
+                s,
+                tx,
+                ComponentAction::AddToDraft {
+                    prompt: prompt.clone(),
+                },
+            );
+        })
+}
+
+fn change(f: impl Fn(&mut Guide) + 'static) -> impl Fn(&mut State) {
+    move |s| {
+        if let Some(g) = s.artifacts.current() {
+            f(g)
+        }
+    }
+}
+
+fn detail_button(table: &Table, i: usize, t: Theme) -> El {
+    action(table.name(i), t)
+        .key(format!("product-{i}"))
+        .fill(Color::TRANSPARENT)
+        .hover_fill(Color::TRANSPARENT)
+        .w_full()
+        .on_press(change(move |g| g.detail = Some(i)))
+}
+
+fn save_button(s: &State, table: &Table, i: usize, t: Theme) -> El {
+    let key = table.bookmark(
+        &s.session,
+        s.artifacts.active.as_deref().unwrap_or_default(),
+        i,
+    );
+    let saved = s.artifacts.saved.contains(&key);
+    let title = if saved { "Unsave" } else { "Save" };
+    ghost_icon(
+        format!("save-{i}"),
+        format!("{title} {}", table.name(i)),
+        if saved { CHECK } else { BOOKMARK },
+        t,
+    )
+    .radius(14.0)
+    .on_press(move |s: &mut State| {
+        if saved {
+            s.artifacts.saved.remove(&key);
+        } else {
+            s.artifacts.saved.insert(key.clone());
+        }
+        if !s.try_save_ui_state() {
+            if saved {
+                s.artifacts.saved.insert(key.clone());
+            } else {
+                s.artifacts.saved.remove(&key);
+            }
+            s.error = Some("Couldn’t save your bookmarks. Try again.".into());
+        }
+    })
+}
+
+fn toggle_button(g: &Guide, table: &Table, i: usize, t: Theme) -> El {
+    let selected = g.selected.contains(&i);
+    let replacing = g.replacing.is_some();
+    let title = match (selected, replacing) {
+        (true, _) => "Selected",
+        (false, true) => "Use instead",
+        _ => "Compare",
+    };
+    let mut control = ghost_icon(
+        format!("select-{i}"),
+        format!("{title} {}", table.name(i)),
+        if selected { CHECK } else { COMPARE },
+        t,
+    )
+    .radius(14.0)
+    .disabled(if replacing {
+        selected
+    } else {
+        !selected && g.selected.len() >= SHORTLIST
+    })
+    .on_press(change(move |g| g.toggle(i)));
+    if selected {
+        control = control.fill(t.selected);
+    }
+    control
+}
+
+fn picture(s: &State, path: &str, height: f32) -> Option<El> {
+    Some(
+        el().w_full()
+            .h(height)
+            .radius(10.0)
+            .pixels_fit(s.artifacts.images.get(path)?, SurfaceFit::Fit),
+    )
+}
+
+fn artifact_color(t: Theme, light: &str, dark: Color) -> Color {
+    if t.dark {
+        dark
+    } else {
+        rune::color::hex(light).expect("Stitch color token")
+    }
+}
+
+fn photo(pixels: Option<&Pixels>, t: Theme) -> El {
+    let base = el()
+        .w_full()
+        .aspect_ratio(4.0 / 3.0)
+        .center()
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(artifact_color(t, "#EFECE5", t.well));
+    if let Some(pixels) = pixels {
+        base.pixels_fit(pixels, SurfaceFit::Fill)
+    } else {
+        base.child(icon(ICON_IMAGE, t.muted))
+    }
+}
+
+fn product_photo(s: &State, table: &Table, i: usize, t: Theme) -> El {
+    photo(s.artifacts.images.get(table.image(i)), t).key(format!("product-image-{i}"))
+}
+
+fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
+    let mut tabs = row()
+        .flex_wrap()
+        .items_center()
+        .gap(4.0)
+        .padding(4.0)
+        .radius(20.0)
+        .fill(artifact_color(t, "#ECEAE3", t.well));
+    let comparison = g.comparing && g.replacing.is_none() && g.detail.is_none();
+    let segment = |title: &str, selected| {
+        action(title, t)
+            .h(32.0)
+            .px(14.0)
+            .radius(16.0)
+            .center()
+            .fill(if selected { t.card } else { Color::TRANSPARENT })
+            .child(label(title, LABEL, if selected { t.ink } else { t.secondary }).truncate_fade())
+    };
+    for (n, category) in table.categories().into_iter().enumerate() {
+        let active = !comparison && g.category.as_deref() == category;
+        let value = category.map(str::to_owned);
+        tabs = tabs.child(
+            segment(category.unwrap_or("All"), active)
+                .key(format!("category-{n}"))
+                .on_press(change(move |g| {
+                    g.category = value.clone();
+                    g.extra = 0;
+                    g.comparing = false;
+                    g.detail = None;
+                })),
+        );
+    }
+    if table.rows.len() > 1 && g.replacing.is_none() {
+        let fallback = table.representatives();
+        tabs = tabs.child(
+            segment("Compare", comparison)
+                .key("compare-products")
+                .on_press(change(move |g| {
+                    if g.selected.len() < 2 {
+                        g.selected = fallback.clone();
+                    }
+                    g.detail = None;
+                    g.comparing = true;
+                })),
+        );
+    }
+    row().w_full().child(tabs)
+}
+
+fn product_heading(table: &Table, i: usize, t: Theme) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .justify_between()
+        .child(
+            label(table.name(i), PRODUCT_TITLE, t.ink)
+                .grow(1.0)
+                .w(0.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(
+            label(
+                table.field(i, table.price),
+                PRODUCT_TITLE.features("tnum"),
+                t.ink,
+            )
+            .shrink_by(0.0),
+        )
+}
+
+fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
+    let mut grid = col().w_full().gap(32.0);
+    let mut tiles = Vec::new();
+    let indices: Vec<_> = (0..table.rows.len())
+        .filter(|&i| {
+            g.category
+                .as_deref()
+                .is_none_or(|category| table.field(i, table.category) == category)
+        })
+        .collect();
+    let visible = PAGE_SIZE + g.extra;
+    let pick = table.column(&["Pick", "Recommendation"]);
+    let has_pick = indices
+        .iter()
+        .take(visible)
+        .any(|&i| !table.field(i, pick).is_empty());
+    for &i in indices.iter().take(visible) {
+        let mut info = col().w_full().gap(4.0);
+        if has_pick {
+            let text = table.field(i, pick);
+            info = info.child(label(text, MICRO, t.primary).min_h(16.0).wrap_anywhere());
+        }
+        info = info.child(product_heading(table, i, t));
+        let details = if table
+            .column(&["Description", "Retailer", "Store"])
+            .is_some()
+        {
+            [
+                table.column(&["Description"]),
+                table.column(&["Retailer", "Store"]),
+            ]
+        } else {
+            let mut attributes = table.comparable_attributes();
+            [attributes.next(), attributes.next()]
+        };
+        for (idx, field) in details.into_iter().enumerate() {
+            let text = table.field(i, field);
+            if !text.is_empty() {
+                let size = if idx == 0 {
+                    TextStyle::new(13.5, 400.0).lh(19.0)
+                } else {
+                    META
+                };
+                info = info.child(label(text, size, t.secondary).wrap_anywhere().max_lines(3));
+            }
+        }
+        let mut controls = row().w_full().flex_wrap().items_center().gap(4.0);
+        if g.replacing.is_none() {
+            controls = controls.child(save_button(s, table, i, t));
+            if let Some(link) = product_link(table.field(i, table.url), Some(i), t) {
+                controls = controls.child(link);
+            }
+        }
+        if table.rows.len() > 1 {
+            controls = controls.child(toggle_button(g, table, i, t));
+        }
+        tiles.push(
+            col()
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(4.0)
+                .child(
+                    detail_button(table, i, t).child(
+                        col()
+                            .w_full()
+                            .gap(12.0)
+                            .child(product_photo(s, table, i, t))
+                            .child(info),
+                    ),
+                )
+                .child(controls),
+        );
+    }
+    let mut tiles = tiles.into_iter().peekable();
+    while tiles.peek().is_some() {
+        let mut lane = row().w_full().gap(24.0).items_start();
+        let mut count = 0;
+        for tile in tiles.by_ref().take(3) {
+            lane = lane.child(tile);
+            count += 1;
+        }
+        for _ in count..3 {
+            lane = lane.child(col().w(0.0).grow(1.0));
+        }
+        grid = grid.child(lane);
+    }
+    let mut out = col().w_full().gap(28.0);
+    if let Some(slot) = g.replacing {
+        let i = g.selected[slot];
+        out = out.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    label(format!("Replace {}", table.name(i)), LABEL, t.ink)
+                        .grow(1.0)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    ghost_icon(
+                        format!("remove-{i}"),
+                        format!("Remove {}", table.name(i)),
+                        ICON_CLOSE,
+                        t,
+                    )
+                    .on_press(change(move |g| {
+                        g.replacing = None;
+                        g.toggle(i);
+                    })),
+                )
+                .child(inline("Cancel", t).on_press(change(|g| g.replacing = None))),
+        );
+    }
+    out = out.child(grid);
+    if indices.len() > visible {
+        out = out.child(
+            row().w_full().justify_center().child(
+                inline(
+                    &format!("Show {} more", (indices.len() - visible).min(PAGE_SIZE)),
+                    t,
+                )
+                .key("show-more")
+                .h(36.0)
+                .px(16.0)
+                .radius(18.0)
+                .fill(artifact_color(t, "#ECEAE3", t.well))
+                .on_press(change(|g| g.extra += PAGE_SIZE)),
+            ),
+        );
+    }
+    out
+}
+
+fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
+    let lanes = || row().w_full().gap(24.0).items_start();
+    let lane = || col().w(0.0).min_w(0.0).grow(1.0);
+    let label_lane = || el().w(156.0).min_w(96.0).shrink();
+    let mut heads = lanes().items_end().pb(24.0).child(label_lane());
+    for (slot, &i) in g.selected.iter().enumerate() {
+        let can_replace = g.selected.len() < table.rows.len();
+        let control = ghost_icon(
+            if can_replace {
+                format!("replace-{i}")
+            } else {
+                format!("remove-{i}")
+            },
+            if can_replace {
+                format!("Remove or replace {}", table.name(i))
+            } else {
+                format!("Remove {}", table.name(i))
+            },
+            ICON_CLOSE,
+            t,
+        )
+        .pin(None, Some(10.0), Some(10.0), None)
+        .radius(14.0)
+        .fill(t.card.alpha(0.9))
+        .on_press(change(move |g| {
+            if can_replace {
+                g.category = None;
+                g.extra = 0;
+                g.replacing = Some(slot);
+            } else {
+                g.toggle(i);
+            }
+        }));
+        heads = heads.child(
+            lane()
+                .gap(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .child(detail_button(table, i, t).child(product_photo(s, table, i, t)))
+                        .child(control),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(
+                            label(table.name(i), TextStyle::new(16.0, 500.0).lh(22.0), t.ink)
+                                .wrap_anywhere(),
+                        )
+                        .child(label(table.field(i, table.price), PRICE, t.ink)),
+                ),
+        );
+    }
+    let mut out = col().w_full().child(heads);
+    for c in table.comparable_attributes() {
+        if g.selected
+            .iter()
+            .all(|&i| table.field(i, Some(c)).is_empty())
+        {
+            continue;
+        }
+        out = out.child(
+            lanes()
+                .py(14.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], artifact_color(t, "#ECECE8", t.rule))
+                .child(
+                    label_lane()
+                        .child(label(&table.columns[c], LABEL, t.secondary).wrap_anywhere()),
+                )
+                .children(g.selected.iter().map(|&i| {
+                    lane().child(
+                        paragraph(table.field(i, Some(c)), t.ink)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    )
+                })),
+        );
+    }
+    if let Some(caption) = table.caption {
+        out = out.child(
+            col()
+                .w_full()
+                .max_w(720.0)
+                .mt(28.0)
+                .px(20.0)
+                .py(16.0)
+                .radius(12.0)
+                .fill(artifact_color(t, "#FAF8F4", t.well))
+                .child(
+                    label(caption, GUIDE_BODY, t.ink)
+                        .wrap_anywhere()
+                        .selectable(true),
+                ),
+        );
+    }
+    out
+}
+
+fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
+    let retailer = table.field(i, table.column(&["Retailer", "Store"]));
+    let mut price =
+        row()
+            .gap(7.0)
+            .items_center()
+            .child(label(table.field(i, table.price), PRICE, t.ink));
+    if !retailer.is_empty() {
+        price = price.child(label(format!("· {retailer}"), META, t.secondary).wrap_anywhere());
+    }
+    let info = col().w(320.0).min_w(0.0).grow(1.0).gap(20.0).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(
+                        label(table.name(i), TextStyle::new(22.0, 500.0).lh(28.0), t.ink)
+                            .wrap_anywhere(),
+                    )
+                    .child(price),
+            )
+            .child(
+                ghost_icon("artifact-back", "Close detail", ICON_CLOSE, t)
+                    .radius(14.0)
+                    .on_press(change(|g| {
+                        g.detail = None;
+                    })),
+            ),
+    );
+    let mut description = col().w_full().gap(8.0);
+    let long = table.field(i, table.column(&["Detail"]));
+    if !long.is_empty() {
+        description = description.child(paragraph(long, t.secondary).selectable(true));
+    } else {
+        let text = table.field(i, table.column(&["Description"]));
+        if !text.is_empty() {
+            description = description.child(paragraph(text, t.secondary).selectable(true));
+        }
+    }
+    for c in table.comparable_attributes() {
+        let value = table.field(i, Some(c));
+        if !value.is_empty() {
+            description = description.child(paragraph(value, t.secondary).selectable(true));
+        }
+    }
+    let mut tools = row().w_full().flex_wrap().items_center().gap(8.0);
+    if let Some(link) = product_link(table.field(i, table.url), None, t) {
+        tools = tools.child(link);
+    }
+    tools = tools.child(
+        save_button(s, table, i, t)
+            .size(36.0, 36.0)
+            .radius(9.0)
+            .fill(t.well),
+    );
+    let tools = tools.child(follow_up(table.name(i), t));
+    let panel_photo = |path: &str| {
+        photo(s.artifacts.images.get(path), t)
+            .h(0.0)
+            .grow(1.0)
+            .aspect_ratio(0.0)
+            .radius(6.0)
+            .clip_rounded(6.0)
+    };
+    let media = row()
+        .w(0.0)
+        .min_w(0.0)
+        .grow(1.2)
+        .h(208.0)
+        .gap(5.0)
+        .child(
+            col()
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.4)
+                .child(panel_photo(table.image(i))),
+        )
+        .child(
+            col()
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .gap(5.0)
+                .child(panel_photo(table.field(i, table.column(&["Detail image"]))))
+                .child(panel_photo(
+                    table.field(i, table.column(&["Alternate image"])),
+                )),
+        );
+    let panel = row()
+        .key("artifact-product-detail")
+        .w_full()
+        .gap(24.0)
+        .items_center()
+        .padding(20.0)
+        .radius(16.0)
+        .fill(t.card)
+        .shadow(8.0, 28.0, t.elevation.card_shadow)
+        .child(media)
+        .child(info.child(description).child(tools));
+
+    let more = row().w_full().gap(28.0).items_start().children(
+        (0..table.rows.len())
+            .filter(|&j| {
+                j != i
+                    && g.category
+                        .as_deref()
+                        .is_none_or(|category| table.field(j, table.category) == category)
+            })
+            .take(3)
+            .map(|j| {
+                col().w(0.0).grow(1.0).min_w(0.0).child(
+                    detail_button(table, j, t).child(
+                        col()
+                            .w_full()
+                            .gap(10.0)
+                            .child(product_photo(s, table, j, t))
+                            .child(product_heading(table, j, t)),
+                    ),
+                )
+            }),
+    );
+    col().w_full().gap(28.0).child(panel).child(more)
+}
+
+fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
+    let mut out = card(t).padding(20.0).gap(12.0);
+    if let Some(image) = picture(s, table.image(i), 240.0) {
+        out = out.child(image);
+    }
+    out = out.child(label(table.name(i), TITLE, t.ink).wrap_anywhere());
+    if table.price.is_some() {
+        out = out.child(label(table.field(i, table.price), ROW_TITLE, t.accent).wrap_anywhere());
+    }
+    for c in table.attributes() {
+        if !table.rows[i][c].trim().is_empty() {
+            out = out.child(
+                col()
+                    .w_full()
+                    .gap(3.0)
+                    .child(label(&table.columns[c], META, t.secondary).wrap_anywhere())
+                    .child(paragraph(&table.rows[i][c], t.ink).selectable(true)),
+            );
+        }
+    }
+    let mut tools = row().w_full().flex_wrap().items_center().gap(6.0);
+    if table.price.is_some() {
+        if let Some(link) = product_link(table.field(i, table.url), None, t) {
+            tools = tools.child(link);
+        }
+        tools = tools.child(save_button(s, table, i, t));
+        if table.rows.len() > 1 {
+            tools = tools.child(toggle_button(g, table, i, t));
+        }
+    } else {
+        tools = tools
+            .child(
+                ghost_icon("Previous", "Previous slide", crate::theme::ICON_BACK, t)
+                    .disabled(i == 0)
+                    .on_press(change(|g| g.slide = g.slide.saturating_sub(1))),
+            )
+            .child(label(
+                format!("{} / {}", i + 1, table.rows.len()),
+                META,
+                t.secondary,
+            ))
+            .child(
+                ghost_icon("Next", "Next slide", crate::theme::ICON_FORWARD, t)
+                    .disabled(i + 1 == table.rows.len())
+                    .on_press(change(|g| g.slide += 1)),
+            );
+    }
+    out.child(tools.child(space()).child(follow_up(table.name(i), t)))
+}
+
+pub fn view(s: &State, t: Theme) -> Option<El> {
+    let key = s.artifacts.active.as_ref()?;
+    let id = key.strip_prefix(&format!("{}:", s.session))?;
+    let g = s.artifacts.guides.get(key)?;
+    let spec = s
+        .snapshot
+        .surfaces
+        .iter()
+        .find(|raw| string(raw, "surface_id") == id)
+        .and_then(validate_surface);
+    let top = row()
+        .w_full()
+        .h(48.0)
+        .px(20.0)
+        .gap(8.0)
+        .items_center()
+        .shrink_by(0.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], artifact_color(t, "#ECECE8", t.rule))
+        .child(ghost_icon("artifact-close", "Close artifact", ICON_CLOSE, t).on_press(leave))
+        .child(
+            row().grow(1.0).min_w(0.0).justify_center().child(
+                label(
+                    spec.as_ref().map_or("", |spec| spec.title.as_str()),
+                    LABEL,
+                    t.secondary,
+                )
+                .min_w(0.0)
+                .truncate_fade(),
+            ),
+        )
+        .child(el().w(28.0));
+    let shell = col()
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .items_center()
+        .child(top);
+    let Some(spec) = spec.filter(|spec| spec.revision == g.revision) else {
+        return Some(shell.child(paragraph(
+            "This result changed. Reopen it from the conversation.",
+            t.secondary,
+        )));
+    };
+    let mut heading = col()
+        .w_full()
+        .max_w(640.0)
+        .gap(8.0)
+        .child(label(&spec.title, GUIDE_TITLE, t.ink).wrap_anywhere());
+    if let Some(summary) = spec.summary.as_deref() {
+        heading = heading.child(label(summary, GUIDE_BODY, t.secondary).wrap_anywhere());
+    }
+    let mut page = col()
+        .w_full()
+        .max_w(1060.0)
+        .px(32.0)
+        .pt(28.0)
+        .pb(48.0)
+        .gap(28.0);
+    let show_composer;
+    if let UiNode::Artifact {
+        title,
+        path,
+        kind_label,
+        excerpt,
+        language,
+    } = &spec.root
+    {
+        let mut file = card(t)
+            .padding(20.0)
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(icon(ICON_FILE, t.secondary))
+                    .child(
+                        label(title, ROW_TITLE, t.ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere(),
+                    )
+                    .child(badge(
+                        kind_label.as_deref().unwrap_or("File"),
+                        t.secondary,
+                        t,
+                    )),
+            )
+            .child(
+                label(path, META, t.secondary)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        if let Some(image) = picture(s, path, 300.0) {
+            file = file.child(image);
+        }
+        if let Some(text) = excerpt {
+            let mut preview = label(text, BODY, t.prose)
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true);
+            if let Some(lang) = language {
+                preview = label(text, META.mono(), t.prose)
+                    .spans(chat::highlight(text, &lang.to_ascii_lowercase(), t))
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true);
+            }
+            file = file
+                .child(hairline(t))
+                .child(label("Excerpt", MICRO, t.secondary))
+                .child(preview);
+        }
+        show_composer = true;
+        page = page
+            .child(heading)
+            .child(file.child(file_actions(s, path, t)))
+            .child(follow_up(title, t));
+    } else {
+        let table = Table::parse(&spec.root)?;
+        if g.selected
+            .iter()
+            .chain(g.detail.iter())
+            .any(|&i| i >= table.rows.len())
+            || g.slide >= table.rows.len()
+        {
+            return Some(shell.child(paragraph(
+                "This result changed. Reopen it from the conversation.",
+                t.secondary,
+            )));
+        }
+        let shopping = table.price.is_some();
+        let comparing = g.comparing && g.replacing.is_none() && g.detail.is_none();
+        show_composer = !shopping || g.detail.is_some();
+        if !comparing && let Some(caption) = table.caption {
+            heading = heading.child(label(caption, GUIDE_BODY, t.secondary).wrap_anywhere());
+        }
+        if comparing && spec.summary.is_none() {
+            heading = heading.child(label(
+                format!("{} shortlisted options", g.selected.len()),
+                GUIDE_BODY,
+                t.secondary,
+            ));
+        }
+        let mut intro = col().w_full().gap(20.0).child(heading);
+        if shopping {
+            intro = intro.child(filter_tabs(g, &table, t));
+        }
+        page = page.child(intro).child(if !shopping {
+            detail(s, g, &table, g.slide, t)
+        } else if let Some(i) = g.detail {
+            product_detail(s, g, &table, i, t)
+        } else if comparing {
+            comparison(s, g, &table, t)
+        } else {
+            grid(s, g, &table, t)
+        });
+    }
+    let scroll_key = format!(
+        "artifact-body-{id}-{:?}-{}-{:?}-{}",
+        g.detail, g.comparing, g.replacing, g.slide
+    );
+    let mut shell = shell.child(
+        col()
+            .key(scroll_key)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .items_center()
+            .scroll(ScrollSpec::default())
+            .child(page),
+    );
+    if show_composer {
+        shell = shell.child(col().w_full().max_w(660.0).child(chat::composer(s, t)));
+    }
+    Some(shell)
+}
+
+pub fn preview_gallery(s: &mut State) {
+    crate::home::preview(s);
+    s.snapshot.pending_approvals.clear();
+    s.page = Page::Chat;
+    s.snapshot.surfaces.push(serde_json::json!({
+        "surface_id":"guide","title":"Daypacks under $100","status":"completed","surface":"chat",
+        "root":{"kind":"table","columns":["Product","Price","Category","Capacity","Weight"],
+            "rows":[["Summit","$89","Trail","18 L","440 g"],["Ridge","$75","Trail","20 L","520 g"],
+            ["Alder","$65","City","14 L","410 g"],["Grove","$85","City","16 L","470 g"]]}
+    }));
+    open(s, "guide", 1, &[]);
+}
+
+const STITCH_GUIDE: &str = "earrings";
+
+pub fn preview_artifact(s: &mut State) {
+    stitch_guide(s, false);
+}
+
+pub fn preview_shopping_guide(s: &mut State) {
+    preview_artifact(s);
+    open(s, STITCH_GUIDE, 1, &[]);
+}
+
+pub fn preview_product_comparison(s: &mut State) {
+    stitch_guide(s, true);
+    open(s, STITCH_GUIDE, 1, &[]);
+    let guide = s.artifacts.current().unwrap();
+    guide.selected = vec![0, 1, 2];
+    guide.comparing = true;
+}
+
+pub fn preview_artifact_follow_up(s: &mut State) {
+    preview_shopping_guide(s);
+    s.artifacts.current().unwrap().detail = Some(2);
+}
+
+fn stitch_guide(s: &mut State, comparing: bool) {
+    use serde_json::json;
+
+    crate::home::preview(s);
+    s.artifacts.close();
+    s.page = Page::Chat;
+    s.snapshot.pending_approvals.clear();
+    s.snapshot.pending_setup.clear();
+    s.snapshot.transcript = serde_json::from_value(json!([
+        {"role":"user", "seq":1, "text":"Find me some nice earrings under $25 that don’t require a piercing. Something understated that I could wear every day."},
+        {"role":"assistant", "seq":3, "text":"I found a few understated options. I’d start with the matte black magnetic studs."}
+    ])).unwrap();
+    s.activities = vec![crate::state::Activity {
+        seq: 2,
+        id: "compare-earrings".into(),
+        title: "Compared 12 options".into(),
+        args: json!({}),
+        result: Some(("ok".into(), String::new())),
+    }];
+    s.docs.insert(
+        "sessions",
+        json!({"conversations": [
+            {"session_id":s.session, "title":"Everyday earrings"},
+            {"session_id":"northwind", "title":"Northwind handoff"},
+            {"session_id":"brief", "title":"Weekly project brief"}
+        ]}),
+    );
+    let root = if comparing {
+        json!({
+            "kind":"table",
+            "columns":["Product","Price","Category","Attachment method","Material","Sold as","Fit","Best suited for"],
+            "caption":"For everyday wear, I’d go with the magnetic studs. The hoops are a better option if magnets feel uncomfortable.",
+            "rows":[
+                ["Matte black magnetic studs","$18","Magnetic studs","Neodymium magnetic backing","Matte black stainless steel","Pair","Flush to lobe · light magnetic hold","Understated daily wear"],
+                ["Silver clip-on hoops","$22","Clip-ons","Silicone-cushioned spring clasp","Brushed silver-plated brass","Pair","Close 10mm huggie · cushioned clasp","Classic small hoop look"],
+                ["Double-band ear cuff","$16","Ear cuffs","Slide-on tension","316L stainless steel","Single cuff","Mid-helix · zero lobe pressure","Mid-ear layering"]
+            ]
+        })
+    } else {
+        json!({
+            "kind":"table",
+            "columns":["Product","Price","Category","Description","Retailer","Pick","Detail","Fit"],
+            "rows":[
+                ["Matte black magnetic studs","$18","Magnetic studs","Light neodymium hold; disappears cleanly against dark hair.","Ana Luisa","Best everyday pick","",""],
+                ["Brushed silver magnetic studs","$19","Magnetic studs","Soft satin finish that catches daylight without harsh glare.","Pavoi","","",""],
+                ["Silver clip-on hoops","$22","Clip-ons","Silicone-cushioned spring clasp in a close 10mm huggie profile.","Madewell","","Brushed silver-plated brass in a 10mm huggie silhouette. Sits close to the earlobe like a standard pierced hoop.","Cushioned with a soft silicone pad behind the spring clasp to distribute pressure evenly."],
+                ["Small black clip-on hoops","$21","Clip-ons","10mm huggie silhouette with wide tension pad for thicker lobes.","COS","","",""],
+                ["Double-band ear cuff","$16","Ear cuffs","Slides onto mid-helix with no lobe pressure point.","Mejuri","","",""],
+                ["Understated gold ear cuff","$24","Ear cuffs","Warm brushed brass; sits low for solo wear or stacking.","Quince","","",""]
+            ]
+        })
+    };
+    s.snapshot.surfaces = vec![json!({
+        "surface_id":STITCH_GUIDE,
+        "title":"Earrings without piercings",
+        "summary": if comparing {
+            "Three shortlisted options compared side by side on fit, materials, and attachment."
+        } else {
+            "Twelve understated options under $25—grouped by how they stay on. Prices checked Dec 14."
+        },
+        "status":"completed", "surface":"chat", "root":root
+    })];
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, TextEdit};
+    use serde_json::{Value, json};
+
+    fn fixture(root: Value) -> State {
+        let mut state = State::default();
+        state.session = "offline".into();
+        state.page = Page::Chat;
+        state.draft = TextEdit::new("Keep my notes");
+        state.snapshot.surfaces.push(json!({
+            "surface_id":"guide","title":"Weekend","status":"completed","surface":"chat","root":root
+        }));
+        state
+    }
+
+    fn products() -> State {
+        fixture(
+            json!({"kind":"table","columns":["Product","Price","Category","Material","URL"],
+            "rows":[["Studs","$19","Magnetic","Silver","https://example.com/studs"],
+                    ["Hoops","$18","Clip","Brass",""],
+                    ["Cuff","$16","Cuff","Steel",""],
+                    ["Small hoops","$20","Clip","Gold",""],
+                    ["Rings","$21","Cuff","Silver",""],
+                    ["Drop","$24","Clip","Gold",""],
+                    ["Mini","$17","Magnetic","Silver",""]]}),
+        )
+    }
+
+    #[test]
+    fn shortlist_survives_detail_follow_up_and_reopening() {
+        let mut rt = crate::app()
+            .init(products)
+            .headless_runtime((1200.0, 980.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("artifact-preview-guide");
+        assert!(rt.find("product-6").is_none());
+        rt.click("show-more");
+        assert!(rt.find("product-6").is_some());
+        rt.click("category-2");
+        assert!(rt.find("product-0").is_none());
+        rt.click("category-0");
+        rt.click("select-0");
+        rt.click("select-1");
+        rt.click("select-2");
+        rt.click("compare-products");
+        rt.click("replace-1");
+        rt.click("select-3");
+        assert_eq!(rt.state.artifacts.current().unwrap().selected, [0, 3, 2]);
+        rt.click("replace-2");
+        rt.click("remove-2");
+        rt.click("product-0");
+        assert!(rt.find("product-link").is_some());
+        rt.click("artifact-back");
+        assert!(rt.find("replace-3").is_some());
+        rt.click("product-3");
+        rt.click("artifact-ask");
+        assert_eq!(rt.state.draft.text, "Keep my notes\nAbout Small hoops:");
+        assert!(!rt.state.sending);
+        rt.click("artifact-preview-guide");
+        assert_eq!(rt.state.artifacts.current().unwrap().selected, [0, 3]);
+        rt.click("artifact-close");
+        assert!(rt.find("transcript").is_some());
+    }
+
+    #[test]
+    fn bookmarks_require_persistence_and_do_not_store_product_data() {
+        let mut rt = crate::app().init(products).headless_runtime(
+            (850.0, 720.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("artifact-preview-guide");
+        rt.click("save-0");
+        assert!(rt.state.error.is_some());
+        assert!(rt.state.artifacts.saved.is_empty());
+        let path =
+            std::env::temp_dir().join(format!("bud-bookmarks-{}.json", uuid::Uuid::new_v4()));
+        rt.state.load_ui_state(path.clone());
+        rt.state.error = None;
+        rt.invalidate();
+        rt.frame(0.1);
+        rt.click("save-0");
+        let mut restored = State::default();
+        restored.load_ui_state(path.clone());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!raw.contains("Studs") && !raw.contains("example.com"));
+        assert_eq!(restored.artifacts.saved.len(), 1);
+        assert_eq!(restored.artifacts.saved, rt.state.artifacts.saved);
+    }
+
+    #[test]
+    fn slide_navigation_stays_in_the_current_revision() {
+        let state = fixture(
+            json!({"kind":"table","columns":["Slide","Content"],"rows":[["Overview","One"],["Details","Two"]]}),
+        );
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((720.0, 530.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("artifact-preview-guide");
+        let tree = rt.accessibility_tree();
+        for title in ["Previous slide", "Next slide"] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(title))
+            );
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|element| element.help.as_deref() == Some(title))
+            );
+        }
+        rt.click("Previous");
+        assert_eq!(rt.state.artifacts.current().unwrap().slide, 0);
+        rt.click("Next");
+        assert_eq!(rt.state.artifacts.current().unwrap().slide, 1);
+        rt.click("Previous");
+        assert_eq!(rt.state.artifacts.current().unwrap().slide, 0);
+        rt.state.snapshot.surfaces[0]["revision"] = json!(2);
+        rt.invalidate();
+        rt.frame(0.2);
+        assert!(rt.find("Next").is_none());
+        rt.click("artifact-close");
+        rt.click("artifact-preview-guide");
+        assert!(rt.find("Next").is_some());
+    }
+
+    #[test]
+    fn file_preview_has_workspace_actions_and_an_editable_follow_up() {
+        let state = fixture(
+            json!({"kind":"artifact","title":"Trip notes","path":"notes/itinerary.md","excerpt":"Plan for Saturday"}),
+        );
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((720.0, 600.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("artifact-preview-guide");
+        for action in ["Open", "Reveal", "Copy path"] {
+            assert!(rt.find(action).is_some());
+        }
+        rt.click("artifact-ask");
+        assert_eq!(rt.state.draft.text, "Keep my notes\nAbout Trip notes:");
+    }
+
+    #[test]
+    fn unsafe_links_and_non_workspace_images_do_not_get_actions() {
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://user:pass@example.com",
+            "https://127.0.0.1",
+            "http://example.com",
+            "https://bud.local",
+        ] {
+            assert!(product_url(url).is_none());
+        }
+        assert!(product_url("https://example.com/item").is_some());
+        for path in [
+            "../private.png",
+            "https://example.com/image.png",
+            "/tmp/photo.jpg",
+            "notes.svg",
+            ".env",
+        ] {
+            assert!(!image_path(path));
+        }
+        assert!(image_path("photos/item.jpg"));
+        let ordinary =
+            fixture(json!({"kind":"table","columns":["Month","Price"],"rows":[["April","$10"]]}));
+        let spec = validate_surface(&ordinary.snapshot.surfaces[0]).unwrap();
+        assert!(Table::parse(&spec.root).is_none());
+    }
+}
