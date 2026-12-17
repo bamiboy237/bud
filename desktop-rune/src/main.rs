@@ -129,11 +129,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
     let theme = Theme::new(appearance, cx.system_dark());
     let account_setup = s.needs_onboarding || s.onboarding_open;
-    let aether_sheet =
-        account_setup && !theme.dark && !matches!(string(appearance, "theme"), "paper" | "stone");
+    let aether_sheet = s.needs_onboarding
+        && !theme.dark
+        && !matches!(string(appearance, "theme"), "paper" | "stone");
     let theme = if aether_sheet {
         theme.aether_sheet()
-    } else if account_setup {
+    } else if s.needs_onboarding {
         theme
     } else {
         theme.compact_workspace()
