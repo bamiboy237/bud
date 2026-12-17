@@ -1,7 +1,4 @@
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    time::Duration,
-};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use rune::{
     El, TextEdit, Tx, auto_grow, col, row, text_input,
@@ -267,7 +264,7 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
         .gap(4.0)
         .child(heading);
     if open {
-        out = out.child(
+        out = out.child(crate::review_motion::reveal(
             col()
                 .key("activity-details")
                 .role("list")
@@ -281,7 +278,8 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
                         .enumerate()
                         .map(|(i, source)| evidence_row(s, t, seq, i, source)),
                 ),
-        );
+            t,
+        ));
     }
     Some(out)
 }
@@ -341,15 +339,22 @@ fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El
         .gap(4.0)
         .child(chip);
     if open {
+        let mut popover = card(t)
+            .key(format!("evidence-popover-{seq}-{i}"))
+            .max_w(338.0)
+            .padding(8.0)
+            .gap(4.0)
+            .role("group")
+            .label("Source details");
         if let Some(excerpt) = excerpt {
-            block = block.child(
+            popover = popover.child(
                 label(excerpt, META, t.secondary)
                     .wrap_anywhere()
                     .selectable(true),
             );
         }
         if let Some(path) = path {
-            block = block.child(
+            popover = popover.child(
                 crate::theme::inline("Open original", t)
                     .key(format!("open-source-{seq}-{i}"))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -362,7 +367,7 @@ fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El
             );
         }
         if let Some(url) = url {
-            block = block.child(
+            popover = popover.child(
                 crate::theme::inline("Open original", t)
                     .key(format!("open-source-{seq}-{i}"))
                     .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -372,6 +377,7 @@ fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El
                     }),
             );
         }
+        block = block.child(crate::review_motion::reveal(popover, t));
     }
     block
 }
@@ -534,13 +540,16 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
             } else {
                 approval(s, item, t)
             };
-            queue = queue.child(
-                details
-                    .key(format!("review-{id}"))
-                    .border(0.0, t.rule)
-                    .radius(0.0)
-                    .fill(t.card),
-            );
+            queue = queue.child(crate::review_motion::reveal_without_exit(
+                col().key(format!("review-disclosure-{id}")).w_full().child(
+                    details
+                        .key(format!("review-{id}"))
+                        .border(0.0, t.rule)
+                        .radius(0.0)
+                        .fill(t.card),
+                ),
+                t,
+            ));
         }
     }
     queue
@@ -1073,10 +1082,13 @@ fn confirmed_action(
                 button(title, t, true)
                     .h(28.0)
                     .key(confirm)
+                    .press_on_return()
                     .disabled(!enabled)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
-                        s.flags.remove(&finish);
-                        approve_reviewed(s, tx, &session, &item, remember);
+                        if !tx.key_repeat() {
+                            s.flags.remove(&finish);
+                            approve_reviewed(s, tx, &session, &item, remember);
+                        }
                     }),
             )
             .child(button("Cancel", t, false).h(28.0).key(cancel_key).on_press(
@@ -1089,23 +1101,22 @@ fn confirmed_action(
     let arm = flag.clone();
     let arm_with_key = flag.clone();
     let cancel_with_key = cancel_key.clone();
-    button(hold_title, t, true)
-        .label(title)
-        .help(title)
-        .description("Hold the pointer to proceed, or press to show Confirm and Cancel.")
-        .key(key)
-        .h(28.0)
-        .disabled(!enabled)
+    let guard = crate::motion_hold::Guard::new(s, &key, &flag, &item);
+    crate::motion_hold::control(s, t, title, hold_title, &guard)
         .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
-            s.flags.remove(&flag);
-            approve_reviewed(s, tx, &session, &item, remember);
+            if crate::motion_hold::complete(s, &guard) {
+                s.flags.remove(&flag);
+                approve_reviewed(s, tx, &session, &item, remember);
+            }
         })
-        .long_press_delay(Duration::from_millis(600))
+        .long_press_delay(crate::motion_hold::DURATION)
         .on_key(move |s: &mut State, key, tx: &mut Tx| {
             if key.key == rune::Key::Enter
                 || matches!(&key.key, rune::Key::Text(text) if text == " ")
             {
                 if !s.busy && enabled && !tx.key_repeat() {
+                    s.approval_hold.clear();
+                    tx.cancel_pointer();
                     s.flags.insert(arm_with_key.clone());
                     tx.focus(&cancel_with_key, true);
                 }
@@ -1115,6 +1126,7 @@ fn confirmed_action(
             }
         })
         .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.approval_hold.clear();
             s.flags.insert(arm.clone());
             tx.focus(&cancel_key, true);
         })

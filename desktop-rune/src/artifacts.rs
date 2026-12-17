@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use crate::{
     actions::{ComponentAction, dispatch},
     api::Api,
-    chat,
+    chat, review_motion,
     schema::{LifecycleState, SurfaceSpec, UiNode, safe_rel_path, validate_surface},
     state::{Page, State, string},
     theme::{
@@ -602,7 +602,10 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             .child(icon(ICON_FILE, t.secondary))
             .child(body)
             .child(icon(crate::theme::ICON_FORWARD, t.accent))
-            .on_press(move |s: &mut State| open(s, &id, revision, &paths)),
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                tx.animated();
+                open(s, &id, revision, &paths);
+            }),
     );
     if let Some(summary) = &spec.summary {
         out = out.child(paragraph(summary, t.secondary));
@@ -710,7 +713,10 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
             action(&format!("View {}", spec.title), t)
                 .key(format!("artifact-preview-{id}"))
                 .w_full()
-                .on_press(move |s: &mut State| open(s, &id, revision, &paths))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.animated();
+                    open(s, &id, revision, &paths);
+                })
                 .child(preview),
         )
 }
@@ -740,7 +746,7 @@ fn change(f: impl Fn(&mut Guide) + 'static) -> impl Fn(&mut State) {
 }
 
 fn detail_button(table: &Table, i: usize, t: Theme) -> El {
-    action(table.name(i), t)
+    review_motion::interaction(action(table.name(i), t), t)
         .key(format!("product-{i}"))
         .fill(Color::TRANSPARENT)
         .hover_fill(Color::TRANSPARENT)
@@ -1480,17 +1486,18 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         "artifact-body-{id}-{:?}-{}-{:?}-{}",
         g.detail, g.comparing, g.replacing, g.slide
     );
-    let mut shell = shell.child(
-        col()
-            .key(scroll_key)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .shrink()
-            .items_center()
-            .scroll(ScrollSpec::default())
-            .child(page),
-    );
+    // Keep chrome and composer stable. Only the keyed mode/slide viewport enters,
+    // not results appended within it or images arriving asynchronously.
+    let viewport = col()
+        .key(scroll_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .shrink()
+        .items_center()
+        .scroll(ScrollSpec::default())
+        .child(page);
+    let mut shell = shell.child(review_motion::reveal_without_exit(viewport, t));
     if show_composer {
         shell = shell.child(col().w_full().max_w(660.0).child(chat::composer(s, t)));
     }
@@ -1671,6 +1678,35 @@ mod tests {
                     ["Drop","$24","Clip","Gold",""],
                     ["Mini","$17","Magnetic","Silver",""]]}),
         )
+    }
+
+    #[test]
+    fn rapid_viewer_navigation_keeps_one_active_surface_and_the_draft() {
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(products)
+                .headless_runtime((1120.0, 780.0), Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            // Do not settle the entrance before the next action.
+            for key in [
+                "artifact-preview-guide",
+                "product-0",
+                "artifact-back",
+                "compare-products",
+                "artifact-close",
+            ] {
+                let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+                rt.pointer_move(x, y);
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(1.0 / 60.0);
+            }
+            assert!(!is_open(&rt.state));
+            assert!(rt.find("artifact-preview-guide").is_some());
+            assert_eq!(rt.state.draft.text, "Keep my notes");
+            assert!(rt.duplicate_keys().is_empty());
+        }
     }
 
     #[test]

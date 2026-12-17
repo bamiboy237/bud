@@ -11,11 +11,17 @@ mod decisions;
 mod file_flow;
 mod gallery;
 mod home;
+#[cfg(debug_assertions)]
+mod motion_demo;
+mod motion_hold;
+#[cfg(test)]
+mod motion_qa;
 #[cfg(test)]
 mod offline;
 mod onboarding;
 mod palette;
 mod questions;
+mod review_motion;
 mod routines;
 mod schema;
 mod settings;
@@ -93,6 +99,17 @@ fn routines_badge(s: &State, t: Theme) -> Option<El> {
     })
 }
 
+fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
+    let private_boundary = s.page == Page::Browser || page == Page::Browser;
+    let moved = s.page != page || s.onboarding_open;
+    s.navigate(page);
+    if private_boundary {
+        tx.instant();
+    } else if moved {
+        tx.animated();
+    }
+}
+
 fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
     let toggle = ghost_icon("toggle-sidebar", "Toggle sidebar", ICON_SIDEBAR, t).on_press(
         |s: &mut State, tx: &mut Tx| {
@@ -104,7 +121,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
     if s.sidebar_collapsed || compact {
         let nav = |title, glyph, page| {
             icon_button(title, glyph, t, s.page == page)
-                .on_press(move |s: &mut State| s.navigate(page))
+                .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page))
         };
         let rail = col()
             .key("sidebar")
@@ -125,6 +142,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                     s.filter = palette::Filter::All;
                     s.palette = Some((TextEdit::default(), 0));
                     tx.focus("palette-query", true);
+                    tx.animated();
                 },
             ))
             .child(nav("Home", HOME, Page::Home))
@@ -136,7 +154,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                 rune::el()
             })
             .child(space());
-        return rail.child(nav("Settings", SETTINGS, Page::Settings));
+        return review_motion::surface(rail.child(nav("Settings", SETTINGS, Page::Settings)), t);
     }
 
     let owner = string(s.doc("settings"), "owner_name");
@@ -167,6 +185,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                 s.filter = palette::Filter::All;
                 s.palette = Some((TextEdit::default(), 0));
                 tx.focus("palette-query", true);
+                tx.animated();
             }),
         );
 
@@ -177,13 +196,13 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
         routines_badge(s, t),
         t,
     )
-    .on_press(|s: &mut State| s.navigate(Page::Routines));
+    .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Routines));
     let primary = col()
         .w_full()
         .gap(2.0)
         .child(
             nav_row("Home", HOME, s.page == Page::Home, None, t)
-                .on_press(|s: &mut State| s.navigate(Page::Home)),
+                .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Home)),
         )
         .child(if aether_sheet && s.page == Page::Routines {
             routine_nav.border(1.0, t.strong_rule)
@@ -201,7 +220,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
     if show_browser {
         top = top.child(
             nav_row("Browser", BROWSER, s.page == Page::Browser, None, t)
-                .on_press(|s: &mut State| s.navigate(Page::Browser)),
+                .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Browser)),
         );
     }
 
@@ -243,49 +262,59 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                             .min_w(0.0)
                             .truncate_fade(),
                     )
-                    .on_press(move |s: &mut State| s.open_chat(Some(sid.clone()))),
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if s.session == sid {
+                            navigate_ui(s, tx, Page::Chat);
+                        } else {
+                            s.open_chat(Some(sid.clone()));
+                        }
+                    }),
             );
         }
         top = top.child(recent_col);
     }
 
-    col()
-        .key("sidebar")
-        .w(240.0)
-        .h_full()
-        .shrink_by(0.0)
-        .px(10.0)
-        .py(10.0)
-        .fill(t.rail)
-        .child(
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .child(top),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .border_sides(
-                    [if aether_sheet { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-                    t.strong_rule,
-                )
-                .child(
-                    nav_row("Settings", SETTINGS, s.page == Page::Settings, None, t)
-                        .on_press(|s: &mut State| s.navigate(Page::Settings)),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .h(28.0)
-                        .px(10.0)
-                        .items_center()
-                        .child(label(host_line, META, t.muted).truncate_fade()),
-                ),
-        )
+    review_motion::surface(
+        col()
+            .key("sidebar")
+            .w(240.0)
+            .h_full()
+            .shrink_by(0.0)
+            .px(10.0)
+            .py(10.0)
+            .fill(t.rail)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .scroll(ScrollSpec::default())
+                    .child(top),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .border_sides(
+                        [if aether_sheet { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                        t.strong_rule,
+                    )
+                    .child(
+                        nav_row("Settings", SETTINGS, s.page == Page::Settings, None, t).on_press(
+                            |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Settings),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .h(28.0)
+                            .px(10.0)
+                            .items_center()
+                            .child(label(host_line, META, t.muted).truncate_fade()),
+                    ),
+            ),
+        t,
+    )
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -332,6 +361,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Page::Gallery => gallery::view(s, t).key("gallery-page"),
         }
     };
+    let page = if !account_setup && !s.session.is_empty() && s.page != Page::Browser {
+        review_motion::reveal_without_exit(page, t)
+    } else {
+        page
+    };
     let mut panel = col()
         .key("workspace")
         .grow(1.0)
@@ -345,6 +379,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(12.0)
         .items_center()
         .child(page);
+    panel = review_motion::surface(panel, t);
     if let Some(error) = &s.error
         && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
     {
@@ -410,6 +445,7 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.palette.is_none() && event.key == Key::Escape && artifacts::back(s) {
+        tx.animated();
         return true;
     }
     if s.palette.is_some()
@@ -432,8 +468,7 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         ',' => Page::Settings,
         _ => return false,
     };
-    s.onboarding_open = false;
-    s.navigate(page);
+    navigate_ui(s, tx, page);
     if page == Page::Chat {
         tx.focus("draft", false);
     }
@@ -442,6 +477,7 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn spec() -> AppSpec<State> {
     AppSpec {
+        poll: Some(motion_hold::poll),
         min_size: Some((720.0, 510.0)),
         fonts: &[
             include_bytes!("../assets/fonts/InstrumentSans.ttf"),
@@ -609,6 +645,7 @@ fn spec() -> AppSpec<State> {
 
 fn app() -> App<State> {
     App::new(spec())
+        .on_focus(motion_hold::focus)
         .transparent(true)
         .tab_visits_controls(true)
         .font_smoothing(rune::FontSmoothing::Off)
@@ -620,7 +657,10 @@ fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, Strin
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(0.0);
+    paint_cpu_frame(rt, size)
+}
 
+fn paint_cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, String> {
     let (clear, blend, fades, smoothing) = (
         rt.clear_color(),
         rt.srgb_blend(),
@@ -655,7 +695,22 @@ fn cpu_frame(rt: &mut Runtime<State>, size: (u32, u32)) -> Result<Vec<u8>, Strin
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) {
+    let command = args.next();
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-motion")) {
+        let path = args
+            .next()
+            .ok_or("Expected an output directory for --demo-motion.")?;
+        return motion_demo::capture(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-app-motion")) {
+        let path = args
+            .next()
+            .ok_or("Expected an output directory for --demo-app-motion.")?;
+        return motion_demo::capture_app(Path::new(&path));
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) {
         let (Some(scene), Some(path)) = (args.next(), args.next()) else {
             return Err("Usage: bud-rune --snap-cpu SCENE PATH [--compact|--wide]".into());
         };

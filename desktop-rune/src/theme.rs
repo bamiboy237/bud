@@ -630,18 +630,21 @@ fn icon_control(key: impl Into<String>, title: String, t: Theme) -> El {
 }
 
 pub fn action(title: &str, t: Theme) -> El {
-    row()
-        .key(title.to_owned())
-        .role("button")
-        .label(title.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .radius(t.radius.sm)
-        .items_center()
-        .hover_fill(t.interaction.hover)
-        .press_fill(t.interaction.press)
-        .focus_ring(1.0, 1.0, t.interaction.focus_ring)
-        .motion(motion::SNAPPY)
+    crate::review_motion::interaction(
+        row()
+            .key(title.to_owned())
+            .role("button")
+            .label(title.to_owned())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .radius(t.radius.sm)
+            .items_center()
+            .hover_fill(t.interaction.hover)
+            .press_fill(t.interaction.press)
+            .focus_ring(1.0, 1.0, t.interaction.focus_ring)
+            .motion(motion::SNAPPY),
+        t,
+    )
 }
 
 pub fn inline(title: &str, t: Theme) -> El {
@@ -748,22 +751,25 @@ pub fn dot(color: Color, size: f32) -> El {
 }
 
 pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
-    el().key(title.to_owned())
-        .help(title.to_owned())
-        .a11y_selected(active)
-        .role("button")
-        .label(title.to_owned())
-        .focusable(true)
-        .focus_ring(1.0, 1.0, t.accent)
-        .cursor(Cursor::Pointer)
-        .size(36.0, 36.0)
-        .center()
-        .radius(8.0)
-        .fill(if active { t.fill } else { Color::TRANSPARENT })
-        .hover_fill(t.fill)
-        .press_fill(t.hover)
-        .motion(motion::SNAPPY)
-        .child(icon(path, if active { t.ink } else { t.rail_icon }))
+    crate::review_motion::interaction(
+        el().key(title.to_owned())
+            .help(title.to_owned())
+            .a11y_selected(active)
+            .role("button")
+            .label(title.to_owned())
+            .focusable(true)
+            .focus_ring(1.0, 1.0, t.accent)
+            .cursor(Cursor::Pointer)
+            .size(36.0, 36.0)
+            .center()
+            .radius(8.0)
+            .fill(if active { t.fill } else { Color::TRANSPARENT })
+            .hover_fill(t.fill)
+            .press_fill(t.hover)
+            .motion(motion::SNAPPY)
+            .child(icon(path, if active { t.ink } else { t.rail_icon })),
+        t,
+    )
 }
 
 const DITHER_COLS: u32 = 192;

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::{
     actions::{ComponentAction, dispatch},
-    cards, components,
+    cards, components, review_motion,
     state::{Page, State, items, string},
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_COMMENT,
@@ -317,7 +317,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     let mut left_col = col()
         .key("home-left")
         .min_w(0.0)
-        .gap(10.0)
+        .gap(18.0)
         .child(greeting_el(&greeting, t).key("home-greeting"));
 
     if active_queue.is_empty() {
@@ -334,7 +334,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .key("home-empty"),
         );
     } else {
-        let mut list = col().key("home-queue").w_full().gap(2.0);
+        let mut list = col().key("home-queue").w_full().gap(6.0);
         for item in &active_queue {
             let active = Some(item.id.as_str()) == selected_id;
             let item_id = item.id.clone();
@@ -371,6 +371,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         if kind == QueueKind::Routine {
                             crate::routines::open(st, item_id.trim_start_matches("routine:"));
                             tx.focus("routine-back", true);
+                            tx.animated();
                             return;
                         }
                         st.home_selected = Some(item_id.clone());
@@ -466,7 +467,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         );
     }
 
-    let mut stack = col().key("home-right").min_w(0.0).max_w(460.0).gap(8.0);
+    let mut stack = col().key("home-right").min_w(0.0).max_w(460.0).gap(12.0);
     let detail = compact
         && s.home_selected
             .as_deref()
@@ -480,6 +481,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         tx.focus(format!("queue-{selected}"), true);
                     }
                     s.save_ui_state();
+                    tx.animated();
                 }),
         );
     }
@@ -554,13 +556,18 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .scroll(rune::ScrollSpec::default())
-            .child(body.w_full().pt(18.0).pb(16.0))
+            .child(body.w_full().pt(24.0).pb(24.0))
     };
     let content = if compact || active_queue.is_empty() {
-        pane(if detail { stack } else { left_col })
-            .w_full()
-            .max_w(720.0)
-            .items_center()
+        let panel = if detail { stack } else { left_col };
+        pane(if compact {
+            review_motion::reveal_without_exit(panel, t)
+        } else {
+            panel
+        })
+        .w_full()
+        .max_w(720.0)
+        .items_center()
     } else {
         row()
             .w_full()
@@ -577,7 +584,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .grow(1.0)
             .min_h(0.0)
             .items_center()
-            .px(if compact { 18.0 } else { 30.0 })
+            .px(if compact { 22.0 } else { 30.0 })
             .child(content),
     )
 }

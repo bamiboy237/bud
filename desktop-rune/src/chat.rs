@@ -7,7 +7,7 @@ use crate::{
     actions::{ComponentAction, dispatch},
     cards,
     components::{permission_card, receipt_card, render_surface, task_bar},
-    state::{Activity, Page, ReviewStep, State, items, string},
+    state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
         EMAIL_BODY as BODY, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META,
         Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, space,
@@ -26,6 +26,7 @@ pub fn view(s: &State, t: Theme) -> El {
     let inline_capture = crate::computer_flow::chat_preview(s, t);
     let mut timeline = content(690.0).pt(t.space.xxl + 4.0).pb(14.0).gap(14.0);
     let mut activities = s.activities.as_slice();
+    let mut review_slot = review_lane(s, t);
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
         let key = format!(
             "turn-{}",
@@ -76,16 +77,15 @@ pub fn view(s: &State, t: Theme) -> El {
             {
                 block = block.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
             }
-            if turn.approval_receipts.len() > 1
-                && turn.approval_receipts.iter().all(|receipt| {
-                    receipt["decision"] == "approved"
-                        && receipt["status"] == "confirmed"
-                        && crate::actions::receipt_grant(s, receipt).is_none()
-                })
-            {
-                block = block.child(receipt_group(s, &key, &turn.approval_receipts, t));
+            let receipts = turn
+                .approval_receipts
+                .iter()
+                .filter(|r| !s.review_lane.contains(string(r, "approval_id")))
+                .collect::<Vec<_>>();
+            if all_confirmed(s, &receipts) {
+                block = block.child(receipt_group(s, &key, &receipts, t));
             } else {
-                for receipt in &turn.approval_receipts {
+                for receipt in receipts {
                     block = block.child(receipt_card(s, receipt, t));
                 }
             }
@@ -102,6 +102,12 @@ pub fn view(s: &State, t: Theme) -> El {
             block = block.child(attachment(file, t));
         }
         timeline = timeline.child(block);
+        if turn.seq.is_some()
+            && turn.seq == s.review_lane.after
+            && let Some(slot) = review_slot.take()
+        {
+            timeline = timeline.child(slot);
+        }
     }
     if let Some(activity) = cards::activity(s, activities, t) {
         timeline = timeline.child(activity);
@@ -120,51 +126,24 @@ pub fn view(s: &State, t: Theme) -> El {
             )),
         );
     }
-    let grouped = |card: &Value| {
-        let tool = string(card, "tool");
-        !tool.is_empty()
-            && !matches!(tool, "ask_user" | "open_app")
-            && !s
-                .snoozed
-                .contains(&format!("approval:{}", string(card, "approval_id")))
-    };
-    let review = s
-        .snapshot
-        .pending_approvals
-        .iter()
-        .filter(|card| grouped(card))
-        .collect::<Vec<_>>();
-    if review.len() > 1 {
-        timeline = timeline.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(label("Waiting on you", META, t.secondary))
-                .child(cards::review_queue(s, &review, t)),
-        );
+    if let Some(slot) = review_slot {
+        timeline = timeline.child(slot);
     }
     for card in &s.snapshot.pending_approvals {
-        if review.len() > 1 && grouped(card) {
-            continue;
-        }
-        let id = format!("approval:{}", string(card, "approval_id"));
+        let approval = string(card, "approval_id");
+        let id = format!("approval:{approval}");
         if s.snoozed.contains(&id) {
+            timeline = timeline
+                .child(restore(id, "Review snoozed request", t).key(format!("review-{approval}")));
+        } else if !ReviewLane::accepts(card) {
             timeline = timeline.child(
-                restore(id, "Review snoozed request", t)
-                    .key(format!("review-{}", string(card, "approval_id"))),
+                col()
+                    .w_full()
+                    .key(format!("review-{approval}"))
+                    .max_w(400.0)
+                    .child(cards::approval(s, card, t)),
             );
-            continue;
         }
-        timeline = timeline.child(
-            col()
-                .w_full()
-                .key(format!("review-{}", string(card, "approval_id")))
-                .max_w(400.0)
-                .child(cards::approval(s, card, t)),
-        );
-    }
-    if let Some(execution) = review_execution(s, t) {
-        timeline = timeline.child(execution);
     }
     for item in &s.snapshot.pending_setup {
         timeline = timeline.child(permission_card(s, item, t));
@@ -203,7 +182,10 @@ pub fn view(s: &State, t: Theme) -> El {
                 .key("working")
                 .items_center()
                 .gap(8.0)
-                .child(dot(t.accent, 5.0))
+                .child(crate::review_motion::running(
+                    dot(t.accent, 5.0).key("working-dot"),
+                    t,
+                ))
                 .child(label(
                     activities
                         .iter()
@@ -542,7 +524,86 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
     )
 }
 
-fn receipt_group(s: &State, turn: &str, receipts: &[Value], t: Theme) -> El {
+fn all_confirmed(s: &State, receipts: &[&Value]) -> bool {
+    receipts.len() > 1
+        && receipts.iter().all(|receipt| {
+            receipt["decision"] == "approved"
+                && receipt["status"] == "confirmed"
+                && crate::actions::receipt_grant(s, receipt).is_none()
+        })
+}
+
+fn review_lane(s: &State, t: Theme) -> Option<El> {
+    let pending = s
+        .snapshot
+        .pending_approvals
+        .iter()
+        .filter(|card| {
+            ReviewLane::accepts(card)
+                && !s
+                    .snoozed
+                    .contains(&format!("approval:{}", string(card, "approval_id")))
+        })
+        .collect::<Vec<_>>();
+    let receipts = s
+        .snapshot
+        .transcript
+        .iter()
+        .flat_map(|turn| &turn.approval_receipts)
+        .filter(|r| s.review_lane.contains(string(r, "approval_id")))
+        .collect::<Vec<_>>();
+    let execution = review_execution(s, t);
+    if pending.is_empty() && execution.is_none() && receipts.is_empty() {
+        return None;
+    }
+    let mut lane =
+        crate::review_motion::surface(col().key("review-lane").w_full().max_w(400.0).gap(6.0), t);
+    if !pending.is_empty() {
+        let approval = if pending.len() > 1 {
+            col()
+                .gap(4.0)
+                .child(label("Waiting on you", META, t.secondary))
+                .child(cards::review_queue(s, &pending, t))
+        } else {
+            let item = pending[0];
+            col()
+                .key(format!("review-{}", string(item, "approval_id")))
+                .child(cards::approval(s, item, t))
+        };
+        // Approval hit targets vanish immediately when the server resolves the request.
+        lane = lane.child(crate::review_motion::reveal_without_exit(
+            col().key("review-stage-approval").w_full().child(approval),
+            t,
+        ));
+    }
+    if let Some(execution) = execution {
+        lane = lane.child(crate::review_motion::reveal_without_exit(
+            col()
+                .key("review-stage-executing")
+                .w_full()
+                .child(execution),
+            t,
+        ));
+    }
+    if !receipts.is_empty() {
+        let mut receipt = col().key("review-stage-receipt").gap(4.0).w_full();
+        if all_confirmed(s, &receipts) {
+            let anchor = s
+                .review_lane
+                .after
+                .map_or("review".into(), |seq| format!("turn-{seq}"));
+            receipt = receipt.child(receipt_group(s, &anchor, &receipts, t));
+        } else {
+            for item in receipts {
+                receipt = receipt.child(receipt_card(s, item, t));
+            }
+        }
+        lane = lane.child(crate::review_motion::reveal_without_exit(receipt, t));
+    }
+    Some(lane)
+}
+
+fn receipt_group(s: &State, turn: &str, receipts: &[&Value], t: Theme) -> El {
     let flag = format!("receipt-group:{}:{turn}", s.session);
     let open = s.flags.contains(&flag);
     let when = receipts
@@ -636,7 +697,11 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
                 .min_h(28.0)
                 .items_center()
                 .gap(6.0)
-                .child(icon(glyph, tone).size(14.0, 14.0))
+                .child(if matches!(step.step, ReviewStep::Executing) {
+                    crate::review_motion::running(icon(glyph, tone).size(14.0, 14.0), t)
+                } else {
+                    icon(glyph, tone).size(14.0, 14.0)
+                })
                 .child(
                     label(execution_title(&step.tool), LABEL, t.ink)
                         .grow(1.0)
@@ -727,7 +792,8 @@ pub fn composer(s: &State, t: Theme) -> El {
         .press_fill(t.primary.alpha(0.76))
         .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
         .on_press(State::send_message);
-    let mut dock = content(690.0).key("composer-dock").pb(13.0).gap(6.0);
+    let mut dock =
+        crate::review_motion::surface(content(690.0).key("composer-dock").pb(13.0).gap(6.0), t);
     if !s.attachments.is_empty() {
         dock = dock.child(
             col()
@@ -859,7 +925,7 @@ pub fn composer(s: &State, t: Theme) -> El {
                     .on_press(State::pick_attachments),
             )
             .child(
-                auto_grow(field, 1, 7)
+                auto_grow(crate::review_motion::surface(field, t), 1, 7)
                     .max_h(160.0)
                     .mb(4.5)
                     .key("draft-viewport")
@@ -1299,6 +1365,72 @@ pub fn preview_review(s: &mut State, stage: &str) {
             ]
         }
         _ => {}
+    }
+    if matches!(stage, "awaiting-approval" | "executing" | "receipt") {
+        s.review_lane.seed_preview(8);
+    }
+}
+
+/// Step the same screenshot-only review without remounting the Rune window.
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn preview_transition(s: &mut State, stage: &str) {
+    let mut fixture = State::default();
+    preview_review(&mut fixture, stage);
+    s.snapshot = fixture.snapshot;
+    s.activities = fixture.activities;
+    s.disclosed = fixture.disclosed;
+    s.flags.retain(|flag| !flag.starts_with("source-details-"));
+    s.flags.extend(fixture.flags);
+    s.review_execution = fixture.review_execution;
+    if matches!(stage, "awaiting-approval" | "executing" | "receipt") {
+        s.review_lane.seed_preview(8);
+    }
+}
+
+#[test]
+fn composer_growth_keeps_new_text_and_focus_immediate() {
+    let typed = "First line
+Second line
+Third line";
+    for reduced in [false, true] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                preview_code(&mut state);
+                state.snapshot.pending_approvals.clear();
+                state
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        rt.click("draft");
+        let before = rt.presented("composer").unwrap().0[3];
+        rt.paste(typed.to_owned());
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text, typed);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|part| part.key.as_deref() == Some("draft") && part.focused)
+        );
+        let first = rt.presented("composer").unwrap().0[3];
+        for _ in 0..18 {
+            rt.frame(1.0 / 60.0);
+        }
+        let final_height = rt.presented("composer").unwrap().0[3];
+        assert!(final_height > before + 15.0, "composer did not expand");
+        if reduced {
+            assert!(
+                (final_height - first).abs() < 0.5,
+                "Reduce Motion replayed composer height"
+            );
+        } else {
+            assert!(
+                first < final_height - 0.5,
+                "composer height jumped directly to the final pose"
+            );
+        }
+        assert_eq!(rt.state.draft.text, typed);
     }
 }
 

@@ -1,8 +1,9 @@
 use reqwest::Method;
-use rune::{El, Tx, col, row};
+use rune::{Anim, El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
+    review_motion::reveal_without_exit,
     state::{Page, State, string},
     theme::{
         HERO, ICON_BACK, ICON_FORWARD, ICON_LOCK, LABEL, META, TITLE, Theme, action, button,
@@ -58,7 +59,8 @@ pub fn view(s: &State, t: Theme) -> El {
                 )
                 .child(account_row(s, t, login))
                 .child(providers(s, t, "model")),
-        );
+        )
+        .transition_motion(Anim::INSTANT, Anim::INSTANT);
     }
     let mut pane = content(356.0).pt(48.0).pb(24.0).gap(14.0);
     let status = string(login, "status");
@@ -76,64 +78,92 @@ pub fn view(s: &State, t: Theme) -> El {
             ),
             _ => ("Couldn’t finish setup", string(login, "error")),
         };
-        pane = pane
-            .child(heading(title, detail, t))
-            .child(login_actions(s, t, login, true));
+        let stage = match status {
+            "waiting" => "setup-browser",
+            "connecting" => "setup-models",
+            _ => "setup-error",
+        };
+        pane = pane.child(reveal_without_exit(
+            col()
+                .key(stage)
+                .w_full()
+                .gap(14.0)
+                .child(heading(title, detail, t))
+                .child(login_actions(s, t, login, true)),
+            t,
+        ));
         if status == "error" {
-            pane = pane.child(button("Use an API key", t, false).on_press(choose_provider));
+            pane = pane.child(
+                button("Use an API key", t, false)
+                    .transition_motion(Anim::INSTANT, Anim::INSTANT)
+                    .on_press(choose_provider),
+            );
         }
     } else {
         pane = match &s.setup_step {
-            SetupStep::Welcome => pane
-                .child(heading(
-                    "Start with Bud",
-                    "Connect a model to get started.",
-                    t,
-                ))
-                .child(
-                    col()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            button(
-                                if s.busy {
-                                    "Opening sign-in…"
-                                } else {
-                                    "Continue with ChatGPT"
-                                },
-                                t,
-                                true,
-                            )
+            SetupStep::Welcome => pane.child(
+                col()
+                    .key("setup-welcome")
+                    .transition_motion(Anim::INSTANT, Anim::INSTANT)
+                    .w_full()
+                    .gap(14.0)
+                    .child(heading(
+                        "Start with Bud",
+                        "Connect a model to get started.",
+                        t,
+                    ))
+                    .child(
+                        col()
                             .w_full()
-                            .disabled(s.busy)
-                            .on_press(|s: &mut State| login_action(s, "start")),
-                        )
-                        .child(
-                            button("Use an API key", t, false)
+                            .gap(8.0)
+                            .child(
+                                button(
+                                    if s.busy {
+                                        "Opening sign-in…"
+                                    } else {
+                                        "Continue with ChatGPT"
+                                    },
+                                    t,
+                                    true,
+                                )
                                 .w_full()
                                 .disabled(s.busy)
-                                .on_press(choose_provider),
-                        ),
-                ),
-            SetupStep::Provider => pane
-                .child(back(t, s.busy).on_press(reset_step))
-                .child(heading(
-                    "Choose a provider",
-                    "Use a key from an account you already have.",
-                    t,
-                ))
-                .child(provider_choices(s, t)),
+                                .on_press(|s: &mut State| login_action(s, "start")),
+                            )
+                            .child(
+                                button("Use an API key", t, false)
+                                    .w_full()
+                                    .disabled(s.busy)
+                                    .on_press(choose_provider),
+                            ),
+                    ),
+            ),
+            SetupStep::Provider => pane.child(reveal_without_exit(
+                col()
+                    .key("setup-provider")
+                    .w_full()
+                    .gap(14.0)
+                    .child(back(t, s.busy).on_press(reset_step))
+                    .child(heading(
+                        "Choose a provider",
+                        "Use a key from an account you already have.",
+                        t,
+                    ))
+                    .child(provider_choices(s, t)),
+                t,
+            )),
             SetupStep::Key(key) => pane
                 .child(back(t, s.busy).on_press(choose_provider))
-                .child(heading(
-                    string(&doc["keys"][key], "label"),
-                    "Enter your API key.",
+                .child(reveal_without_exit(
+                    heading(string(&doc["keys"][key], "label"), "Enter your API key.", t)
+                        .key(format!("setup-provider-heading-{key}")),
                     t,
                 ))
+                // Secure input and its focus never become departing motion content.
                 .child(key_input(s, t, key, &doc["keys"][key], None)),
         };
     }
-    crate::scroll(pane.key("bud-setup"))
+    crate::scroll(pane.key("bud-setup")).transition_motion(Anim::INSTANT, Anim::INSTANT)
 }
 
 fn back(t: Theme, busy: bool) -> El {
@@ -230,7 +260,8 @@ fn login_actions(s: &State, t: Theme, login: &Value, setup: bool) -> El {
 }
 
 fn account_row(s: &State, t: Theme, login: &Value) -> El {
-    let detail = match string(login, "status") {
+    let status = string(login, "status");
+    let detail = match status {
         "waiting" => "Finish sign-in in your browser.",
         "connecting" => "Connecting your models…",
         "connected" => "Connected",
@@ -248,19 +279,31 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(label("ChatGPT", LABEL, t.ink))
-                .child(label(detail, META, t.secondary).w_full().wrap()),
+                .child(reveal_without_exit(
+                    label(detail, META, t.secondary)
+                        .key(format!("account-status-{status}"))
+                        .w_full()
+                        .wrap(),
+                    t,
+                )),
         )
         .child(login_actions(s, t, login, false).shrink_by(0.0))
 }
 
 fn login_action(s: &mut State, action: &'static str) {
+    let prior = string(&s.doc("onboarding")["chatgpt"], "status").to_owned();
     s.mutate(
         Method::POST,
         format!("onboarding/chatgpt/{action}"),
         None,
         Some("onboarding"),
         move |s, doc, tx| {
-            if action == "start" && doc["chatgpt"]["status"] == "waiting" {
+            let status = string(&doc["chatgpt"], "status");
+            if status != prior && matches!(status, "waiting" | "connecting" | "connected" | "error")
+            {
+                tx.animated();
+            }
+            if action == "start" && status == "waiting" {
                 open_link(s, tx, string(&doc["chatgpt"], "url"));
             }
         },
@@ -401,6 +444,9 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
     let save = key.to_owned();
     let remove = key.to_owned();
     col()
+        .key(format!("key-form-{key}"))
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .w_full()
         .min_w(0.0)
         .gap(6.0)
@@ -485,5 +531,50 @@ pub fn preview(s: &mut State, scene: &str) {
             rune::TextEdit::new("offline-demo-key").secure(),
         );
         s.error = Some("Bud couldn’t verify this key. Check it and try again.".into());
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    #[test]
+    fn oauth_stages_enter_without_leaving_the_previous_status_behind() {
+        for reduce in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview(&mut s, "welcome");
+                    s
+                })
+                .headless_runtime((720.0, 510.0), rune::Env::default());
+            rt.set_system_reduced_motion(reduce);
+            rt.frame(0.0);
+            let (_, opacity) = rt.presented("setup-welcome").unwrap();
+            assert_eq!(opacity, 1.0, "the first setup screen must be static");
+            rt.update(|s, tx| {
+                s.docs.get_mut("onboarding").unwrap()["chatgpt"] = json!({
+                    "status": "waiting", "url": "https://example.invalid/sign-in"
+                });
+                tx.animated();
+            });
+            rt.frame(0.016);
+            let (_, opacity) = rt.presented("setup-browser").unwrap();
+            if reduce {
+                assert_eq!(opacity, 1.0);
+            } else {
+                assert!(opacity < 1.0, "browser stage should enter, not snap");
+            }
+            rt.settle_all();
+            rt.frame(0.192);
+            rt.update(|s, tx| {
+                s.docs.get_mut("onboarding").unwrap()["chatgpt"] = json!({"status": "connecting"});
+                tx.animated();
+            });
+            rt.frame(0.208);
+            assert!(rt.presented("setup-browser").is_none());
+            assert!(rt.presented("setup-models").is_some());
+            assert!(rt.find("Reopen sign-in").is_none());
+        }
     }
 }

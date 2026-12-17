@@ -165,6 +165,50 @@ pub struct ReviewExecution {
     pub step: ReviewStep,
 }
 
+/// Placement only. Authorization continues to come from the projected request and the server.
+#[derive(Default)]
+pub(crate) struct ReviewLane {
+    pub after: Option<u64>,
+    ids: HashSet<String>,
+}
+
+impl ReviewLane {
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(crate) fn accepts(request: &Value) -> bool {
+        let tool = string(request, "tool");
+        !tool.is_empty()
+            && !matches!(tool, "ask_user" | "open_app")
+            && !string(request, "approval_id").is_empty()
+    }
+
+    pub(crate) fn observe(&mut self, snapshot: &Snapshot) {
+        let ids = snapshot
+            .pending_approvals
+            .iter()
+            .filter(|v| Self::accepts(v))
+            .map(|v| string(v, "approval_id"))
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return;
+        }
+        let after = snapshot.transcript.last().and_then(|turn| turn.seq);
+        if self.ids.is_empty() || (self.after != after && !ids.iter().any(|id| self.contains(id))) {
+            self.ids.clear();
+            self.after = after;
+        }
+        self.ids.extend(ids.into_iter().map(str::to_owned));
+    }
+
+    pub(crate) fn seed_preview(&mut self, after: u64) {
+        self.after = Some(after);
+        self.ids
+            .extend(["fixture-send".into(), "fixture-calendar".into()]);
+    }
+}
+
 pub struct Activity {
     pub seq: u64,
     pub id: String,
@@ -175,14 +219,17 @@ pub struct Activity {
 
 #[derive(Default)]
 pub struct State {
+    pub approval_hold: crate::motion_hold::Hold,
     pub artifacts: crate::artifacts::Browser,
     pub computer: crate::computer_flow::ComputerFlow,
     pub page: Page,
+    navigation_revision: u64,
     pub tab: Tab,
     pub session: String,
     pub primary_session: String,
     pub activities: Vec<Activity>,
     pub review_execution: Vec<ReviewExecution>,
+    pub(crate) review_lane: ReviewLane,
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
     pub copied_block: Option<String>,
@@ -384,6 +431,8 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.navigation_revision = self.navigation_revision.wrapping_add(1);
+        crate::motion_hold::disarm(self);
         crate::onboarding::reset_step(self);
         self.onboarding_open = false;
         self.snooze_target = None;
@@ -658,6 +707,7 @@ impl State {
         }
         self.busy = true;
         self.error = None;
+        let revision = self.navigation_revision;
         tokio::spawn(async move {
             let result = async {
                 let session = if let Some(id) = target {
@@ -676,6 +726,10 @@ impl State {
             let follower = handle.clone();
             handle.update(move |s, tx| {
                 s.busy = false;
+                if s.navigation_revision != revision {
+                    return;
+                }
+                let private_boundary = s.page == Page::Browser;
                 match result {
                     Ok((session, snapshot)) => {
                         s.select_session(session, snapshot, api, follower);
@@ -686,6 +740,11 @@ impl State {
                         } else {
                             s.navigate(Page::Chat);
                             tx.focus("draft", false);
+                        }
+                        if private_boundary {
+                            tx.instant();
+                        } else {
+                            tx.animated();
                         }
                     }
                     Err(error) => s.error = Some(error),
@@ -701,6 +760,7 @@ impl State {
         api: Api,
         handle: AppHandle<State>,
     ) {
+        crate::motion_hold::disarm(self);
         self.artifacts.close();
         if let Some(follower) = self.follower.take() {
             follower.abort();
@@ -726,6 +786,8 @@ impl State {
         self.stream.clear();
         self.stream_error = None;
         let floor = snapshot.last_seq;
+        self.review_lane = ReviewLane::default();
+        self.review_lane.observe(&snapshot);
         self.snapshot = snapshot;
         self.follower = Some(tokio::spawn(follow(api, session, floor, handle)));
     }
@@ -827,6 +889,41 @@ impl State {
         );
     }
 
+    fn review_motion_state(&self) -> [usize; 8] {
+        let mut stages = [0; 8];
+        stages[0] = self
+            .snapshot
+            .pending_approvals
+            .iter()
+            .filter(|v| ReviewLane::accepts(v))
+            .count();
+        stages[1] = usize::from(self.snapshot.run_active && !self.review_execution.is_empty());
+        for review in &self.review_execution {
+            let index = match review.step {
+                ReviewStep::Pending => 2,
+                ReviewStep::Executing => 3,
+                ReviewStep::Returned => 4,
+                ReviewStep::Failed => 5,
+            };
+            stages[index] += 1;
+        }
+        for receipt in self
+            .snapshot
+            .transcript
+            .iter()
+            .flat_map(|turn| &turn.approval_receipts)
+        {
+            if self.review_lane.contains(string(receipt, "approval_id")) {
+                stages[if receipt["status"] == "confirmed" {
+                    6
+                } else {
+                    7
+                }] += 1;
+            }
+        }
+        stages
+    }
+
     fn apply_event(&mut self, event: Event, snapshot: Option<Snapshot>) {
         let field = |key| event.data[key].as_str().unwrap_or("");
         match event.kind.as_str() {
@@ -851,6 +948,7 @@ impl State {
             _ => {}
         }
         if let Some(snapshot) = snapshot {
+            self.review_lane.observe(&snapshot);
             let pending = &snapshot.pending_approvals;
             let resolved = |id: &str| {
                 self.snapshot
@@ -982,9 +1080,20 @@ async fn refresh_onboarding(api: Api, handle: AppHandle<State>) {
                 doc["chatgpt"]["status"].as_str(),
                 Some("waiting" | "connecting")
             );
-            handle.update_if(move |s, _| {
+            handle.update_if(move |s, tx| {
                 if s.has_newer_onboarding(started) || s.doc("onboarding") == &doc {
                     return false;
+                }
+                let before = s.doc("onboarding")["chatgpt"]["status"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let after = doc["chatgpt"]["status"].as_str().unwrap_or_default();
+                if !before.is_empty()
+                    && before != after
+                    && matches!(after, "waiting" | "connecting" | "connected" | "error")
+                {
+                    tx.animated();
                 }
                 s.store("onboarding", doc);
                 true
@@ -1067,10 +1176,15 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                         continue;
                     }
                     let current = session.clone();
-                    handle.update(move |s, _| {
+                    handle.update(move |s, tx| {
                         if s.session != current {
                             return;
                         }
+                        let review_before = if !history {
+                            Some(s.review_motion_state())
+                        } else {
+                            None
+                        };
                         if activity {
                             s.record_activity(&event);
                         }
@@ -1085,6 +1199,10 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                             let refresh_home =
                                 is_surface_result(&event) && s.session == s.primary_session;
                             s.apply_event(event, snapshot);
+                            if review_before.is_some_and(|before| before != s.review_motion_state())
+                            {
+                                tx.animated();
+                            }
                             if routine_changed {
                                 s.load("routines");
                             }

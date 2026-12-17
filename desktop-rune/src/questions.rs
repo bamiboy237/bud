@@ -241,13 +241,17 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                     .children(if multi {
                         let mut check = el().size(16.0, 16.0).shrink_by(0.0).center().radius(5.0);
                         if picked {
-                            check = check.fill(t.primary).child(icon_sized(CHECK, 11.0, 1.8, t.on_primary));
+                            check = check.fill(t.primary).child(crate::review_motion::reveal_without_exit(
+                                icon_sized(CHECK, 11.0, 1.8, t.on_primary).key("choice-confirmed"), t
+                            ));
                         } else {
                             check = check.border(1.0, t.muted);
                         }
                         vec![check, content]
                     } else if picked {
-                        vec![content, icon(CHECK, t.primary)]
+                        vec![content, crate::review_motion::reveal_without_exit(
+                            icon(CHECK, t.primary).key("choice-confirmed"), t
+                        )]
                     } else {
                         vec![content]
                     })

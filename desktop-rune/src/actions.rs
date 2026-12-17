@@ -145,6 +145,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
                 }
                 picked.push(value);
             }
+            tx.animated();
         }
         ComponentAction::SubmitQuestion {
             session,

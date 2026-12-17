@@ -3,6 +3,7 @@ use rune::{Color, El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
+    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
         BODY, CHECK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button, content, dot,
@@ -51,7 +52,12 @@ pub fn view(s: &State, t: Theme) -> El {
                 .px(9.0)
                 .fill(if active { t.card } else { Color::TRANSPARENT })
                 .hover_fill(if active { t.card } else { t.hover })
-                .on_press(move |s: &mut State| s.select_tab(tab))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if s.tab != tab {
+                        s.select_tab(tab);
+                        tx.animated();
+                    }
+                })
                 .child(label(name, LABEL, if active { t.ink } else { t.secondary }))
         }));
     let pane = match s.tab {
@@ -73,7 +79,7 @@ pub fn view(s: &State, t: Theme) -> El {
             .child(label("Settings", crate::theme::HERO, t.ink))
             .child(col().items_start().w_full().child(tabs))
             .child(hairline(t))
-            .child(pane),
+            .child(review_motion::reveal_without_exit(pane, t)),
     )
 }
 
@@ -154,8 +160,16 @@ fn subsection(title: &str, body: El, t: Theme) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            inline("Back to Permissions", t)
-                .on_press(|s: &mut State| s.select_tab(Tab::Permissions)),
+            inline("Back to Permissions", t).on_press(|s: &mut State, tx: &mut Tx| {
+                let focus = if s.tab == Tab::Integrations {
+                    "permissions-integrations"
+                } else {
+                    "permissions-computers"
+                };
+                s.select_tab(Tab::Permissions);
+                tx.focus(focus, true);
+                tx.animated();
+            }),
         )
         .child(heading(title, t))
         .child(body)
@@ -288,7 +302,11 @@ fn permissions(s: &State, t: Theme) -> El {
                     crate::theme::ICON_FORWARD,
                     t,
                 )
-                .on_press(|s: &mut State| s.select_tab(Tab::Integrations)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.select_tab(Tab::Integrations);
+                    tx.focus("Back to Permissions", true);
+                    tx.animated();
+                }),
                 t,
             ),
             pair(
@@ -300,7 +318,11 @@ fn permissions(s: &State, t: Theme) -> El {
                     crate::theme::ICON_FORWARD,
                     t,
                 )
-                .on_press(|s: &mut State| s.select_tab(Tab::Computers)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.select_tab(Tab::Computers);
+                    tx.focus("Back to Permissions", true);
+                    tx.animated();
+                }),
                 t,
             ),
         ],

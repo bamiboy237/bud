@@ -1,12 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
 use reqwest::{Method, Url};
-use rune::{Cursor, Cx, El, Image, ImageCache, ImageLimits, Phase, TextEdit, Tx, col, el, row};
+use rune::{
+    Anim, Cursor, Cx, El, Image, ImageCache, ImageLimits, Phase, TextEdit, Tx, col, el, row,
+};
 use serde_json::{Value, json};
 
 use crate::{
     actions::{ComponentAction, approval_path, dispatch},
     api::Api,
+    review_motion::{interaction, reveal_without_exit},
     state::{Page, State, items, string},
     theme::{
         CARD_HEAD, ICON_IMAGE, ICON_LOCK, ICON_REFRESH, LABEL, META, ROW_TITLE, TITLE, Theme,
@@ -141,6 +144,7 @@ pub struct ComputerFlow {
     inline_capture: Option<(String, InlineCapture)>,
     loading: bool,
     posting: bool,
+    control_pending: bool,
     error: Option<&'static str>,
 }
 
@@ -241,6 +245,7 @@ fn request(s: &mut State, post: Option<(&'static str, Value)>) {
     flow.archived = None;
     flow.loading = true;
     flow.posting = post.is_some();
+    flow.control_pending = matches!(&post, Some(("takeover" | "resume", _)));
     flow.error = None;
     if flow.posting {
         flow.frame = None;
@@ -262,12 +267,21 @@ fn request(s: &mut State, post: Option<(&'static str, Value)>) {
             .and_then(|d| target(d, preferred.as_deref()))
             .map(str::to_owned);
         let tab = selected.clone();
-        handle.update(move |s, _| {
+        handle.update(move |s, tx| {
             if !current(s, generation) {
                 return;
             }
+            if s.computer.control_pending
+                || doc.as_ref().is_ok_and(|next| {
+                    next["private"] != s.doc(VIEW)["private"]
+                        || next["handoff_open"] != s.doc(VIEW)["handoff_open"]
+                })
+            {
+                tx.instant();
+            }
             let flow = &mut s.computer;
             flow.posting = false;
+            flow.control_pending = false;
             flow.loading = tab.is_some();
             if flow.selected != tab
                 || doc.as_ref().ok().map(|d| &d["private"]) != Some(&s.doc(VIEW)["private"])
@@ -418,6 +432,8 @@ fn controls(s: &State, t: Theme) -> El {
 fn preview(frame: &Image, interactive: bool, t: Theme) -> El {
     let image = el()
         .key("browser-preview")
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .w_full()
         .pixels(frame.pixels())
         .radius(t.radius.sm)
@@ -450,7 +466,9 @@ fn toolbar(s: &State, t: Theme, selected: Option<&str>) -> El {
     let doc = s.doc(VIEW);
     let private = doc["private"] == true;
     let mut bar = row().w_full().flex_wrap().items_center().gap(6.0);
-    if private {
+    if s.computer.control_pending {
+        bar = bar.child(label("Updating browser control…", LABEL, t.ink));
+    } else if private {
         let status = if selected.is_some() {
             "You’re in control"
         } else {
@@ -464,7 +482,10 @@ fn toolbar(s: &State, t: Theme, selected: Option<&str>) -> El {
                     .h(28.0)
                     .radius(t.radius.md)
                     .disabled(s.computer.posting)
-                    .on_press(|s: &mut State| request(s, Some(("resume", json!({}))))),
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        request(s, Some(("resume", json!({}))));
+                        tx.instant();
+                    }),
             );
     } else if let Some(id) = selected {
         for (title, interactive) in [("Take over", true), ("Pause in Chrome", false)] {
@@ -473,11 +494,12 @@ fn toolbar(s: &State, t: Theme, selected: Option<&str>) -> El {
                 button(title, t, interactive)
                     .h(28.0)
                     .disabled(s.computer.posting)
-                    .on_press(move |s: &mut State| {
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
                         request(
                             s,
                             Some(("takeover", json!({"tab":tab,"interactive":interactive}))),
                         );
+                        tx.instant();
                     }),
             );
         }
@@ -499,7 +521,12 @@ fn toolbar(s: &State, t: Theme, selected: Option<&str>) -> El {
 }
 
 fn captures(s: &State, t: Theme) -> El {
-    let mut list = col().w_full().gap(8.0);
+    let mut list = col()
+        .key("browser-captures")
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
+        .w_full()
+        .gap(8.0);
     for frame in s
         .snapshot
         .transcript
@@ -669,6 +696,8 @@ pub fn chat_preview(s: &State, t: Theme) -> Option<El> {
     let load = id.to_owned();
     let mut panel = card(t)
         .key(format!("inline-browser-capture-{id}"))
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .max_w(400.0)
         .padding(10.0)
         .gap(6.0)
@@ -746,7 +775,10 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     let doc = s.doc(VIEW);
     let flow = &s.computer;
     let private = doc["private"] == true;
-    let selected = target(doc, flow.selected.as_deref());
+    // Never retain departing preview surfaces or their metadata during a handoff.
+    let selected = (!flow.control_pending)
+        .then(|| target(doc, flow.selected.as_deref()))
+        .flatten();
     let width = if cx.window_size().0 < 1020.0 {
         720.0
     } else {
@@ -757,7 +789,10 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             .w_full()
             .items_center()
             .gap(8.0)
-            .child(label("Browser", TITLE, t.ink))
+            .child(reveal_without_exit(
+                label("Browser", TITLE, t.ink).key("browser-title"),
+                t,
+            ))
             .child(space())
             .child(inline("Chat", t).on_press(|s: &mut State| s.navigate(Page::Chat)))
             .child(
@@ -783,23 +818,37 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             body = body.child(crate::cards::approval(s, item, t));
         }
     }
-    let mut panel = card(t).radius(t.radius.md).padding(10.0).gap(8.0);
+    let mut panel = card(t)
+        .key("browser-view-panel")
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT)
+        .radius(t.radius.md)
+        .padding(10.0)
+        .gap(8.0);
     if !private {
         panel = panel.max_w(520.0);
     }
     if private {
         body = body.child(
-            row().w_full().justify_center().child(
-                crate::theme::glass(toolbar(s, t, selected), t, t.radius.md)
-                    .key("browser-control-pill")
-                    .max_w(328.0)
-                    .padding(4.0)
-                    .px(8.0),
-            ),
+            row()
+                .key("browser-control")
+                .instant_changes()
+                .transition_motion(Anim::INSTANT, Anim::INSTANT)
+                .w_full()
+                .justify_center()
+                .child(
+                    crate::theme::glass(toolbar(s, t, selected), t, t.radius.md)
+                        .key("browser-control-pill")
+                        .max_w(328.0)
+                        .padding(4.0)
+                        .px(8.0),
+                ),
         );
     } else if s.snapshot.run_active && selected.is_some() && flow.archived.is_none() {
         body = body.child(
             row()
+                .key("browser-agent-control")
+                .transition_motion(Anim::INSTANT, Anim::INSTANT)
                 .items_center()
                 .gap(7.0)
                 .child(dot(t.primary, 5.0))
@@ -848,7 +897,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 );
                 break;
             }
-            tabs = tabs.child(
+            tabs = tabs.child(interaction(
                 inline(&name, t)
                     .key(format!("tab-{key}"))
                     .max_w(260.0)
@@ -860,7 +909,8 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                         s.computer.frame = None;
                         refresh(s);
                     }),
-            );
+                t,
+            ));
         }
         panel = panel.child(tabs);
         if !private && flow.archived.is_none() {
@@ -882,6 +932,10 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 },
                 t.secondary,
             ));
+        }
+    } else if flow.control_pending {
+        if !private {
+            panel = panel.child(paragraph("Updating browser control…", t.secondary));
         }
     } else if private {
         panel = panel.child(paragraph(
@@ -920,11 +974,20 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             }));
         }
     }
-    if !private && flow.archived.is_none() && selected.is_none() && s.snapshot.run_active {
+    if !private
+        && !flow.control_pending
+        && flow.archived.is_none()
+        && selected.is_none()
+        && s.snapshot.run_active
+    {
         panel = panel.child(toolbar(s, t, selected));
     }
-    body = body.child(panel);
+    if !(private && flow.control_pending) {
+        body = body.child(panel);
+    }
     if !private
+        && !flow.control_pending
+        && doc["handoff_open"] != true
         && s.snapshot
             .transcript
             .iter()
@@ -934,7 +997,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             .child(label("Captures from this chat", CARD_HEAD, t.ink))
             .child(captures(s, t));
     }
-    crate::scroll(body)
+    crate::scroll(body).transition_motion(Anim::INSTANT, Anim::INSTANT)
 }
 
 const INTERVIEW_PROMPT: &str =
@@ -1128,6 +1191,38 @@ mod tests {
             let hidden = if private { "Take over" } else { "Resume" };
             assert!(rt.find(hidden).is_none());
         }
+    }
+
+    #[test]
+    fn handoff_never_retains_private_preview_during_animated_commit() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_user_takeover(&mut s);
+                s
+            })
+            .headless_runtime((900.0, 650.0), rune::Env::default());
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        assert!(rt.presented("browser-preview").is_some());
+        assert!(rt.find("browser-control-status").is_some());
+        rt.update(|s, tx| {
+            // Leave a stale image in memory so the view itself is what protects it.
+            s.computer.control_pending = true;
+            tx.animated();
+        });
+        rt.frame(0.016);
+        assert!(rt.presented("browser-preview").is_none());
+        assert!(rt.find("browser-control-status").is_none());
+        assert!(rt.find("Resume").is_none());
+        rt.update(|s, tx| {
+            s.computer.control_pending = false;
+            s.docs.get_mut(VIEW).unwrap()["handoff_open"] = json!(true);
+            tx.animated();
+        });
+        rt.frame(0.032);
+        assert!(rt.presented("browser-preview").is_none());
+        assert!(rt.find("Resume").is_some());
     }
 
     #[test]

@@ -2,6 +2,7 @@ use rune::{Color, El, Key, KeyEvent, Mods, TextEdit, Tx, col, text_input};
 use serde_json::json;
 
 use crate::{
+    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{BODY, LABEL, META, Theme, action, floating, hairline, icon, label, space},
 };
@@ -306,6 +307,7 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if s.palette.take().is_none() {
             s.filter = Filter::All;
             s.palette = Some((TextEdit::default(), 0));
+            tx.animated();
             tx.focus("palette-query", false);
         }
         return true;
@@ -437,6 +439,7 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         }));
     let overlay = col()
         .key("palette-layer")
+        .transition(rune::Transition::none())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -450,89 +453,88 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
     } else {
         overlay.backdrop_blur(4.0)
     };
-    overlay.child(
-        floating(t)
-            .key("command-palette")
-            .w_full()
-            .max_w(700.0)
-            .min_h(0.0)
-            .shrink()
-            .radius(12.0)
-            .fill(paper.alpha(if t.solid { 1.0 } else { 0.95 }))
-            .border(1.0, rule)
-            .role("dialog")
-            .label("Command palette")
-            .modal(true, |s: &mut State| s.palette = None)
-            .focus_return("Commands")
-            .child(
-                rune::row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .px(12.0)
-                    .h(40.0)
-                    .shrink_by(0.0)
-                    .child(icon(SEARCH, t.primary))
-                    .child(
-                        text_input(edit, BODY)
-                            .key("palette-query")
-                            .autofocus()
-                            .label("Find anything")
-                            .single_line()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .color(t.ink)
-                            .placeholder("Find anything...", t.secondary)
-                            .caret(t.ink, t.accent.alpha(0.24))
-                            .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
-                            .on_input_key(query_key)
-                            .on_submit(|s: &mut State, tx| {
-                                if let Some((edit, selection)) = &s.palette
-                                    && let Some(entry) = matches(s, &edit.text).get(*selection)
-                                {
-                                    run(s, entry.3.clone(), tx);
-                                }
-                            })
-                            .on_input_change(|s: &mut State, tx| {
-                                tx.scroll_into_view("command-0");
-                                if let Some((_, selection)) = &mut s.palette {
-                                    *selection = 0;
-                                }
-                            }),
-                    ),
-            )
-            .child(line())
-            .child(filters.shrink_by(0.0))
-            .child(line())
-            .child(
-                col()
-                    .w_full()
-                    .min_h(0.0)
-                    .max_h(list_height)
-                    .shrink()
-                    .scroll(rune::ScrollSpec::default())
-                    .child(list),
-            )
-            .child(line())
-            .child(
-                rune::row()
-                    .w_full()
-                    .justify_end()
-                    .shrink_by(0.0)
-                    .px(12.0)
-                    .py(5.0)
-                    .fill(selected.alpha(0.65))
-                    .child(
-                        label(
-                            "Tab Switch tabs   ·   ↑↓ Navigate   ·   ↵ Open   ·   Esc Close",
-                            META,
-                            t.secondary,
-                        )
+    let panel = floating(t)
+        .key("command-palette")
+        .w_full()
+        .max_w(700.0)
+        .min_h(0.0)
+        .shrink()
+        .radius(12.0)
+        .fill(paper.alpha(if t.solid { 1.0 } else { 0.95 }))
+        .border(1.0, rule)
+        .role("dialog")
+        .label("Command palette")
+        .modal(true, |s: &mut State| s.palette = None)
+        .focus_return("Commands")
+        .child(
+            rune::row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(12.0)
+                .h(40.0)
+                .shrink_by(0.0)
+                .child(icon(SEARCH, t.primary))
+                .child(
+                    text_input(edit, BODY)
+                        .key("palette-query")
+                        .autofocus()
+                        .label("Find anything")
+                        .single_line()
+                        .grow(1.0)
                         .min_w(0.0)
-                        .truncate_fade(),
-                    ),
-            ),
-    )
+                        .color(t.ink)
+                        .placeholder("Find anything...", t.secondary)
+                        .caret(t.ink, t.accent.alpha(0.24))
+                        .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
+                        .on_input_key(query_key)
+                        .on_submit(|s: &mut State, tx| {
+                            if let Some((edit, selection)) = &s.palette
+                                && let Some(entry) = matches(s, &edit.text).get(*selection)
+                            {
+                                run(s, entry.3.clone(), tx);
+                            }
+                        })
+                        .on_input_change(|s: &mut State, tx| {
+                            tx.scroll_into_view("command-0");
+                            if let Some((_, selection)) = &mut s.palette {
+                                *selection = 0;
+                            }
+                        }),
+                ),
+        )
+        .child(line())
+        .child(filters.shrink_by(0.0))
+        .child(line())
+        .child(
+            col()
+                .w_full()
+                .min_h(0.0)
+                .max_h(list_height)
+                .shrink()
+                .scroll(rune::ScrollSpec::default())
+                .child(list),
+        )
+        .child(line())
+        .child(
+            rune::row()
+                .w_full()
+                .justify_end()
+                .shrink_by(0.0)
+                .px(12.0)
+                .py(5.0)
+                .fill(selected.alpha(0.65))
+                .child(
+                    label(
+                        "Tab Switch tabs   ·   ↑↓ Navigate   ·   ↵ Open   ·   Esc Close",
+                        META,
+                        t.secondary,
+                    )
+                    .min_w(0.0)
+                    .truncate_fade(),
+                ),
+        );
+    overlay.child(review_motion::reveal_without_exit(panel, t))
 }
 
 pub fn preview(s: &mut State) {
@@ -580,4 +582,63 @@ fn typed_search_targets_real_records_and_filters() {
         assert!(found.iter().all(|entry| entry.3.filter() == kind));
     }
     assert_eq!(Filter::All.cycle(true), Filter::Results);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Env;
+
+    #[test]
+    fn palette_enter_is_interruptible_and_typing_does_not_remount_it() {
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut state = State::default();
+                    crate::home::preview(&mut state);
+                    state
+                })
+                .on_key_capture(crate::shortcut)
+                .headless_runtime((1120.0, 780.0), Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            let open = KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            };
+
+            rt.key(open.clone());
+            rt.frame(1.0 / 60.0);
+            let (_, opacity) = rt.presented("command-palette").unwrap();
+            if reduced {
+                assert!(opacity > 0.99);
+            } else {
+                assert!(opacity < 0.99, "opening should not snap");
+            }
+            assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+
+            rt.key(KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.palette.as_ref().unwrap().0.text, "c");
+            assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.palette.is_none());
+            assert!(rt.find("command-palette").is_none());
+            rt.key(open);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.palette.as_ref().unwrap().0.text.is_empty());
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
 }

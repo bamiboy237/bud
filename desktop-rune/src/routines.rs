@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    review_motion,
     state::{State, items, string},
     theme::{
         BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, action, button, card, content, ghost_icon,
@@ -226,6 +227,7 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| {
             open(s, &key);
             tx.focus("routine-back", true);
+            tx.animated();
         })
 }
 fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
@@ -301,8 +303,9 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let mut body = content(720.0).pt(25.0).pb(16.0).gap(8.0);
     if s.form_open {
-        return crate::scroll(
-            body.child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
+        return crate::scroll(review_motion::reveal_without_exit(
+            body.key("routines-create")
+                .child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
                     if event.key != Key::Escape || s.busy {
@@ -311,7 +314,8 @@ pub fn view(s: &State, t: Theme) -> El {
                     cancel_form(s, tx);
                     true
                 }),
-        );
+            t,
+        ));
     }
     body = body.child(
         row()
@@ -333,6 +337,7 @@ pub fn view(s: &State, t: Theme) -> El {
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         start_form(s);
                         tx.focus(FIELDS[0], true);
+                        tx.animated();
                     }),
             ),
     );
@@ -388,7 +393,10 @@ pub fn view(s: &State, t: Theme) -> El {
                     .child(schedule_controls(s, routine, t).shrink_by(0.0))
             })),
     );
-    crate::scroll(body)
+    crate::scroll(review_motion::reveal_without_exit(
+        body.key("routines-index"),
+        t,
+    ))
 }
 
 fn back(s: &mut State, tx: &mut Tx) {
@@ -404,6 +412,11 @@ fn back(s: &mut State, tx: &mut Tx) {
     }
 }
 
+fn back_interactively(s: &mut State, tx: &mut Tx) {
+    back(s, tx);
+    tx.animated();
+}
+
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     let mut body =
         content(650.0)
@@ -414,23 +427,26 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
                 if !matches!(event.key, Key::Escape) {
                     return false;
                 }
-                back(s, tx);
+                back_interactively(s, tx);
                 true
             });
     let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
         .size(28.0, 28.0)
-        .on_press(back);
+        .on_press(back_interactively);
     let Some(routine) = routine else {
         body = body.child(back_button);
-        return crate::scroll(body.child(label(
-            if s.doc("routines").is_null() && s.error.is_none() {
-                "Loading routine…"
-            } else {
-                "Routine unavailable."
-            },
-            BODY,
-            t.secondary,
-        )));
+        return crate::scroll(review_motion::reveal_without_exit(
+            body.key("routines-detail").child(label(
+                if s.doc("routines").is_null() && s.error.is_none() {
+                    "Loading routine…"
+                } else {
+                    "Routine unavailable."
+                },
+                BODY,
+                t.secondary,
+            )),
+            t,
+        ));
     };
     let review = needs_review(routine);
     let mut header = row()
@@ -474,7 +490,10 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     } else if !review {
         body = body.child(label("No runs yet.", BODY, t.secondary));
     }
-    crate::scroll(body)
+    crate::scroll(review_motion::reveal_without_exit(
+        body.key("routines-detail"),
+        t,
+    ))
 }
 
 fn recovery(s: &State, routine: &Value, t: Theme) -> El {
@@ -709,6 +728,7 @@ fn cancel_form(s: &mut State, tx: &mut Tx) {
     s.flags.remove(ADVANCED);
     s.error = None;
     tx.focus("New routine", true);
+    tx.animated();
 }
 
 fn form(s: &State, t: Theme) -> El {
