@@ -533,9 +533,6 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
             });
-        if index > 0 {
-            queue = queue.child(hairline(t));
-        }
         queue = queue.child(toggle);
         if open {
             let details = if is_mail(tool) && s.snapshot.pending_approvals.contains(item) {

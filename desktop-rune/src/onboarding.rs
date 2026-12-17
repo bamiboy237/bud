@@ -6,8 +6,8 @@ use crate::{
     review_motion::reveal_without_exit,
     state::{Page, State, string},
     theme::{
-        HERO, ICON_BACK, ICON_CLOSE, ICON_FORWARD, ICON_LOCK, LABEL, META, TITLE, Theme, action,
-        button, content, ghost_icon, hairline, icon, input, label, paragraph, space,
+        HERO, ICON_BACK, ICON_CLOSE, ICON_FORWARD, ICON_LOCK, LABEL, META, Theme, action, button,
+        content, ghost_icon, icon, input, label, paragraph, space,
     },
 };
 
@@ -37,15 +37,18 @@ pub fn view(s: &State, t: Theme) -> El {
     let login = &doc["chatgpt"];
     if !s.needs_onboarding {
         return crate::scroll(
-            content(580.0)
-                .pt(28.0)
-                .gap(16.0)
+            content(512.0)
+                .pt(24.0)
+                .gap(12.0)
                 .child(
                     row()
                         .w_full()
                         .items_center()
                         .gap(8.0)
-                        .child(label("Accounts and API keys", TITLE, t.ink).wrap_anywhere())
+                        .child(
+                            label("Accounts and API keys", crate::theme::ROW_TITLE, t.ink)
+                                .wrap_anywhere(),
+                        )
                         .child(space())
                         .child(
                             ghost_icon(
@@ -284,7 +287,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
     };
     row()
         .w_full()
-        .py(8.0)
+        .min_h(36.0)
         .gap(8.0)
         .items_center()
         .child(
@@ -332,17 +335,14 @@ fn provider_choices(s: &State, t: Theme) -> El {
             .filter(|(_, spec)| spec["group"] == "model")
             .collect();
         models.sort_by_key(|(key, _)| (*key != "OPENAI_API_KEY", *key));
-        for (index, (key, spec)) in models.into_iter().enumerate() {
-            if index > 0 {
-                rows = rows.child(hairline(t));
-            }
+        for (key, spec) in models {
             let name = string(spec, "label");
             let key = key.to_owned();
             let focus = key.clone();
             rows = rows.child(
                 action(name, t)
                     .w_full()
-                    .h(34.0)
+                    .h(32.0)
                     .px(8.0)
                     .key(format!("choose-{key}"))
                     .child(label(name, LABEL, t.ink))
@@ -371,75 +371,76 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
     {
         return rune::el();
     }
-    let mut rows = col().key(format!("{group}-key-list")).w_full().child(
-        label(
-            if group == "model" {
-                "API keys"
-            } else {
-                "Integration keys"
-            },
-            LABEL,
-            t.ink,
-        )
-        .key(format!("{group}-key-title")),
-    );
+    let mut rows = col()
+        .key(format!("{group}-key-list"))
+        .w_full()
+        .gap(4.0)
+        .child(
+            label(
+                if group == "model" {
+                    "API keys"
+                } else {
+                    "Integration keys"
+                },
+                META,
+                t.secondary,
+            )
+            .key(format!("{group}-key-title")),
+        );
     if let Some(keys) = doc["keys"].as_object() {
         for (key, spec) in keys.iter().filter(|(_, spec)| spec["group"] == group) {
             let name = string(spec, "label");
             let configured = spec["configured"] == true;
             let select = key.to_owned();
             let edit = matches!(&s.setup_step, SetupStep::Key(selected) if selected == key);
-            let mut provider = col()
-                .key(format!("provider-{key}"))
-                .w_full()
-                .child(hairline(t).key("provider-separator"))
-                .child(
-                    row()
-                        .key("provider-label-and-action")
-                        .w_full()
-                        .py(7.0)
-                        .gap(8.0)
-                        .items_center()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(label(name, LABEL, t.ink).w_full().wrap())
-                                .child(
-                                    label(
-                                        if configured {
-                                            "Key saved"
-                                        } else {
-                                            string(spec, "description")
-                                        },
-                                        META,
-                                        t.secondary,
-                                    )
-                                    .w_full()
-                                    .wrap(),
-                                ),
-                        )
-                        .child(if edit {
-                            rune::el().key("provider-editing")
-                        } else {
-                            button(if configured { "Replace" } else { "Add key" }, t, false)
-                                .key(format!("select-{key}"))
-                                .label(if configured {
-                                    format!("Replace {name} key")
-                                } else {
-                                    format!("Add {name} key")
-                                })
-                                .disabled(s.busy)
-                                .on_press(move |s: &mut State, tx: &mut Tx| {
-                                    reset_step(s);
-                                    s.setup_step = SetupStep::Key(select.clone());
-                                    tx.focus(&select, true);
-                                })
-                        }),
-                );
+            let mut provider = col().key(format!("provider-{key}")).w_full().child(
+                row()
+                    .key("provider-label-and-action")
+                    .w_full()
+                    .min_h(36.0)
+                    .py(2.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(label(name, LABEL, t.ink).w_full().wrap())
+                            .child(
+                                label(
+                                    if configured {
+                                        "Key saved"
+                                    } else {
+                                        string(spec, "description")
+                                    },
+                                    META,
+                                    t.secondary,
+                                )
+                                .w_full()
+                                .wrap(),
+                            ),
+                    )
+                    .child(if edit {
+                        rune::el().key("provider-editing")
+                    } else {
+                        button(if configured { "Replace" } else { "Add key" }, t, false)
+                            .key(format!("select-{key}"))
+                            .label(if configured {
+                                format!("Replace {name} key")
+                            } else {
+                                format!("Add {name} key")
+                            })
+                            .disabled(s.busy)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                reset_step(s);
+                                s.setup_step = SetupStep::Key(select.clone());
+                                tx.focus(&select, true);
+                            })
+                    }),
+            );
             if edit {
-                provider = provider.child(key_input(s, t, key, spec, Some(configured)).pb(9.0));
+                provider = provider.child(key_input(s, t, key, spec, Some(configured)).pb(4.0));
             }
             rows = rows.child(provider);
         }

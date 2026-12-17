@@ -7,7 +7,7 @@ use crate::{
     state::{Page, State, Tab, items, string},
     theme::{
         BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action,
-        button, dot, ghost_icon, hairline, input, label, paragraph, toggle, workspace_frame,
+        button, dot, ghost_icon, input, label, paragraph, toggle, workspace_frame,
     },
 };
 
@@ -30,10 +30,6 @@ pub fn view(s: &State, t: Theme) -> El {
         .focus_group()
         .tab_always(true)
         .gap(2.0)
-        .padding(2.0)
-        .radius(6.0)
-        .fill(t.fill)
-        .border(1.0, t.strong_rule)
         .scroll_x()
         .shrink()
         .min_w(0.0)
@@ -47,10 +43,10 @@ pub fn view(s: &State, t: Theme) -> El {
                 .press_on_return()
                 .center()
                 .shrink_by(0.0)
-                .h(24.0)
-                .px(8.0)
-                .fill(if active { t.card } else { Color::TRANSPARENT })
-                .hover_fill(if active { t.card } else { t.hover })
+                .h(28.0)
+                .px(10.0)
+                .fill(if active { t.hover } else { Color::TRANSPARENT })
+                .hover_fill(t.hover)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     if s.tab != tab {
                         s.select_tab(tab);
@@ -73,19 +69,11 @@ pub fn view(s: &State, t: Theme) -> El {
         col()
             .key("settings-grid")
             .w_full()
-            .max_w(720.0)
+            .max_w(592.0)
             .min_h(0.0)
             .grow(1.0)
             .pt(WORKSPACE_TOP)
-            .child(
-                col()
-                    .w_full()
-                    .shrink_by(0.0)
-                    .gap(12.0)
-                    .items_start()
-                    .child(tabs)
-                    .child(hairline(t)),
-            )
+            .child(col().w_full().shrink_by(0.0).items_start().child(tabs))
             .child(crate::scroll(
                 col()
                     .w_full()
@@ -138,7 +126,7 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(label(title, BODY, t.row_ink).w_full().wrap_anywhere());
+        .child(label(title, LABEL, t.row_ink).w_full().wrap_anywhere());
     if !detail.is_empty() {
         left = left.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
     }
@@ -146,23 +134,14 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
         .key(title.to_owned())
         .w_full()
         .gap(8.0)
-        .px(8.0)
-        .py(4.0)
-        .min_h(30.0)
+        .min_h(32.0)
         .items_center()
         .child(left)
         .child(control.shrink_by(0.0))
 }
 
-fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
-    let mut group = col().w_full().radius(8.0).fill(t.well).border(1.0, t.rule);
-    for (index, row) in rows.into_iter().enumerate() {
-        if index > 0 {
-            group = group.child(hairline(t));
-        }
-        group = group.child(row);
-    }
-    group
+fn group(rows: impl IntoIterator<Item = El>) -> El {
+    col().w_full().gap(4.0).children(rows)
 }
 
 fn heading(title: &str, t: Theme) -> El {
@@ -173,8 +152,8 @@ fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
     col()
         .w_full()
         .gap(4.0)
-        .child(heading(title, t))
-        .child(group(rows, t))
+        .child(label(title, META, t.secondary))
+        .child(group(rows))
 }
 
 fn subsection(title: &str, body: El, t: Theme) -> El {
@@ -240,8 +219,6 @@ fn general(s: &State, t: Theme) -> El {
         )
         .child(
             ghost_icon("save-owner", "Save owner name", CHECK, t)
-                .fill(t.card)
-                .border(1.0, t.rule)
                 .disabled(s.field("owner-name").is_empty() || s.field("owner-name") == name)
                 .on_press(save_name),
         );
@@ -264,7 +241,7 @@ fn general(s: &State, t: Theme) -> El {
     };
     col()
         .w_full()
-        .gap(8.0)
+        .gap(16.0)
         .child(section(
             "Identity",
             [pair("Owner name", "", name_control, t)],
@@ -298,7 +275,7 @@ fn general(s: &State, t: Theme) -> El {
 
 fn permissions(s: &State, t: Theme) -> El {
     let doc = s.doc("grants");
-    let pane = col().w_full().gap(8.0).child(section(
+    let pane = col().w_full().gap(16.0).child(section(
         "Connections",
         [
             pair(
@@ -423,10 +400,6 @@ fn preference_options(
         .focus_group()
         .tab_always(true)
         .gap(2.0)
-        .padding(3.0)
-        .radius(7.0)
-        .fill(t.fill)
-        .border(1.0, t.rule)
         .children(options.map(|(name, value)| {
             let active = current == value;
             action(name, t)
@@ -435,9 +408,9 @@ fn preference_options(
                 .focus_selected(active)
                 .press_on_return()
                 .center()
-                .h(23.0)
+                .h(28.0)
                 .px(8.0)
-                .fill(if active { t.card } else { Color::TRANSPARENT })
+                .fill(if active { t.hover } else { Color::TRANSPARENT })
                 .child(label(name, META, if active { t.ink } else { t.secondary }))
                 .on_press(move |s: &mut State| patch(s, json!({"appearance": {(key): value}})))
         }))
@@ -451,7 +424,7 @@ fn integrations(s: &State, t: Theme) -> El {
         );
     }
     let doc = s.doc("connections");
-    let mut pane = col().w_full().gap(8.0);
+    let mut pane = col().w_full().gap(12.0);
     if doc.is_null() {
         pane = pane.child(loading(s, "connections", t));
     } else {
@@ -504,7 +477,7 @@ fn integrations(s: &State, t: Theme) -> El {
                     .child(label("Accounts", ROW_TITLE, t.ink).grow(1.0))
                     .child(refresh("connections", t)),
             )
-            .child(group(rows, t));
+            .child(group(rows));
         if doc["restart_required"] == true {
             pane = pane.child(paragraph(
                 "Restart Bud to use the updated accounts.",
@@ -539,15 +512,14 @@ fn memory(s: &State, t: Theme) -> El {
                 .key(format!("memory-{id}"))
                 .w_full()
                 .gap(4.0)
-                .px(8.0)
-                .py(5.0)
+                .py(4.0)
                 .child(paragraph(text, t.ink).wrap_anywhere());
             if !detail.is_empty() {
                 note = note.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
             }
             Some(note)
         });
-    let notes = group(rows, t);
+    let notes = group(rows);
     col()
         .w_full()
         .gap(8.0)
@@ -586,27 +558,24 @@ fn computers(s: &State, t: Theme) -> El {
     if machines.is_empty() {
         return pane;
     }
-    pane.child(group(
-        machines.iter().map(|machine| {
-            let connected = machine["online"] == true;
-            pair(
-                string(machine, "name"),
-                "",
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .child(dot(if connected { t.good } else { t.muted }, 6.0))
-                    .child(label(
-                        if connected { "Online" } else { "Offline" },
-                        META,
-                        t.secondary,
-                    )),
-                t,
-            )
-            .key(string(machine, "id"))
-        }),
-        t,
-    ))
+    pane.child(group(machines.iter().map(|machine| {
+        let connected = machine["online"] == true;
+        pair(
+            string(machine, "name"),
+            "",
+            row()
+                .items_center()
+                .gap(7.0)
+                .child(dot(if connected { t.good } else { t.muted }, 6.0))
+                .child(label(
+                    if connected { "Online" } else { "Offline" },
+                    META,
+                    t.secondary,
+                )),
+            t,
+        )
+        .key(string(machine, "id"))
+    })))
 }
 
 pub fn preview(s: &mut State) {
@@ -684,6 +653,31 @@ mod tests {
         rt.frame(0.016);
         assert!(matches!(rt.state.tab, Tab::Permissions));
         assert!(focused(&rt, "permissions-integrations"));
+    }
+
+    #[test]
+    fn settings_uses_short_rows_and_readable_form_width_at_both_sizes() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview(&mut s);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.frame(0.0);
+            let ([left, _, width, _], _) = rt.presented("settings-grid").unwrap();
+            let ([row_x, y, _, h], _) = rt.presented("Strict approvals").unwrap();
+            let ([_, following, _, next_h], _) = rt.presented("Model access").unwrap();
+            let ([_, _, hit_w, hit_h], _) = rt.presented("manage-accounts").unwrap();
+            assert!((left - row_x).abs() < 0.5 && (width - 592.0).abs() < 0.5);
+            assert!((h - 32.0).abs() < 0.5 && (next_h - 32.0).abs() < 0.5);
+            assert!((following - y - h - 4.0).abs() < 0.5);
+            assert_eq!((hit_w, hit_h), (32.0, 32.0));
+            rt.click("Appearance");
+            rt.click("Dark");
+            assert!(rt.find("settings-tabs").is_some());
+        }
     }
 
     #[test]
