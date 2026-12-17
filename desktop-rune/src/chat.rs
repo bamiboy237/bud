@@ -758,6 +758,90 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
     Some(result)
 }
 
+fn failed_run(s: &State, t: Theme) -> Option<El> {
+    let run = s.snapshot.recent_runs.last()?;
+    if s.snapshot.run_active || run.status != "failed" {
+        return None;
+    }
+    // Provider responses can contain secrets or request data. Do not render reason,
+    // model IDs, or server/provider-supplied recovery prose.
+    let (title, advice, needs_account) = match run.kind.as_deref() {
+        Some("model_unavailable") => (
+            "The selected model isn’t available",
+            "Check model access, then resend your message.",
+            true,
+        ),
+        Some("auth" | "permission") => (
+            "The provider denied access",
+            "Check your connection or key, then resend your message.",
+            true,
+        ),
+        Some("quota" | "budget") => (
+            "The model budget was reached",
+            "Check your provider balance or choose another model before resending.",
+            true,
+        ),
+        Some("network" | "timeout" | "service" | "rate_limit") => (
+            "The model couldn’t reply",
+            "Try resending in a moment.",
+            false,
+        ),
+        Some("context_full") => (
+            "The request was too large for the model",
+            "Shorten your message or start a new chat.",
+            false,
+        ),
+        Some("content_filter") => (
+            "The model declined the request",
+            "Rephrase your message before sending it again.",
+            false,
+        ),
+        _ => (
+            "Bud couldn’t finish",
+            "Check the conversation before trying again.",
+            false,
+        ),
+    };
+    let needs_account = needs_account && !s.needs_onboarding;
+    let paused = s.snapshot.queue_paused && !s.snapshot.queued_messages.is_empty();
+    let action = if needs_account {
+        inline("Model access", t)
+            .key("run-failure-recovery")
+            .press_on_return()
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                crate::navigate_ui(s, tx, Page::Settings);
+                s.select_tab(crate::state::Tab::General);
+                tx.focus("manage-accounts", true);
+            })
+    } else {
+        inline("Back to message", t)
+            .key("run-failure-recovery")
+            .press_on_return()
+            .on_press(|_: &mut State, tx: &mut Tx| tx.focus("draft", true))
+    };
+    let mut card = col()
+        .key("run-failure")
+        .label(title)
+        .w_full()
+        .gap(4.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(t.rose_bg)
+        .child(label(title, LABEL, t.error).wrap_anywhere())
+        .child(label(advice, META, t.secondary).wrap_anywhere());
+    if paused {
+        card = card.child(
+            label(
+                "Later messages are paused. Resume when you’re ready.",
+                META,
+                t.secondary,
+            )
+            .wrap_anywhere(),
+        );
+    }
+    Some(card.child(row().child(action)))
+}
+
 pub fn composer(s: &State, t: Theme) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
@@ -837,6 +921,9 @@ pub fn composer(s: &State, t: Theme) -> El {
                         })),
                 ),
         );
+    }
+    if let Some(failure) = failed_run(s, t) {
+        dock = dock.child(failure);
     }
     if s.stream_error.is_some() {
         dock = dock.child(label(

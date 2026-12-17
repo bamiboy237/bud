@@ -129,6 +129,14 @@ pub struct Snapshot {
     #[serde(default)]
     pub background_items: Vec<Value>,
     pub queued_messages: Vec<Value>,
+    #[serde(default)]
+    pub recent_runs: Vec<RunOutcome>,
+}
+
+#[derive(Deserialize)]
+pub struct RunOutcome {
+    pub status: String,
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]

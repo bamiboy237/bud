@@ -81,7 +81,7 @@ def error_kind(exc: BaseException) -> ErrorKind:
         ),
         ((ai.ModelConnectionError, httpx.NetworkError), "network"),
         ((ai.ModelServerError, ai.ModelOverloadedError), "service"),
-        ((NoModelAvailable, ai.ModelUnavailableError), "model_unavailable"),
+        ((NoModelAvailable, ai.ModelUnavailableError, ai.ModelNotFoundError), "model_unavailable"),
         (ChatGPTError, "auth"),
         (AccountConnectionError, "account"),
         (SkillError, "skill"),

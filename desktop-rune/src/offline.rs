@@ -160,6 +160,86 @@ fn offline_flow() {
             s.doc("routines")["routines"][0]["status"] == status
         });
     }
+
+    let before_failure = rt.state.session.clone();
+    rt.click("New chat");
+    wait(&mut rt, "isolated failure chat", |s| {
+        s.session != before_failure
+    });
+    let failure_session = rt.state.session.clone();
+    rt.click("draft");
+    type_text(&mut rt, "Test provider model not found.");
+    rt.click("send");
+    wait(&mut rt, "provider terminal failure", |s| {
+        s.snapshot.queue_paused
+            && s.snapshot.recent_runs.last().is_some_and(|run| {
+                run.status == "failed" && run.kind.as_deref() == Some("model_unavailable")
+            })
+    });
+    assert!(rt.find("run-failure").is_some());
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("The selected model isn’t available") })
+    );
+    assert!(
+        !rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label().unwrap_or("").contains("OFFLINE_PROVIDER_BODY") })
+    );
+    let seq = rt.state.snapshot.last_seq;
+    assert_eq!(
+        rt.state
+            .snapshot
+            .transcript
+            .iter()
+            .filter(|turn| turn.role == "user")
+            .count(),
+        1
+    );
+    rt.click("run-failure-recovery");
+    assert!(rt.find("manage-accounts").is_some());
+    assert_eq!(
+        rt.state.snapshot.last_seq, seq,
+        "Model access must not retry automatically"
+    );
+    rt.update(move |s, _| s.open_chat(Some(failure_session)));
+    wait(&mut rt, "same failure survives reload", |s| {
+        s.snapshot
+            .recent_runs
+            .last()
+            .is_some_and(|run| run.status == "failed")
+    });
+    assert!(rt.find("run-failure").is_some());
+    rt.click("draft");
+    type_text(&mut rt, "Test recovery, no side effects.");
+    rt.click("send");
+    wait(&mut rt, "explicit retry unpauses and recovers", |s| {
+        !s.snapshot.queue_paused
+            && s.snapshot
+                .transcript
+                .iter()
+                .any(|turn| turn.role == "assistant" && turn.text.contains("Offline reply."))
+    });
+    assert!(rt.find("run-failure").is_none());
+    rt.click("draft");
+    type_text(&mut rt, "Test provider unauthorized.");
+    rt.click("send");
+    wait(&mut rt, "provider unauthorized", |s| {
+        s.snapshot.queue_paused
+            && s.snapshot
+                .recent_runs
+                .last()
+                .is_some_and(|run| run.status == "failed" && run.kind.as_deref() == Some("auth"))
+    });
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("The provider denied access") })
+    );
 }
 
 #[test]
