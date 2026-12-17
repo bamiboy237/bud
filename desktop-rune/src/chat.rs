@@ -1,52 +1,100 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
-use rune::{
-    El, GrowthSpec, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input, tok::motion,
-};
+use reqwest::Method;
+use rune::{El, Key, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input};
 use serde_json::{Value, json};
 
 use crate::{
-    state::{Activity, ModelMenu, Page, State, items, string},
+    actions::{ComponentAction, dispatch},
+    cards,
+    components::{permission_card, receipt_card, render_surface, task_bar},
+    state::{Activity, Page, State, items, string},
     theme::{
-        BODY, CHEVRON, LABEL, MARKDOWN_WEIGHT, META, ROW_TITLE, Theme, action, button, card,
-        content, dot, hairline, icon, inline, input, label, paragraph, space,
+        EMAIL_BODY as BODY, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META,
+        Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, space,
     },
 };
 
-const TOOL: &str = "M4 5h12v10H4z M6.8 8l2 2-2 2 M10.5 12h2.7";
 const SEND: &str = "M10 15V5 M5.5 9.5 10 5l4.5 4.5";
 
 pub fn view(s: &State, t: Theme) -> El {
-    let mut timeline = content(592.0).pt(32.0).pb(20.0).gap(17.0);
-    let mut activities = s.activities.iter().peekable();
+    if let Some(view) = crate::artifacts::view(s, t) {
+        return view;
+    }
+    if let Some(detail) = task_detail(s, t) {
+        return detail;
+    }
+    let mut timeline = content(720.0).pt(32.0).pb(20.0).gap(28.0);
+    let mut activities = s.activities.as_slice();
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
         let key = format!(
             "turn-{}",
             turn.seq
                 .map_or_else(|| format!("local-{index}"), |seq| seq.to_string())
         );
-        while let Some(call) = activities.next_if(|call| turn.seq.is_some_and(|seq| call.seq < seq))
+        let count = activities.partition_point(|call| turn.seq.is_some_and(|seq| call.seq < seq));
+        let (group, following) = activities.split_at(count);
+        activities = following;
+        if turn.role == "user"
+            && (index == 0 || s.snapshot.transcript[index - 1].role != "assistant")
+            && let Some(drafts) = turn
+                .message_id
+                .as_ref()
+                .and_then(|id| s.previous_mail.get(id))
         {
-            timeline = timeline.child(activity(s, call, t));
+            timeline =
+                timeline.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
         }
-        timeline = timeline.child(if turn.role == "user" {
-            row().key(key).w_full().justify_end().child(
-                label(&turn.text, BODY, t.prose)
-                    .max_w(475.0)
-                    .wrap()
+        let mut block = if turn.role == "user" {
+            if let Some(activity) = cards::activity(s, group, t) {
+                timeline = timeline.child(activity);
+            }
+            col().key(key).w_full().items_end().gap(6.0).child(
+                label(&turn.text, BODY, t.ink)
+                    .key("user-bubble")
+                    .max_w(540.0)
+                    .wrap_anywhere()
                     .selectable(true)
-                    .px(14.0)
-                    .py(9.0)
-                    .radius(10.0)
-                    .fill(t.fill),
+                    .px(16.0)
+                    .py(12.0)
+                    .radius(16.0)
+                    .fill(t.user_bubble),
             )
         } else {
-            col()
-                .child(markdown(s, &key, &turn.text, t))
-                .key(key)
-                .w_full()
-        });
+            let mut block = col().key(key.clone()).w_full().gap(12.0);
+            if let Some(activity) = cards::activity(s, group, t) {
+                block = block.child(activity);
+            }
+            block = block.child(markdown(s, &key, &turn.text, t));
+            if let Some(drafts) = s
+                .snapshot
+                .transcript
+                .get(index + 1)
+                .filter(|next| next.role == "user")
+                .and_then(|next| next.message_id.as_ref())
+                .and_then(|id| s.previous_mail.get(id))
+            {
+                block = block.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
+            }
+            for receipt in &turn.approval_receipts {
+                block = block.child(receipt_card(s, receipt, t));
+            }
+            if !turn.browser_frames.is_empty() {
+                block = block.child(
+                    inline("Open browser", t)
+                        .key(format!("browser-{key}"))
+                        .on_press(|s: &mut State| s.navigate(Page::Browser)),
+                );
+            }
+            block
+        };
+        for file in &turn.attachments {
+            block = block.child(attachment(file, t));
+        }
+        timeline = timeline.child(block);
     }
-    timeline = timeline.children(activities.map(|call| activity(s, call, t)));
+    if let Some(activity) = cards::activity(s, activities, t) {
+        timeline = timeline.child(activity);
+    }
     if !s.stream.is_empty() {
         timeline = timeline.child(
             col().key("live-reply").w_full().gap(5.0).child(markdown(
@@ -62,52 +110,91 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
     for card in &s.snapshot.pending_approvals {
-        timeline = timeline.child(approval(s, card, t));
-    }
-    for item in &s.snapshot.pending_setup {
-        let capability = string(item, "capability");
-        let site = string(item, "url").to_owned();
-        let check = format!("setup/{capability}/check");
-        let cancel = format!("setup/{capability}/cancel");
-        let mut actions = row().gap(8.0).child(
-            button("Dismiss setup", t, false)
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| s.session_action(&cancel, None)),
-        );
-        if !site.is_empty() {
-            actions = actions.child(button("Open setup", t, false).on_press(
-                move |s: &mut State, tx: &mut rune::Tx| crate::onboarding::open_link(s, tx, &site),
-            ));
+        let id = format!("approval:{}", string(card, "approval_id"));
+        if s.snoozed.contains(&id) {
+            timeline = timeline.child(
+                restore(id, "Review snoozed request", t)
+                    .key(format!("review-{}", string(card, "approval_id"))),
+            );
+            continue;
         }
         timeline = timeline.child(
-            card(t)
-                .key(format!("setup-{capability}"))
-                .gap(8.0)
-                .padding(15.0)
-                .child(label(string(item, "label"), LABEL, t.ink))
-                .child(paragraph(string(item, "reason"), t.secondary))
-                .child(
-                    actions.child(
-                        button("Check connection", t, true)
-                            .disabled(s.busy)
-                            .on_press(move |s: &mut State| s.session_action(&check, None)),
-                    ),
-                ),
+            col()
+                .w_full()
+                .key(format!("review-{}", string(card, "approval_id")))
+                .max_w(512.0)
+                .child(cards::approval(s, card, t)),
         );
     }
-    if s.snapshot.run_active && s.stream.is_empty() {
+    for item in &s.snapshot.pending_setup {
+        timeline = timeline.child(permission_card(s, item, t));
+    }
+    for surface in s
+        .snapshot
+        .surfaces
+        .iter()
+        .filter(|surface| matches!(string(surface, "surface"), "" | "chat" | "both"))
+    {
+        let id = crate::home::surface_key(&s.session, surface);
+        let result = if s.snoozed.contains(&id) {
+            restore(id, string(surface, "title"), t)
+        } else {
+            render_surface(s, surface, t)
+        };
+        timeline = timeline.child(
+            col()
+                .key(format!("result-{}", string(surface, "surface_id")))
+                .w_full()
+                .child(result),
+        );
+    }
+    if s.snapshot.run_active
+        && !crate::file_flow::has_active_surface(s)
+        && s.stream.is_empty()
+        && s.snapshot.pending_approvals.is_empty()
+        && s.snapshot.pending_setup.is_empty()
+    {
         timeline = timeline.child(
             row()
                 .key("working")
                 .items_center()
                 .gap(8.0)
                 .child(dot(t.accent, 5.0))
-                .child(label("Working…", META, t.secondary)),
+                .child(label(
+                    activities
+                        .iter()
+                        .rev()
+                        .find(|call| call.result.is_none())
+                        .map_or("Working…", |call| cards::active_step(&call.title)),
+                    META,
+                    t.secondary,
+                )),
+        );
+    } else if !s.snapshot.run_active
+        && matches!(
+            s.snapshot.status.as_str(),
+            "failed" | "cancelled" | "interrupted"
+        )
+    {
+        timeline = timeline.child(
+            label(
+                Theme::lifecycle_label(&s.snapshot.status),
+                META,
+                t.secondary,
+            )
+            .key("session-status"),
         );
     } else if s.snapshot.transcript.is_empty()
         && s.activities.is_empty()
+        && !s
+            .snapshot
+            .surfaces
+            .iter()
+            .any(|surface| matches!(string(surface, "surface"), "" | "chat" | "both"))
+        && s.stream.is_empty()
         && s.snapshot.pending_approvals.is_empty()
         && s.snapshot.pending_setup.is_empty()
+        && s.snapshot.queued_messages.is_empty()
     {
         timeline = timeline.child(
             label("Start a conversation", BODY, t.secondary)
@@ -116,33 +203,310 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
 
-    col()
-        .w_full()
-        .min_h(0.0)
-        .grow(1.0)
-        .items_center()
+    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center().child(
+        col()
+            .key("transcript")
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec::stick_bottom())
+            .child(timeline),
+    );
+    if let Some(tasks) = task_bar(s, t) {
+        root = root.child(
+            content(720.0)
+                .pb(6.0)
+                .max_h(100.0)
+                .scroll(ScrollSpec::default())
+                .child(tasks),
+        );
+    }
+    root.child(composer(s, t))
+}
+
+fn attachment(file: &Value, t: Theme) -> El {
+    let id = string(file, "id").to_owned();
+    let name = string(file, "name").to_owned();
+    action(&format!("Open {name}"), t)
+        .key(format!("attachment-{id}"))
+        .max_w(420.0)
+        .gap(6.0)
+        .px(10.0)
+        .py(5.0)
+        .radius(t.radius.sm)
+        .fill(t.well)
+        .child(icon(ICON_FILE, t.secondary))
+        .child(label(&name, META, t.prose).min_w(0.0).truncate_fade())
+        .on_press(move |s: &mut State| s.open_attachment(&id, &name))
+}
+
+fn restore(id: String, title: &str, t: Theme) -> El {
+    inline(&format!("Restore · {title}"), t)
+        .key(format!("chat-restore-{id}"))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                ComponentAction::RestoreItem {
+                    item_id: id.clone(),
+                },
+            );
+        })
+}
+
+pub(crate) fn open_task(s: &mut State, tid: i64) {
+    if tid <= 0 || !s.snapshot.tasks.iter().any(|task| task["task_id"] == tid) {
+        return;
+    }
+    let session = s.session.clone();
+    s.mutate(
+        Method::GET,
+        format!("sessions/{session}/tasks/{tid}"),
+        None,
+        None,
+        move |s, mut doc, _| {
+            if session != s.session || s.page != Page::Chat {
+                return;
+            }
+            if doc["task"]["task_id"] != tid {
+                s.error = Some("Couldn’t load this task.".into());
+                return;
+            }
+            doc["parent"] = json!(session);
+            s.docs.insert("task-detail", doc);
+        },
+    );
+}
+
+fn task_detail(s: &State, t: Theme) -> Option<El> {
+    let detail = s.doc("task-detail");
+    let task = &detail["task"];
+    let tid = task["task_id"].as_i64()?;
+    if string(detail, "parent") != s.session {
+        return None;
+    }
+    let brief = &detail["brief"];
+    let mut body = content(720.0)
+        .key("task-detail")
+        .py(24.0)
+        .gap(14.0)
         .child(
-            col()
-                .key("transcript")
+            row()
                 .w_full()
-                .grow(1.0)
-                .shrink()
-                .min_h(0.0)
                 .items_center()
-                .scroll(ScrollSpec::stick_bottom())
-                .child(timeline),
+                .child(
+                    ghost_icon("task-back", "Back to chat", crate::theme::ICON_BACK, t)
+                        .key("task-back")
+                        .on_press(|s: &mut State| {
+                            s.docs.remove("task-detail");
+                        }),
+                )
+                .child(space())
+                .child(
+                    ghost_icon(
+                        "task-refresh",
+                        "Refresh task",
+                        crate::theme::ICON_REFRESH,
+                        t,
+                    )
+                    .key("task-refresh")
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| open_task(s, tid)),
+                ),
         )
-        .child(composer(s, t))
+        .child(label(string(task, "title"), LABEL, t.ink).wrap_anywhere())
+        .child(label(
+            Theme::lifecycle_label(string(task, "status")),
+            META,
+            t.secondary,
+        ));
+    for (name, value) in [
+        ("Waiting", string(task, "stalled")),
+        ("Goal", string(brief, "goal")),
+        ("Expected result", string(brief, "expected_result")),
+        ("Outcome", string(task, "outcome")),
+        ("Result", string(task, "result")),
+        ("Report", string(task, "report")),
+    ] {
+        if !value.is_empty() {
+            body = body
+                .child(label(name, META, t.secondary))
+                .child(markdown(s, name, value, t));
+        }
+    }
+    for file in items(&task["artifacts"]) {
+        body = body.child(
+            label(string(file, "path"), META.mono(), t.prose)
+                .wrap_anywhere()
+                .selectable(true),
+        );
+    }
+    let target = string(task, "session_id").to_owned();
+    if !target.is_empty() && target != s.session {
+        body = body.child(
+            inline("Open task conversation", t)
+                .key("task-conversation")
+                .disabled(s.busy || s.sending)
+                .on_press(move |s: &mut State| {
+                    s.docs.remove("task-detail");
+                    s.open_chat(Some(target.clone()));
+                }),
+        );
+    }
+    for turn in items(&detail["conversation"]["transcript"]) {
+        body = body
+            .child(hairline(t))
+            .child(label(
+                if string(turn, "role") == "user" {
+                    "You"
+                } else {
+                    "Bud"
+                },
+                META,
+                t.secondary,
+            ))
+            .child(
+                label(string(turn, "text"), BODY, t.prose)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+    }
+    Some(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .scroll(ScrollSpec::default())
+            .child(body),
+    )
+}
+
+fn update_queue(s: &mut State, session: &str, id: &str, field: &str, remove: bool) {
+    if session != s.session
+        || !crate::schema::valid_id(id, 128)
+        || !s
+            .snapshot
+            .queued_messages
+            .iter()
+            .any(|item| string(item, "message_id") == id)
+    {
+        return;
+    }
+    let text = s.field(field).trim().to_owned();
+    if !remove && text.is_empty() {
+        return;
+    }
+    let (method, body, confirmed) = if remove {
+        (Method::DELETE, None, "cancelled")
+    } else {
+        (Method::PATCH, Some(json!({"text": text})), "edited")
+    };
+    let key = field.to_owned();
+    s.mutate(
+        method,
+        format!("sessions/{session}/queue/{id}"),
+        body,
+        None,
+        move |s, result, _| {
+            if result[confirmed] != true {
+                s.error = Some("This message is no longer queued.".into());
+            } else if remove || s.field(&key).trim() == text {
+                s.fields.remove(&key);
+            }
+        },
+    );
+}
+
+fn queued_message(s: &State, item: &Value, t: Theme) -> El {
+    let id = string(item, "message_id").to_owned();
+    let key = format!("queued:{}:{id}", s.session);
+    let session = s.session.clone();
+    let original = string(item, "text").to_owned();
+    let mut bar = row()
+        .key(format!("queue-message-{id}"))
+        .w_full()
+        .items_center()
+        .gap(6.0);
+    if s.fields.contains_key(&key) {
+        let save_key = key.clone();
+        let field = crate::theme::input(s, &key, "Edit queued message", t).max_len(100_000);
+        bar = bar
+            .child(auto_grow(field, 1, 3).w(0.0).grow(1.0).min_w(0.0))
+            .child(
+                ghost_icon(
+                    format!("queue-save-{id}"),
+                    "Save queued message",
+                    crate::theme::CHECK,
+                    t,
+                )
+                .disabled(s.busy || s.field(&key).trim().is_empty() || s.field(&key) == original)
+                .on_press(move |s: &mut State| update_queue(s, &session, &id, &save_key, false)),
+            )
+            .child(
+                ghost_icon(
+                    format!("queue-cancel-{key}"),
+                    "Cancel editing",
+                    crate::theme::ICON_CLOSE,
+                    t,
+                )
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| {
+                    s.fields.remove(&key);
+                }),
+            );
+    } else {
+        let edit_key = key.clone();
+        bar = bar
+            .child(
+                label(format!("Queued · {original}"), META, t.secondary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .max_lines(2),
+            )
+            .child(
+                ghost_icon(
+                    format!("queue-edit-{id}"),
+                    "Edit queued message",
+                    ICON_COMPOSE,
+                    t,
+                )
+                .disabled(s.busy)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.fields.insert(edit_key.clone(), TextEdit::new(&original));
+                    tx.focus(&edit_key, false);
+                }),
+            )
+            .child(
+                ghost_icon(
+                    format!("queue-remove-{id}"),
+                    "Remove queued message",
+                    ICON_CLOSE,
+                    t,
+                )
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| update_queue(s, &session, &id, &key, true)),
+            );
+    }
+    col().w_full().gap(4.0).child(bar).children(
+        items(&item["attachments"])
+            .iter()
+            .map(|file| attachment(file, t)),
+    )
 }
 
 pub fn composer(s: &State, t: Theme) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
-    let enabled = !s.sending && !s.busy && !s.draft.text.trim().is_empty();
+    let enabled = s.can_send();
+    let custom = crate::questions::custom_answer_id(s);
     let hint = if active {
         "Send a follow-up"
     } else {
-        "Ask Bud"
+        "Ask Bud…"
     };
     let field = text_input(&s.draft, BODY)
         .key("draft")
@@ -159,41 +523,79 @@ pub fn composer(s: &State, t: Theme) -> El {
         .key("send")
         .help("Send")
         .disabled(!enabled)
-        .size(28.0, 28.0)
+        .size(32.0, 32.0)
         .shrink_by(0.0)
-        .radius(8.0)
+        .radius(16.0)
         .center()
-        .fill(if enabled { t.ink } else { t.strong_rule })
-        .hover_fill(t.ink.alpha(0.87))
-        .press_fill(t.ink.alpha(0.76))
-        .press_scale(0.93)
-        .child(icon(SEND, if enabled { t.inverted } else { t.secondary }))
+        .fill(if enabled { t.primary } else { t.send_idle })
+        .hover_fill(t.primary.alpha(0.87))
+        .press_fill(t.primary.alpha(0.76))
+        .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
         .on_press(State::send_message);
-    let mut dock = content(592.0).key("composer-dock").pb(16.0).gap(8.0);
-    if let Some(error) = &s.stream_error {
-        dock = dock.child(label(format!("{error} Reconnecting…"), META, t.secondary).wrap());
-    }
-    let mut footer = row()
-        .w_full()
-        .gap(5.0)
-        .items_center()
-        .px(4.0)
-        .child(crate::settings::model_trigger(s, ModelMenu::Composer, t))
-        .child(space());
-    if s.page == Page::Chat && (active || paused || !s.snapshot.queued_messages.is_empty()) {
-        for item in &s.snapshot.queued_messages {
-            dock = dock.child(
-                label(
-                    format!("Queued · {}", string(item, "text")),
-                    META,
-                    t.secondary,
-                )
-                .key(string(item, "message_id"))
+    let mut dock = content(720.0).key("composer-dock").pb(24.0).gap(8.0);
+    if !s.attachments.is_empty() {
+        dock = dock.child(
+            col()
+                .key("staged-files")
                 .w_full()
-                .wrap(),
-            );
-        }
-        footer = footer.child(
+                .max_h(76.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(6.0)
+                        .children(s.attachments.iter().map(|file| {
+                            let id = file.id.clone();
+                            row()
+                                .key(format!("staged-{id}"))
+                                .items_center()
+                                .max_w(220.0)
+                                .gap(6.0)
+                                .pl(8.0)
+                                .radius(t.radius.sm)
+                                .fill(t.well)
+                                .child(icon(ICON_FILE, t.secondary))
+                                .child(label(&file.name, META, t.prose).min_w(0.0).truncate_fade())
+                                .child(
+                                    ghost_icon(
+                                        format!("remove-{id}"),
+                                        format!("Remove {}", file.name),
+                                        ICON_CLOSE,
+                                        t,
+                                    )
+                                    .disabled(s.sending)
+                                    .on_press(move |s: &mut State| s.remove_attachment(&id)),
+                                )
+                        })),
+                ),
+        );
+    }
+    if s.stream_error.is_some() {
+        dock = dock.child(label(
+            "Reconnecting to this conversation…",
+            META,
+            t.secondary,
+        ));
+    }
+    let mut controls = row().items_center().gap(4.0).shrink_by(0.0);
+    let queue = &s.snapshot.queued_messages;
+    if !queue.is_empty() {
+        dock = dock.child(
+            col()
+                .w_full()
+                .max_h(110.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .children(queue.iter().map(|item| queued_message(s, item, t))),
+                ),
+        );
+    }
+    if paused || !queue.is_empty() {
+        controls = controls.child(
             inline(if paused { "Resume" } else { "Pause" }, t)
                 .help(if paused {
                     "Resume queued messages"
@@ -201,275 +603,151 @@ pub fn composer(s: &State, t: Theme) -> El {
                     "Pause queued messages"
                 })
                 .disabled(s.busy)
-                .on_press(move |s: &mut State| {
-                    s.session_action(
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
                         if paused {
-                            "queue/resume"
+                            ComponentAction::ResumeQueue
                         } else {
-                            "queue/pause"
+                            ComponentAction::PauseQueue
                         },
-                        None,
-                    );
+                    )
                 }),
         );
-        if active {
-            footer = footer.child(
-                inline("Stop", t)
-                    .disabled(s.busy)
-                    .on_press(|s: &mut State| s.session_action("stop", None)),
-            );
-        }
+    }
+    if active {
+        controls = controls.child(
+            action("Stop", t)
+                .help("Stop")
+                .size(32.0, 32.0)
+                .radius(16.0)
+                .center()
+                .fill(t.primary)
+                .hover_fill(t.primary.alpha(0.87))
+                .press_fill(t.primary.alpha(0.76))
+                .child(rune::el().size(12.0, 12.0).radius(3.0).fill(t.on_primary))
+                .disabled(s.busy)
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    dispatch(s, tx, ComponentAction::StopSession)
+                }),
+        );
+    }
+    let shell = crate::theme::glass_with_light_opacity(row(), t, 24.0, 0.76)
+        .shadow(5.0, 18.0, t.ink.alpha(if t.dark { 0.02 } else { 0.09 }))
+        .key("composer")
+        .w_full()
+        .items_end()
+        .min_h(48.0)
+        .pl(14.0)
+        .pr(10.0)
+        .py(8.0)
+        .gap(10.0)
+        .focus_within_ring(1.0, 0.0, t.interaction.focus_ring);
+    if let Some(id) = custom {
+        return dock.child(custom_composer(s, t, id, shell, controls));
     }
     dock.child(
-        col()
-            .key("composer")
-            .w_full()
-            .gap(10.0)
-            .px(6.0)
-            .pt(11.0)
-            .pb(7.0)
-            .radius(12.0)
-            .fill(t.composer)
-            .border(1.0, t.composer_border)
-            .focus_within_ring(1.0, 0.0, t.accent)
-            .child(auto_grow(field, 1, 5).min_w(0.0).px(7.0))
-            .child(footer.child(send)),
+        shell
+            .on_drop_files(State::drop_attachments)
+            .child(
+                ghost_icon("attach-files", "Add attachment", crate::theme::ICON_PLUS, t)
+                    .size(32.0, 32.0)
+                    .radius(16.0)
+                    .disabled(s.sending || s.attachments.len() >= 5 || s.session.is_empty())
+                    .on_press(State::pick_attachments),
+            )
+            .child(
+                auto_grow(field, 1, 7)
+                    .max_h(160.0)
+                    .mb(4.5)
+                    .key("draft-viewport")
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                if active && s.draft.text.trim().is_empty() && s.attachments.is_empty() {
+                    controls
+                } else {
+                    controls.child(send)
+                },
+            ),
     )
 }
 
-fn activity(s: &State, call: &Activity, t: Theme) -> El {
-    let seq = call.seq;
-    let open = s.disclosed.contains(&seq);
-    let title = call.title.replace('_', " ");
-    let summary = match call.result.as_ref().map(|(outcome, _)| outcome.as_str()) {
-        Some("success") => "Completed",
-        Some("failed") => "Failed",
-        Some("denied") => "Denied",
-        Some("retried") => "Retried",
-        Some(_) => "Returned",
-        None => "Requested",
-    };
-    let trigger = action(&title, t)
-        .key("activity-trigger")
-        .w_full()
-        .h(29.0)
-        .gap(8.0)
-        .px(8.0)
-        .a11y_selected(open)
-        .label(format!(
-            "{title}, {summary}, {}",
-            if open { "expanded" } else { "collapsed" }
-        ))
-        .child(icon(TOOL, t.rail_icon))
-        .child(label(title, LABEL, t.row_ink).truncate_fade())
-        .child(label(summary, META, t.muted))
-        .child(space())
-        .child(
-            icon(CHEVRON, t.muted)
-                .key("disclosure")
-                .size(12.0, 12.0)
-                .rotate(if open { std::f32::consts::PI } else { 0.0 })
-                .rotate_motion(motion::SNAPPY),
-        )
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if !s.disclosed.remove(&seq) {
-                s.disclosed.insert(seq);
+fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El {
+    let key = format!("custom-answer-{id}");
+    let empty = TextEdit::default();
+    let edit = s.fields.get(&key).unwrap_or(&empty);
+    let enabled = !s.busy && !s.sending && !edit.text.trim().is_empty();
+    let submit = {
+        let key = key.clone();
+        let id = id.to_owned();
+        move |s: &mut State, tx: &mut Tx| {
+            if !s.sending && crate::questions::custom_answer_id(s) == Some(id.as_str()) {
+                let answer = s.field(&key).to_owned();
+                crate::questions::submit_custom_answer(s, tx, &id, &answer);
             }
-            tx.animated();
-        });
-    let mut row = col()
-        .key(format!("activity-{seq}"))
+        }
+    };
+    let cancel = |s: &mut State, tx: &mut Tx| {
+        if !s.busy {
+            crate::questions::cancel_custom_answer(s);
+            tx.focus("draft", false);
+        }
+    };
+    let field = text_input(edit, BODY)
+        .key(key.clone())
+        .label("Your answer")
+        .placeholder("Your answer…", t.muted)
+        .color(t.prose)
+        .caret(t.ink, t.accent.alpha(0.22))
+        .max_len(2_000)
+        .min_h(23.0)
         .w_full()
-        .gap(4.0)
-        .growth(GrowthSpec {
-            spring: motion::SNAPPY,
-            ..Default::default()
+        .disabled(s.busy)
+        .on_edit(move |s: &mut State| s.fields.entry(key.clone()).or_default())
+        .on_submit(submit.clone());
+    shell
+        .fill(t.card)
+        .min_h(50.0)
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if event.key == Key::Escape && !s.busy {
+                cancel(s, tx);
+                return true;
+            }
+            false
         })
-        .child(trigger);
-    if open {
-        let mut details = col()
-            .key("activity-details")
-            .w_full()
-            .gap(7.0)
-            .padding(9.0)
-            .ml(8.0)
-            .radius(6.0)
-            .fill(t.well)
-            .border(1.0, t.rule);
-        if !call.args.is_null() {
-            details = details.child(
-                label(
-                    serde_json::to_string_pretty(&call.args).unwrap_or_default(),
-                    META.mono(),
-                    t.prose,
-                )
-                .w_full()
-                .wrap_anywhere()
-                .selectable(true),
-            );
-        }
-        if let Some((_, result)) = &call.result {
-            details = details.child(
-                label(result, META.mono(), t.secondary)
-                    .w_full()
-                    .wrap_anywhere()
-                    .selectable(true),
-            );
-        }
-        row = row.child(details);
-    }
-    row
-}
-
-fn approval(s: &State, approval: &Value, t: Theme) -> El {
-    let id = string(approval, "approval_id");
-    let tool = string(approval, "tool");
-    let mut card = card(t)
-        .key(format!("approval-{id}"))
-        .max_w(460.0)
-        .gap(10.0)
-        .padding(12.0);
-    if tool == "ask_user" {
-        return card
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(dot(t.accent, 6.0))
-                    .child(label("Question", LABEL, t.ink)),
+        .child(
+            ghost_icon(
+                "cancel-custom-answer",
+                "Cancel custom answer",
+                ICON_CLOSE,
+                t,
             )
-            .child(question(s, approval, t));
-    }
-
-    let preview = &approval["preview"];
-    let title = match tool {
-        "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".to_owned(),
-        "GMAIL_REPLY_TO_THREAD" => "Reply to email".to_owned(),
-        _ => tool.to_lowercase().replace('_', " "),
-    };
-    card = card.child(
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(dot(t.accent, 6.0))
-            .child(label(title, ROW_TITLE, t.row_ink))
-            .child(space())
-            .child(label("Approval required", META, t.muted)),
-    );
-    let mut details = Vec::new();
-    if let Some(subject) = preview["subject"].as_str() {
-        details.push(label(subject, ROW_TITLE, t.row_ink).w_full().wrap());
-    }
-    for (key, name) in [("to", "To"), ("cc", "Cc"), ("bcc", "Bcc")] {
-        let recipients: Vec<_> = items(&preview["messages"])
-            .iter()
-            .flat_map(|message| items(&message[key]))
-            .filter_map(Value::as_str)
-            .collect();
-        if !recipients.is_empty() {
-            details.push(label(format!("{name}  {}", recipients.join(", ")), META, t.muted).wrap());
-        }
-    }
-    let body = preview["proposed_body_text"]
-        .as_str()
-        .or(preview["unavailable_reason"].as_str());
-    if let Some(body) = body {
-        details.push(paragraph(body, t.prose).selectable(true));
-    } else if let Some(args) = approval["args"].as_object() {
-        details.extend(args.iter().map(|(key, value)| {
-            let value = value
-                .as_str()
-                .map_or_else(|| value.to_string(), str::to_owned);
-            paragraph(format!("{}  {value}", key.replace('_', " ")), t.prose).selectable(true)
-        }));
-    }
-    if !details.is_empty() {
-        card = card.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(8.0)
-                .fill(t.well)
-                .border(1.0, t.rule)
-                .children(details),
-        );
-    }
-    card.child(row().justify_end().gap(8.0).children([("Deny", false), ("Approve", true)].map(|(title, approved)| {
-        let endpoint = format!("approvals/{id}");
-        button(title, t, approved).disabled(s.busy).on_press(move |s: &mut State| {
-            s.session_action(&endpoint, Some(json!({"approved": approved, "origin": {"channel": "desktop", "client_id": "bud-rune"}})));
-        })
-    })))
+            .size(32.0, 32.0)
+            .disabled(s.busy)
+            .on_press(cancel),
+        )
+        .child(auto_grow(field, 1, 5).mb(4.5).w(0.0).grow(1.0).min_w(0.0))
+        .child(
+            controls.child(
+                action("Send answer", t)
+                    .key("send-custom-answer")
+                    .help("Send answer")
+                    .size(32.0, 32.0)
+                    .radius(16.0)
+                    .center()
+                    .fill(if enabled { t.primary } else { t.send_idle })
+                    .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
+                    .disabled(!enabled)
+                    .on_press(submit),
+            ),
+        )
 }
 
-fn question(s: &State, approval: &Value, t: Theme) -> El {
-    let id = string(approval, "approval_id");
-    let args = &approval["args"];
-    let legacy;
-    let questions = if args["questions"].is_array() {
-        items(&args["questions"])
-    } else {
-        legacy = [json!({"header": "Question", "question": args["question"],
-            "options": items(&args["choices"]).iter().map(|v| json!({"label":v})).collect::<Vec<_>>()})];
-        &legacy
-    };
-
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .padding(9.0)
-        .radius(8.0)
-        .fill(t.well)
-        .border(1.0, t.rule);
-    let mut answers = Vec::new();
-    let mut complete = true;
-    for (index, question) in questions.iter().enumerate() {
-        let key = format!("answer-{id}-{index}");
-        let multi = question["multi_select"] == true;
-        let selected = s.choices.get(&key).cloned().unwrap_or_default();
-        let custom = s.field(&key);
-        complete &= !selected.is_empty() || !custom.is_empty();
-        answers.push(json!({"header": question["header"],
-            "selected": if custom.is_empty() { selected.clone() } else { Vec::new() },
-            "custom": (!custom.is_empty()).then_some(custom)}));
-
-        let mut options = row().gap(6.0).flex_wrap();
-        for option in items(&question["options"]) {
-            let value = string(option, "label").to_owned();
-            let active = selected.contains(&value) && custom.is_empty();
-            let key = key.clone();
-            options = options.child(
-                button(&value, t, active)
-                    .help(string(option, "description"))
-                    .on_press(move |s: &mut State| {
-                        s.fields.remove(&key);
-                        let picked = s.choices.entry(key.clone()).or_default();
-                        if let Some(index) = picked.iter().position(|v| v == &value) {
-                            picked.remove(index);
-                        } else {
-                            if !multi {
-                                picked.clear();
-                            }
-                            picked.push(value.clone());
-                        }
-                    }),
-            );
-        }
-        body = body
-            .child(paragraph(string(question, "question"), t.ink))
-            .child(options)
-            .child(input(s, key, "Your answer", t).w_full().single_line());
-    }
-    let endpoint = format!("approvals/{id}/answer");
-    body.child(row().justify_end().child(button("Answer", t, true).disabled(!complete || s.busy)
-        .on_press(move |s: &mut State| {
-            s.session_action(&endpoint, Some(json!({"answers": answers, "origin": {"channel": "desktop", "client_id": "bud-rune"}})));
-        })))
-}
-
-fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
+pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
     let mut block = String::new();
     let mut spans = Vec::new();
     let mut blocks = Vec::new();
@@ -486,7 +764,7 @@ fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
                     if heading { t.row_ink } else { t.prose },
                 )
                 .w_full()
-                .wrap()
+                .wrap_anywhere()
                 .spans(std::mem::take(spans))
                 .selectable(true),
             );
@@ -564,6 +842,7 @@ fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
 }
 
 fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -> El {
+    let t = t.log();
     let lang = language.split_whitespace().next().unwrap_or("Text");
     let copied = s.copied_block.as_ref() == Some(&id);
     let code = source.trim_end_matches('\n');
@@ -577,7 +856,7 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
     col()
         .key(id.clone())
         .w_full()
-        .radius(8.0)
+        .radius(14.0)
         .fill(t.code)
         .border(1.0, t.code_border)
         .child(
@@ -590,9 +869,9 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
                 .child(label(lang, META.mono(), t.muted))
                 .child(space())
                 .child(
-                    inline(if copied { "Copied" } else { "Copy" }, t)
+                    crate::theme::copy_icon(copied, "Copy code", t)
                         .key("copy")
-                        .h(23.0)
+                        .h(28.0)
                         .on_press(move |_: &mut State, tx: &mut Tx| {
                             let id = id.clone();
                             tx.copy_then(source.clone(), move |s: &mut State, result, _| {
@@ -605,7 +884,7 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
         .child(body)
 }
 
-fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
+pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
     let hash_comments = matches!(
         language,
         "py" | "python" | "sh" | "bash" | "ruby" | "rb" | "yaml" | "toml"
@@ -712,22 +991,97 @@ fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
 }
 
 pub fn preview(s: &mut State) {
+    preview_code(s);
+    s.snapshot.transcript=serde_json::from_value(json!([
+        {"role":"user","seq":2,"text":"Confirm the Northwind handoff date and draft a reply to Jordan."},
+        {"role":"assistant","seq":8,"text":"The Northwind handoff is confirmed for **Friday, December 11**, with all four milestones included."},
+        {"role":"user","seq":10,"message_id":"revision","text":"Make the tone slightly warmer and mention I’ll send the checklist before 2 PM."},
+        {"role":"assistant","seq":12,"text":"Updated the draft."}
+    ])).unwrap();
+    s.previous_mail.insert("revision".into(),vec![json!({"approval_id":"earlier","tool":"send_email","args":{"to":"jordan@example.com","subject":"Northwind milestone check-in","body":"Hi Jordan, the handoff is confirmed for Friday, December 11."}})]);
+    s.snapshot.pending_approvals = vec![json!({"approval_id":"preview","tool":"send_email",
+        "args":{"to":"jordan@example.com","subject":"Northwind milestone check-in","body":"Hi Jordan,\n\nLooking forward to our sync today. The Northwind handoff is confirmed for Friday, December 11, with all four milestones included.\n\nI’ll send the updated checklist before 2 PM.\n\nBest,\nAlex"},
+        "preview":{"source":"gmail","messages":[{"sender":"Jordan Lee","body_text":"When is the handoff?"}]}})];
+    s.activities = [
+        (
+            4,
+            "read_file",
+            json!({"path":"Northwind project brief.pdf"}),
+            "Confirmed handoff date.",
+        ),
+        (
+            5,
+            "read_file",
+            json!({"path":"Milestones — December.xlsx"}),
+            "Read all four milestones.",
+        ),
+        (
+            6,
+            "read_thread",
+            json!({"thread_id":"northwind"}),
+            r#"{"subject":"Re: Northwind handoff"}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(seq, tool, args, result)| Activity {
+        seq,
+        id: format!("northwind-{seq}"),
+        title: tool.into(),
+        args,
+        result: Some(("success".into(), result.into())),
+    })
+    .collect();
+}
+
+pub fn preview_activity_expanded(s: &mut State) {
+    preview(s);
+    s.disclosed.insert(4);
+}
+
+#[test]
+fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
+    let mut s = State::default();
+    preview(&mut s);
+    let mut rt = crate::app()
+        .init(move || s)
+        .headless_runtime((1120.0, 900.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("previous-mail-content").is_none());
+    rt.click("previous-mail-earlier");
+    assert!(rt.find("previous-mail-content").is_some());
+    assert!(rt.find("email-send-earlier").is_none());
+    assert!(rt.find("email-deny-preview").is_none());
+    rt.click("email-more-preview");
+    assert!(rt.find("email-deny-preview").is_some());
+    rt.click("email-edit-preview");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("!".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.1);
+    assert!(rt.find("email-send-preview").is_none());
+    assert!(rt.find("email-revise-preview").is_some());
+}
+pub fn preview_code(s: &mut State) {
     crate::home::preview(s);
+    s.snoozed.clear();
+    s.dismissed.clear();
     s.page = Page::Chat;
+    s.session = "handoff-1".into();
     s.snapshot = serde_json::from_value(json!({
         "last_seq": 8, "run_active": false, "queue_paused": false, "queued_messages": [],
         "transcript": [
             {"role": "user", "seq": 2, "text": "Confirm the Northwind handoff date and draft a reply to Priya."},
             {"role": "assistant", "seq": 8, "text": "The handoff is **Friday, December 11**, per `northwind.toml`.\n\n```toml\n[handoff]\ndate = \"2026-12-11\"\nmilestones = 4  # Includes final review\n```"}
         ],
-        "pending_approvals": [{"approval_id": "preview", "tool": "send_email", "args": {},
-            "preview": {"subject": "Northwind milestone check-in", "messages":[{"to":["Priya Nair"]}],
-                "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday. I’ll send the milestone list ahead of our sync."}}]
+        "pending_approvals": [{"approval_id": "preview", "tool": "send_email", "args": {"to":"priya@northwind.com","cc":["team@northwind.com"],"body":"Hi Priya, the Northwind handoff is set for Friday, Dec 11. I’ll send the milestone list ahead of our sync."},
+            "preview": {"source": "gmail", "sender_name": "Priya Nair", "cc_label": "Cc, Bcc (1)", "subject": "Northwind milestone check-in", "messages":[{"sender":"Priya Nair","body_text":"When is the handoff?"}],
+                "proposed_body_text":"Hi Priya, the Northwind handoff is set for Friday, Dec 11. I’ll send the milestone list ahead of our sync."}}]
     })).expect("valid chat scene");
     s.activities.push(Activity {
         seq: 4,
         id: "read-config".into(),
-        title: "Read project file".into(),
+        title: "read_file".into(),
         args: json!({"path": "northwind.toml"}),
         result: Some(("success".into(), "Read northwind.toml".into())),
     });

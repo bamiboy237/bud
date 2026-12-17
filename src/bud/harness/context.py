@@ -12,12 +12,23 @@ from pydantic import TypeAdapter
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler, durable_operation
 from pydantic_ai.exceptions import ModelContextWindowExceededError, RetryModelRequest, UserError
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ModelResponse
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelMessagesTypeAdapter,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.fallback import FallbackModel
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.usage import RunUsage, UsageLimits
-from pydantic_ai_harness import ClearToolResults, SummarizingCompaction
+from pydantic_ai_harness import (
+    ClampOversizedMessages,
+    ClearToolResults,
+    DeduplicateFileReads,
+    SummarizingCompaction,
+)
 from pydantic_ai_harness.compaction import (
     drain_summary_events,
     estimate_context_tokens,
@@ -64,6 +75,40 @@ Keep the brief concise. Return only the brief.
 <messages>
 {messages}
 </messages>"""
+
+
+_FILE_READ_TOOLS = frozenset({"read_file", "read_document", "read_local_file"})
+
+
+def file_read_key(call: ToolCallPart) -> str | None:
+    """Return a range-aware key for file reads so duplicate reads compact safely."""
+    if call.tool_name not in _FILE_READ_TOOLS:
+        return None
+    try:
+        args = call.args_as_dict()
+    except (TypeError, ValueError):
+        return None
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return None
+    norm = path.strip()
+    offset = args.get("offset")
+    limit = args.get("limit")
+    if offset is None and limit is None:
+        return f"{call.tool_name}:{norm}:full"
+    return f"{call.tool_name}:{norm}:{offset}:{limit}"
+
+
+def _has_oversized_response_part(messages: list[ModelMessage], limit_chars: int) -> bool:
+    for msg in messages:
+        if not isinstance(msg, ModelResponse):
+            continue
+        for part in msg.parts:
+            if isinstance(part, TextPart) and len(part.content) > limit_chars:
+                return True
+            if type(part) is ToolCallPart and len(part.args_as_json_str()) > limit_chars:
+                return True
+    return False
 
 
 def _digest(messages: list[ModelMessage]) -> str:
@@ -206,6 +251,10 @@ class BackgroundCompaction(AbstractCapability[None]):
             messages = await spill_old_results(
                 self.result_store, messages, ctx.run_id, spill_chars=self.history_spill_chars
             )
+        if _has_oversized_response_part(messages, 64_000):
+            messages = await ClampOversizedMessages(
+                max_part_chars=64_000, keep_head_chars=2_000, keep_tail_chars=2_000
+            ).compact(messages, ctx)
         request_context = replace(request_context, messages=messages)
         threshold = self._threshold(
             request_context.model, (request_context.model_settings or {}).get("max_tokens")
@@ -428,6 +477,12 @@ class BackgroundCompaction(AbstractCapability[None]):
         event = {"session_id": session_id, "run_id": run_id, "id": event_id}
         try:
             compacted = request.messages
+            compacted = await ClampOversizedMessages(
+                max_part_chars=32_000, keep_head_chars=2_000, keep_tail_chars=2_000
+            ).compact(compacted, summary_ctx)
+            compacted = await DeduplicateFileReads(file_key=file_read_key).compact(
+                compacted, summary_ctx
+            )
             keep_tokens: int | None = self.keep_tokens
             if forced:
                 keep_tokens = min(keep_tokens, max(1, estimate_token_count(compacted) // 2))
@@ -440,8 +495,11 @@ class BackgroundCompaction(AbstractCapability[None]):
                     request.model, (request.model_settings or {}).get("max_tokens")
                 )
                 target = max(1, int(threshold * self.compacted_target))
-                before = self._request_tokens(request, _last_response(compacted))
-                needs_summary = before > target
+                before = self._request_tokens(request, _last_response(request.messages))
+                reclaimed = estimate_token_count(request.messages) - estimate_token_count(compacted)
+                needs_summary = (
+                    max(before - reclaimed, self._estimate_request(compacted, request)) > target
+                )
                 if needs_summary:
                     clearer = ClearToolResults(
                         max_tokens=target,

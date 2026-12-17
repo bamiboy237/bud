@@ -10,16 +10,14 @@ import time
 from contextlib import ExitStack, closing
 from getpass import getpass
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-import httpx
-
 from bud.config import LOCAL_URL, get_settings
-from bud.core.auth import owner_token
-from bud.core.browser_delivery import BrowserForm
-from bud.core.browser_worker import browser_step, local_browser
-from bud.core.handoff import WORKER_PATH
+
+if TYPE_CHECKING:
+    import httpx
 
 
 def arguments(commands: argparse._SubParsersAction) -> None:
@@ -59,7 +57,9 @@ def arguments(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def connection(url: str, token: str) -> httpx.Client:
+def connection(url: str, token: str) -> "httpx.Client":
+    import httpx
+
     endpoint = urlsplit(url)
     if endpoint.username or endpoint.password or endpoint.query or endpoint.fragment:
         raise ValueError("Use a Bud server URL without credentials, a query, or a fragment.")
@@ -71,10 +71,16 @@ def connection(url: str, token: str) -> httpx.Client:
         base_url=url,
         headers={"Authorization": f"Bearer {token}"},
         timeout=30,
+        trust_env=False,
     )
 
 
-def work_once(client: httpx.Client, state: Path, browser: httpx.Client | None = None) -> str | None:
+def work_once(
+    client: "httpx.Client", state: Path, browser: "httpx.Client | None" = None
+) -> str | None:
+    from bud.core.browser_worker import browser_step
+    from bud.core.handoff import WORKER_PATH
+
     response = client.get(WORKER_PATH, params={"browser": browser is not None}).raise_for_status()
     work = response.json()
     if (step := work["step_id"]) is None:
@@ -102,6 +108,12 @@ def work_once(client: httpx.Client, state: Path, browser: httpx.Client | None = 
 
 
 def main(args: argparse.Namespace) -> None:
+    import httpx
+
+    from bud.core.auth import owner_token
+    from bud.core.browser_delivery import BrowserForm
+    from bud.core.browser_worker import local_browser
+
     action = args.desktop_action
     settings = get_settings()
     if action == "run":

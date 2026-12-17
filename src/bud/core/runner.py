@@ -10,6 +10,7 @@ from collections.abc import AsyncIterable, Awaitable, Callable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from threading import RLock
@@ -29,7 +30,7 @@ from pydantic_ai import (
     ToolApproved,
     ToolDenied,
 )
-from pydantic_ai.capabilities import AbstractCapability, ResolveModelId
+from pydantic_ai.capabilities import AbstractCapability, ResolveModelId, WrapModelRequestHandler
 from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.messages import (
     FunctionToolCallEvent,
@@ -117,6 +118,7 @@ from bud.gateway.errors import NEXT_STEP, error_summary, failure
 from bud.gateway.ledger import Ledger
 from bud.gateway.registry import Tier
 from bud.gateway.router import NoModelAvailable
+from bud.gateway.spend import SqliteSpendStore
 from bud.gateway.tracked import (
     RequestAttribution,
     TrackedModel,
@@ -209,11 +211,18 @@ class RoutineBudgetGuard(AbstractCapability[None]):
     """Stop a routine occurrence before calling the model once its USD cap is reached."""
 
     ledger: Ledger
+    spend_store: SqliteSpendStore | None = None
+    estimate_usd: Decimal = Decimal("0.05")
+    hold_ttl_seconds: float = 300.0
     id: str | None = "bud_routine_budget"
 
-    async def before_model_request(
-        self, ctx: RunContext[None], request_context: ModelRequestContext
-    ) -> ModelRequestContext:
+    async def wrap_model_request(
+        self,
+        ctx: RunContext[None],
+        *,
+        request_context: ModelRequestContext,
+        handler: WrapModelRequestHandler,
+    ) -> ModelResponse:
         metadata = ctx.metadata or {}
         max_usd = metadata.get("bud_budget_usd")
         session_id = metadata.get("bud_session_id")
@@ -223,7 +232,26 @@ class RoutineBudgetGuard(AbstractCapability[None]):
                 raise BudgetExceededError(
                     f"Routine occurrence reached its USD budget (${max_usd:.4f})."
                 )
-        return request_context
+            if self.spend_store is not None:
+                cap = Decimal(str(max_usd))
+                reserve_usd = min(self.estimate_usd, cap)
+                hold_id = await self.spend_store.reserve(
+                    f"routine:{session_id}",
+                    reserve_usd,
+                    cap=cap,
+                    ttl_seconds=self.hold_ttl_seconds,
+                    committed_floor=Decimal(str(spent)),
+                )
+                if hold_id is None:
+                    raise BudgetExceededError(
+                        f"Routine occurrence reached its USD budget (${max_usd:.4f}) "
+                        "including active requests."
+                    )
+                try:
+                    return await handler(request_context)
+                finally:
+                    await self.spend_store.release(hold_id)
+        return await handler(request_context)
 
 
 @dataclass(kw_only=True)
@@ -346,8 +374,6 @@ class Runner(DBOSConfiguredInstance):
         self.learner = learner
         self.recall = recall
         self._learning: set[asyncio.Task] = set()
-        if learner is not None:
-            harness.live_instructions.append(self._recent_lessons)
         if jobs:
             harness.policy.tools.update(dict.fromkeys(CONTROL_TOOLS, "allow"))
         if self.routines is not None:
@@ -364,7 +390,7 @@ class Runner(DBOSConfiguredInstance):
                 name="bud",
                 models=runtime_models,
                 event_stream_handler=self._stream,
-                parallel_execution_mode="sequential",
+                parallel_execution_mode="parallel_ordered_events",
                 model_step_config={"retries_allowed": False},
                 mcp_step_config={"retries_allowed": False},
             )
@@ -372,7 +398,15 @@ class Runner(DBOSConfiguredInstance):
             else None
         )
         self.context = harness.build_context(self._record_context)
-        self._budget_guard = RoutineBudgetGuard(ledger=self.gateway.ledger)
+        spend_store = (
+            harness.spend.store
+            if harness.spend is not None and isinstance(harness.spend.store, SqliteSpendStore)
+            else None
+        )
+        self._budget_guard = RoutineBudgetGuard(
+            ledger=self.gateway.ledger,
+            spend_store=spend_store,
+        )
         runner_capabilities: list[AbstractCapability[None]] = [self._budget_guard]
         if durable:
             runner_capabilities.append(ResolveModelId(self._resolve_pinned_model))
@@ -1291,14 +1325,13 @@ class Runner(DBOSConfiguredInstance):
                 for occ in self.routines.active_occurrences(routine_id=routine.routine_id):
                     if occ.execution_status == "pending":
                         continue
-                    self._sync_routine_occurrence(occ.session_id)
+                    self._sync_routine_occurrence(occ.session_id, now=now_utc)
                     current = self.routines.occurrence(occ.occurrence_id)
-                    start = current.queued_at or current.triggered_at
                     minutes = routine.budget.deadline_minutes
                     if (
                         minutes is not None
                         and current.execution_status in ("queued", "running")
-                        and now_utc - start >= timedelta(minutes=minutes)
+                        and current.active_elapsed(now_utc) >= timedelta(minutes=minutes)
                     ):
                         self._enforce_routine_deadline(routine, current, now_utc)
                     elif current.execution_status == "queued":
@@ -1448,7 +1481,7 @@ class Runner(DBOSConfiguredInstance):
         latest = states[-1]
         if latest.status in ("queued", "running", "awaiting_approval"):
             if occ.execution_status != latest.status:
-                self.routines.sync_execution(session_id, latest.status)
+                self.routines.sync_execution(session_id, latest.status, now=now)
                 self.hub.wake(routine.feed_id)
             if latest.status == "awaiting_approval":
                 for approval in self.routines.run_view(occ).pending_approvals:
@@ -1616,11 +1649,16 @@ class Runner(DBOSConfiguredInstance):
             except Exception:
                 logger.exception("Failed reconciling routine delivery %s", occ.occurrence_id)
 
-    async def stop_session(self, session_id: str, *, include_children: bool = True) -> dict:
+    async def stop_session(
+        self, session_id: str, *, include_children: bool = True, run_id: str | None = None
+    ) -> dict:
+        request = await asyncio.to_thread(self.hub.log.request_stop, session_id, run_id=run_id)
+        if run_id is not None and request is None:
+            paused = await asyncio.to_thread(lambda: queue_paused(self.hub.log.read(session_id)))
+            return {"stop_requested": False, "queue_paused": paused, "stale_run_id": True}
         timer = self._bursts.pop(session_id, None)
         if timer is not None:
             timer.cancel()
-        request = await asyncio.to_thread(self.hub.log.request_stop, session_id)
         self.hub.wake(session_id)
         child_stopped = False
         if include_children and self.work_items is not None:
@@ -1635,16 +1673,16 @@ class Runner(DBOSConfiguredInstance):
                     child_stopped |= result["stop_requested"]
         await self.context.discard(session_id)
         if request is not None:
-            run_id = request["run_id"]
+            target_run_id = request["run_id"]
             if self.durable:
-                await DBOS.cancel_workflow_async(run_id)
+                await DBOS.cancel_workflow_async(target_run_id)
             if session_id in self.tasks:
                 self.tasks[session_id].cancel()
-            executing = self._executing.get(run_id)
+            executing = self._executing.get(target_run_id)
             if executing is not None:
                 executing.cancel()
-            if run_id not in self._executing:
-                self.hub.log.acknowledge_stop(session_id, run_id)
+            if target_run_id not in self._executing:
+                self.hub.log.acknowledge_stop(session_id, target_run_id)
             self.hub.wake(session_id)
         self._publish_task(session_id)
         return {"stop_requested": request is not None or child_stopped, "queue_paused": True}
@@ -2022,26 +2060,27 @@ class Runner(DBOSConfiguredInstance):
             lambda done: self._finished(session_id, run["run_id"], done), context=Context()
         )
 
-    def _handle(self, run: dict, recovering: bool):
+    async def _wait_durable(self, run: dict, recovering: bool) -> None:
         if self.hub.log.stop_requested(run["run_id"]):
             raise StopRequested("Stopped before workflow launch")
-        status = DBOS.get_workflow_status(run["run_id"]) if recovering else None
+        status = (
+            await asyncio.to_thread(DBOS.get_workflow_status, run["run_id"]) if recovering else None
+        )
         if self._config_changed(run) or (status is not None and status.app_version != self.version):
             if status is not None:
-                DBOS.cancel_workflow(run["run_id"])
+                await DBOS.cancel_workflow_async(run["run_id"])
             raise RecoveryRefused(
                 "Code or run configuration changed; recovery stopped before tools."
             )
         if status is not None:
-            return DBOS.retrieve_workflow(run["run_id"])
-        with SetWorkflowID(run["run_id"]):
-            return DBOS.start_workflow(self._workflow, run)
-
-    async def _wait_durable(self, run: dict, recovering: bool) -> None:
-        await asyncio.to_thread(self._handle, run, recovering)
-        handle = await DBOS.retrieve_workflow_async(run["run_id"])
+            handle = await DBOS.retrieve_workflow_async(run["run_id"])
+            get_result = handle.get_result(polling_interval_sec=0.05)
+        else:
+            with SetWorkflowID(run["run_id"]):
+                handle = await DBOS.start_workflow_async(self._workflow, run)
+            get_result = handle.get_result()
         try:
-            await handle.get_result()
+            await get_result
         except asyncio.CancelledError:
             task = asyncio.current_task()
             if task is not None and task.cancelling():
@@ -2182,8 +2221,8 @@ class Runner(DBOSConfiguredInstance):
         if self.routines is not None and self.routines.occurrence_for_session(run["session_id"]):
             return nothing  # routine prompts resolve scoped preferences directly
         try:
-            await self.recall.index_memory()
-            await self.recall.index_workspace()
+            await self.recall.index_memory(embed=False)
+            await self.recall.index_workspace(embed=False)
             hits = await self.recall.search(run["text"], exclude_turns=in_context)
             sources = {
                 hit.id: source
@@ -2238,32 +2277,6 @@ class Runner(DBOSConfiguredInstance):
 
     async def settle_learning(self) -> None:
         await asyncio.gather(*self._learning, return_exceptions=True)
-
-    def _recent_lessons(self, ctx: RunContext) -> str:
-        session_id = (ctx.metadata or {}).get("bud_session_id")
-        if not session_id:
-            return ""
-        lessons = [
-            lesson
-            for event in self.hub.log.read(session_id)
-            if event.type == "memory.learned"
-            for lesson in event.data["lessons"]
-        ][-RECENT_LESSONS:]
-        if not lessons:
-            return ""
-        lines = []
-        for lesson in lessons:
-            if lesson.get("scope") and lesson.get("key"):
-                lines.append(f"- [{lesson['scope']} | key: {lesson['key']}] {lesson['fact']}")
-            else:
-                lines.append(f"- {lesson['fact']}")
-        listed = "\n".join(lines)
-        return (
-            "\nbud saved these to memory in this conversation and told the owner:\n"
-            f"{listed}\nIf the owner says to forget or undo a saved preference, call "
-            "`forget_preference(scope, key)` and confirm. For a fact in `MEMORY.md`, remove "
-            "that line with `write_memory` (`old_text`) and confirm."
-        )
 
     async def stop(self) -> None:
         self._closing = True
@@ -2401,17 +2414,23 @@ class Runner(DBOSConfiguredInstance):
             declined = parked_decisions_note(history_events, run)
             setups = setup_updates_note(history_events, run)
             surface = surface_note(run)
+            lessons = recent_lessons_note(history_events) if self.learner is not None else ""
             prompt = attachment_prompt(
                 run["text"],
                 run.get("attachment_paths", []),
-                recalled["text"] + gap + still_open + jobs + declined + setups + surface,
+                recalled["text"] + gap + still_open + jobs + declined + setups + surface + lessons,
+                workspace=self.workspace,
             )
             deadline_minutes = budget.get("deadline_minutes") if isinstance(budget, dict) else None
-            deadline_cm = (
-                asyncio.timeout(deadline_minutes * 60)
-                if isinstance(deadline_minutes, (int, float))
-                else contextlib.nullcontext()
-            )
+            deadline_cm: Any = contextlib.nullcontext()
+            if isinstance(deadline_minutes, (int, float)):
+                timeout_seconds = float(deadline_minutes) * 60.0
+                occ_id = run.get("occurrence_id")
+                if isinstance(occ_id, str) and self.routines is not None:
+                    occ = self.routines.occurrence(occ_id)
+                    elapsed = occ.active_elapsed(self._clock_utc()).total_seconds()
+                    timeout_seconds = max(0.0, timeout_seconds - elapsed)
+                deadline_cm = asyncio.timeout(timeout_seconds)
             prefs = self.harness.preferences
             earlier_prefs = (
                 await self._step("bud.preferences", prefs.list_preferences) if prefs else ()
@@ -3107,6 +3126,32 @@ JOB_UPDATES = (
     "task.stalled",
     "task.approval",
 )
+
+
+def recent_lessons_note(events: list[Event]) -> str:
+    """Format recently learned items after the owner prompt so the system prefix stays cacheable."""
+    lessons = [
+        lesson
+        for event in events
+        if event.type == "memory.learned"
+        for lesson in event.data["lessons"]
+    ][-RECENT_LESSONS:]
+    if not lessons:
+        return ""
+    lines = []
+    for lesson in lessons:
+        if lesson.get("scope") and lesson.get("key"):
+            lines.append(f"- [{lesson['scope']} | key: {lesson['key']}] {lesson['fact']}")
+        else:
+            lines.append(f"- {lesson['fact']}")
+    listed = "\n".join(lines)
+    return (
+        "\n\n<recent_lessons>\n"
+        "bud saved these to memory in this conversation and told the owner:\n"
+        f"{listed}\nIf the owner says to forget or undo a saved preference, call "
+        "`forget_preference(scope, key)` and confirm. For a fact in `MEMORY.md`, remove "
+        "that line with `write_memory` (`old_text`) and confirm.\n</recent_lessons>"
+    )
 
 
 def job_updates_note(events: list[Event], run: dict) -> str:

@@ -24,6 +24,7 @@ from pydantic_ai.usage import RequestUsage
 from bud.gateway.attachments import render_attachments
 from bud.gateway.errors import error_summary
 from bud.gateway.ledger import Ledger, LedgerEntry
+from bud.gateway.ratelimit import KeyRateLimiter, is_rate_limit_error, retry_after_seconds
 from bud.gateway.registry import ModelSpec
 
 
@@ -60,6 +61,8 @@ class TrackedModel(WrapperModel):
         session_id: str | None = None,
         steer_signal: Callable[[str, str | None], Any] | None = None,
         workspace: Path | None = None,
+        rate_limiter: KeyRateLimiter | None = None,
+        rate_limit_key: str | None = None,
     ) -> None:
         super().__init__(wrapped)
         self.spec = spec
@@ -67,6 +70,22 @@ class TrackedModel(WrapperModel):
         self.session_id = session_id
         self.steer_signal = steer_signal
         self.workspace = workspace
+        self.rate_limiter = rate_limiter
+        self.rate_limit_key = rate_limit_key
+
+    @asynccontextmanager
+    async def _rate_limited(self) -> AsyncGenerator[None]:
+        if self.rate_limiter is None or not self.rate_limit_key:
+            yield
+            return
+        async with self.rate_limiter.acquire(self.rate_limit_key):
+            try:
+                yield
+            except BaseException as exc:
+                if is_rate_limit_error(exc):
+                    self.rate_limiter.note_rate_limit(self.rate_limit_key, retry_after_seconds(exc))
+                raise
+            self.rate_limiter.note_success(self.rate_limit_key)
 
     async def _render_attachments(self, messages: list[ModelMessage]) -> list[ModelMessage]:
         if self.workspace is None:
@@ -87,7 +106,8 @@ class TrackedModel(WrapperModel):
         started = perf_counter()
         async with self._track_failures(started):
             messages = await self._render_attachments(messages)
-            response = await super().request(messages, model_settings, model_request_parameters)
+            async with self._rate_limited():
+                response = await super().request(messages, model_settings, model_request_parameters)
         response.metadata = (response.metadata or {}) | {"bud_model_id": self.spec.id}
         await self._record_usage(response.usage, started)
         return response
@@ -130,13 +150,14 @@ class TrackedModel(WrapperModel):
                 signal=signal,
                 fallback_model_name=self.model_name,
             )
-            async with self._track_failures(started, streaming=True):
+            async with self._track_failures(started, streaming=True), self._rate_limited():
                 stream.metadata = (stream.metadata or {}) | {"bud_model_id": self.spec.id}
                 yield stream
             await self._record_usage(stream.usage, started)
             return
         async with (
             self._track_failures(started, streaming=True),
+            self._rate_limited(),
             super().request_stream(
                 messages, model_settings, model_request_parameters, run_context
             ) as stream,

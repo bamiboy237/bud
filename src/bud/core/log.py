@@ -5,7 +5,7 @@ import sqlite3
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -83,6 +83,9 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE INDEX IF NOT EXISTS conversations_by_session ON conversations (session_id);
 CREATE INDEX IF NOT EXISTS events_by_type_session ON events (type, session_id);
+CREATE INDEX IF NOT EXISTS events_queued_by_run
+    ON events (session_id, json_extract(data, '$.run_id'))
+    WHERE type = 'run.queued';
 CREATE TABLE IF NOT EXISTS setup_wakeups (
     wakeup_key TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -131,19 +134,51 @@ class EventLog:
         self._cache_lock = threading.Lock()
         # The latest fold of each session, tagged with the last seq it covers.
         self._folded: OrderedDict[str, tuple[int, Snapshot]] = OrderedDict()
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
             if "event_key" not in columns:
                 db.execute("ALTER TABLE events ADD COLUMN event_key TEXT")
             db.execute("CREATE UNIQUE INDEX IF NOT EXISTS event_key_once ON events(event_key)")
 
+    def _open_connection(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA temp_store=MEMORY")
+        with self._cache_lock:
+            self._conns.append(db)
+        return db
+
+    def close(self) -> None:
+        with self._cache_lock:
+            conns, self._conns = self._conns, []
+        self._local = threading.local()
+        for db in conns:
+            with suppress(sqlite3.Error):
+                db.close()
+
+    def __del__(self) -> None:
+        self.close()
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if db is None:
+            db = self._open_connection()
+            self._local.db = db
+        try:
             yield db
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
 
     def append(self, session_id: str, type: EventType, data: dict[str, Any] | None = None) -> Event:
         with self._connect() as db:
@@ -950,33 +985,37 @@ class EventLog:
             is not None
         )
 
-    def request_stop(self, session_id: str) -> dict | None:
+    def request_stop(self, session_id: str, *, run_id: str | None = None) -> dict | None:
+        active_statuses = ("queued", "running", "awaiting_approval", "stopping")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             events = self._read(db, session_id)
-            if not queue_paused(events):
-                self._insert(db, session_id, "queue.paused", {"reason": "stopped"})
             states = runs(events)
-            if not states or states[-1].status not in (
-                "queued",
-                "running",
-                "awaiting_approval",
-                "stopping",
-            ):
-                return None
-            current = states[-1]
+            if run_id is not None:
+                current = next((state for state in states if state.run_id == run_id), None)
+                if current is None or current.status not in active_statuses:
+                    return None
+                if not queue_paused(events):
+                    self._insert(db, session_id, "queue.paused", {"reason": "stopped"})
+            else:
+                if not queue_paused(events):
+                    self._insert(db, session_id, "queue.paused", {"reason": "stopped"})
+                if not states or states[-1].status not in active_statuses:
+                    return None
+                current = states[-1]
             data = {"run_id": current.run_id, "reason": "Stopped by the user."}
             self._insert(
                 db, session_id, "run.stop_requested", data, once=True, key=f"{current.run_id}:stop"
             )
             for request in undecided_approvals(events):
-                self._insert(
-                    db,
-                    session_id,
-                    "approval.denied",
-                    {"approval_id": request["approval_id"], "reason": "Stopped by the user."},
-                    once=True,
-                )
+                if run_id is None or request.get("run_id") in (None, current.run_id):
+                    self._insert(
+                        db,
+                        session_id,
+                        "approval.denied",
+                        {"approval_id": request["approval_id"], "reason": "Stopped by the user."},
+                        once=True,
+                    )
             if current.status == "awaiting_approval":
                 self._ack_stop(db, session_id, current.run_id)
             return data

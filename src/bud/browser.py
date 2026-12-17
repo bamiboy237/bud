@@ -32,7 +32,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryFile
 from typing import TYPE_CHECKING, Any
@@ -310,10 +310,19 @@ class BrowseTools(AbstractToolset[None]):
     consent: Consent
     relay: Relay
     view: "BrowserView | None" = None
+    _tools_cache: tuple[int | None, dict[str, ToolsetTool[None]]] | None = field(
+        default=None, init=False, repr=False
+    )
 
     @property
     def id(self) -> str | None:
         return "browse"
+
+    def _binary_mtime(self) -> int | None:
+        try:
+            return self.path.stat().st_mtime_ns
+        except OSError:
+            return None
 
     def _connect(self) -> AbstractToolset[None]:
         self.relay.home.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -337,7 +346,12 @@ class BrowseTools(AbstractToolset[None]):
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
         if not self.consent.on():
+            self._tools_cache = None
             return {}
+        mtime = self._binary_mtime()
+        if self._tools_cache is not None and self._tools_cache[0] == mtime:
+            cached = self._tools_cache[1]
+            return {name: replace(tool, toolset=self) for name, tool in cached.items()}
         try:
             async with self._connect() as connection:
                 tools = await connection.get_tools(ctx)
@@ -345,7 +359,10 @@ class BrowseTools(AbstractToolset[None]):
             # browser_status cannot explain a Browse that will not start; the tools stay away.
             logger.warning("browse mcp did not list its tools: %s", type(exc).__name__)
             return {}
-        return {name: replace(tool, toolset=self) for name, tool in tools.items()}
+        wrapped = {name: replace(tool, toolset=self) for name, tool in tools.items()}
+        if wrapped:
+            self._tools_cache = (mtime, wrapped)
+        return wrapped
 
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
@@ -407,6 +424,7 @@ class BrowseTools(AbstractToolset[None]):
                 f"Browse could not complete {name}. Check the connection and refresh the tab."
             ) from None
         except Exception as exc:
+            self._tools_cache = None
             logger.warning("browse mcp failed during %s: %s", name, type(exc).__name__)
             return "Browse could not be reached, so nothing was done. Call browser_status."
 

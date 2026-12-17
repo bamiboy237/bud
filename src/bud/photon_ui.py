@@ -62,6 +62,7 @@ def action_preview(approval: dict, *, decision: bool = True) -> str:
         "GOOGLECALENDAR_PATCH_EVENT": "Can I move this meeting?",
         "workspace_create": f"Can I save {target}?",
         "workspace_update": f"Can I replace {target}?",
+        "workspace_edit": f"Can I edit {target}?",
         "enable_browser": "Can I use your Chrome?",
         "open_chrome": "Can I open Chrome?",
         "music_control": {
@@ -96,7 +97,7 @@ def action_preview(approval: dict, *, decision: bool = True) -> str:
         # Their full values remain bound to the proposal and available in terminal status.
         if key in ("expected_etag", "expected_revision"):
             continue
-        if key == "path" and tool in ("workspace_create", "workspace_update"):
+        if key == "path" and tool in ("workspace_create", "workspace_update", "workspace_edit"):
             continue
         if key in ("content", "body", "message_body") and isinstance(value, str):
             details.append(value)

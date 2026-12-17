@@ -2,7 +2,9 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
 from pydantic_ai.messages import (
     BinaryContent,
@@ -17,6 +19,7 @@ from pydantic_ai.messages import (
 from bud.workspace import ATTACHMENT_BYTES, read_workspace_bytes
 
 ATTACHMENT_PATH = "bud_attachment_path"
+ATTACHMENT_SHA256 = "bud_attachment_sha256"
 _IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -33,7 +36,11 @@ _PROVIDER_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
 
 
 def attachment_prompt(
-    text: str | None, paths: list[str], context: str
+    text: str | None,
+    paths: list[str],
+    context: str,
+    *,
+    workspace: Path | None = None,
 ) -> Sequence[UserContent] | None:
     if not paths:
         return text + context if text else text
@@ -45,10 +52,13 @@ def attachment_prompt(
             metadata={},
         )
     )
-    parts.extend(
-        TextContent(f"Workspace attachment: {path}", metadata={ATTACHMENT_PATH: path})
-        for path in paths
-    )
+    for path in paths:
+        meta: dict[str, Any] = {ATTACHMENT_PATH: path}
+        if workspace is not None:
+            data = read_workspace_bytes(workspace, path, limit=ATTACHMENT_BYTES)
+            if data is not None:
+                meta[ATTACHMENT_SHA256] = sha256(data).hexdigest()
+        parts.append(TextContent(f"Workspace attachment: {path}", metadata=meta))
     if context:
         parts.append(TextContent(context, metadata={}))
     return parts
@@ -71,13 +81,28 @@ def render_attachments(
         if file.is_absolute() or ".." in file.parts:
             return [item]
         media_type = _IMAGE_TYPES.get(file.suffix.lower())
+        expected_sha = item.metadata.get(ATTACHMENT_SHA256)
+        data = read_workspace_bytes(workspace, path, limit=ATTACHMENT_BYTES)
+        if data is None:
+            return [
+                TextContent(
+                    f"Workspace attachment unavailable (file was removed or unreadable): {path}",
+                    metadata={},
+                )
+            ]
+        if isinstance(expected_sha, str) and sha256(data).hexdigest() != expected_sha:
+            return [
+                TextContent(
+                    f"Workspace attachment changed since it was attached ({path}); "
+                    "re-attach or read_file to inspect the current contents.",
+                    metadata={},
+                )
+            ]
         if media_type is None:
             return [item]
-        if vision and media_type in _PROVIDER_IMAGE_TYPES and remaining > 0:
-            data = read_workspace_bytes(workspace, path, limit=remaining)
-            if data:
-                remaining -= len(data)
-                return [item, BinaryContent(data=data, media_type=media_type)]
+        if vision and media_type in _PROVIDER_IMAGE_TYPES and 0 < len(data) <= remaining:
+            remaining -= len(data)
+            return [item, BinaryContent(data=data, media_type=media_type)]
         return [f"Local image to open with local code:\n{(workspace.absolute() / file).as_uri()}"]
 
     def render_part(part: ModelRequestPart) -> ModelRequestPart:

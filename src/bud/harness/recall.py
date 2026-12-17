@@ -8,12 +8,14 @@ names but blind to paraphrase; embeddings catch paraphrase but always return som
 Reciprocal Rank Fusion merges the two rankings without comparing their incompatible scores.
 """
 
+import asyncio
 import math
 import re
 import sqlite3
 import struct
+import threading
 from collections.abc import Collection, Generator, Iterable, Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from hashlib import sha256
@@ -221,6 +223,9 @@ class Recall:
         self.embedder = embedder
         self.memory = memory
         self.workspace = workspace
+        self._local = threading.local()
+        self._conn_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             db.executescript(SCHEMA)
@@ -232,10 +237,41 @@ class Recall:
                 "ON chunks(path) WHERE source = 'workspace'"
             )
 
+    def _open_connection(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA temp_store=MEMORY")
+        with self._conn_lock:
+            self._conns.append(db)
+        return db
+
+    def close(self) -> None:
+        with self._conn_lock:
+            conns, self._conns = self._conns, []
+        self._local = threading.local()
+        for db in conns:
+            with suppress(sqlite3.Error):
+                db.close()
+
+    def __del__(self) -> None:
+        self.close()
+
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if db is None:
+            db = self._open_connection()
+            self._local.db = db
+        try:
             yield db
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
 
     async def _embed(self, texts: list[str]) -> list[list[float]] | None:
         if self.embedder is None or not texts:
@@ -322,7 +358,7 @@ class Recall:
                     "UPDATE chunks SET embedding = ? WHERE id = ?", (_pack(vector), chunk_id)
                 )
 
-    async def index_memory(self) -> None:
+    async def index_memory(self, *, embed: bool = True) -> None:
         """Mirror MEMORY.md's bullet lines; drop lines that were edited away."""
         if self.memory is None:
             return
@@ -347,13 +383,16 @@ class Recall:
                 db.execute("DELETE FROM chunks_fts WHERE id = ?", (gone,))
         new = [(chunk_id, line) for chunk_id, line in wanted.items() if chunk_id not in known]
         if new:
-            vectors = await self._embed([line for _, line in new])
+            vectors = await self._embed([line for _, line in new]) if embed else None
             self._upsert([(cid, "memory", None, None, line) for cid, line in new], vectors)
 
-    async def index_workspace(self) -> None:
-        """Mirror allowed workspace text files; update changed files and drop removed ones."""
-        if self.workspace is None:
-            return
+    def _scan_workspace(
+        self,
+    ) -> tuple[
+        list[tuple[str, int, int, str, list[str]]],
+        list[tuple[str, int, int, str]],
+    ]:
+        assert self.workspace is not None
         entries = list_workspace_files(self.workspace)
         present = {entry.path for entry in entries}
         with self._connect() as db:
@@ -383,9 +422,14 @@ class Recall:
             changed.append(
                 (entry.path, info.st_mtime_ns, info.st_size, digest, _chunk_text(content))
             )
+        return changed, skipped
 
-        embed_inputs = [f"{path}\n{chunk}" for path, _, _, _, chunks in changed for chunk in chunks]
-        vectors = await self._embed(embed_inputs)
+    def _apply_workspace_updates(
+        self,
+        changed: list[tuple[str, int, int, str, list[str]]],
+        skipped: list[tuple[str, int, int, str]],
+        vectors: list[list[float]] | None,
+    ) -> None:
         offset = 0
         with self._connect() as db:
             for path, mtime_ns, size, digest in skipped:
@@ -416,6 +460,20 @@ class Recall:
                     (path, mtime_ns, size, digest),
                 )
 
+    async def index_workspace(self, *, embed: bool = True) -> None:
+        """Mirror allowed workspace text files; update changed files and drop removed ones."""
+        if self.workspace is None:
+            return
+        changed, skipped = await asyncio.to_thread(self._scan_workspace)
+        vectors = None
+        if embed and changed:
+            embed_inputs = [
+                f"{path}\n{chunk}" for path, _, _, _, chunks in changed for chunk in chunks
+            ]
+            vectors = await self._embed(embed_inputs)
+        if changed or skipped:
+            await asyncio.to_thread(self._apply_workspace_updates, changed, skipped, vectors)
+
     def workspace_dates(self, paths: Iterable[str]) -> dict[str, date]:
         """Current modification dates for workspace paths that are still readable and allowed."""
         if self.workspace is None:
@@ -428,8 +486,9 @@ class Recall:
                 found[path] = datetime.fromtimestamp(info.st_mtime_ns / 1e9, tz=UTC).date()
         return found
 
-    async def search(self, query: str, *, exclude_turns: Collection[str] = ()) -> list[Hit]:
-        """Fused lexical + dense ranking, skipping the given turns (for example, recent ones)."""
+    def _search_local(
+        self, query: str, exclude_turns: Collection[str]
+    ) -> tuple[list[str], list[tuple[str, bytes]]]:
         lexical: list[str] = []
         match = _match_query(query)
         skip = ",".join("?" * len(exclude_turns))
@@ -444,27 +503,31 @@ class Recall:
                         (match, *exclude_turns),
                     )
                 ]
-            rows = db.execute(
-                "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL "
-                "AND source IN ('memory', 'workspace') "
-                "UNION ALL SELECT id, embedding FROM ("
-                "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL "
-                f"AND source = 'conversation' AND id NOT IN ({skip}) "
-                "ORDER BY rowid DESC LIMIT ?)",
-                (*exclude_turns, DENSE_TURNS),
-            ).fetchall()
-        dense: list[str] = []
-        vector = await self._embed([query])
-        if vector:
-            scored = [(_cosine(vector[0], _unpack(blob)), cid) for cid, blob in rows]
-            dense = [cid for score, cid in sorted(scored, reverse=True)[:20] if score >= MIN_COSINE]
-        fused: dict[str, float] = {}
-        for ranking in (lexical, dense):
-            for rank, chunk_id in enumerate(ranking):
-                fused[chunk_id] = fused.get(chunk_id, 0.0) + 1 / (RRF_K + rank + 1)
-        best = sorted(fused.items(), key=lambda item: item[1], reverse=True)[:MAX_HITS]
-        if not best:
-            return []
+            rows = (
+                db.execute(
+                    "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL "
+                    "AND source IN ('memory', 'workspace') "
+                    "UNION ALL SELECT id, embedding FROM ("
+                    "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL "
+                    f"AND source = 'conversation' AND id NOT IN ({skip}) "
+                    "ORDER BY rowid DESC LIMIT ?)",
+                    (*exclude_turns, DENSE_TURNS),
+                ).fetchall()
+                if self.embedder is not None
+                else []
+            )
+        return lexical, rows
+
+    async def _embed_query_bounded(self, query: str) -> list[list[float]] | None:
+        if self.embedder is None:
+            return None
+        try:
+            async with asyncio.timeout(2.0):
+                return await self._embed([query])
+        except Exception:
+            return None
+
+    def _fetch_hits(self, best: list[tuple[str, float]]) -> list[Hit]:
         with self._connect() as db:
             marks = ",".join("?" * len(best))
             texts = {
@@ -486,6 +549,25 @@ class Recall:
             for cid, score in best
             if cid in texts
         ]
+
+    async def search(self, query: str, *, exclude_turns: Collection[str] = ()) -> list[Hit]:
+        """Fused lexical + dense ranking, skipping the given turns (for example, recent ones)."""
+        (lexical, rows), vector = await asyncio.gather(
+            asyncio.to_thread(self._search_local, query, exclude_turns),
+            self._embed_query_bounded(query),
+        )
+        dense: list[str] = []
+        if vector and rows:
+            scored = [(_cosine(vector[0], _unpack(blob)), cid) for cid, blob in rows]
+            dense = [cid for score, cid in sorted(scored, reverse=True)[:20] if score >= MIN_COSINE]
+        fused: dict[str, float] = {}
+        for ranking in (lexical, dense):
+            for rank, chunk_id in enumerate(ranking):
+                fused[chunk_id] = fused.get(chunk_id, 0.0) + 1 / (RRF_K + rank + 1)
+        best = sorted(fused.items(), key=lambda item: item[1], reverse=True)[:MAX_HITS]
+        if not best:
+            return []
+        return await asyncio.to_thread(self._fetch_hits, best)
 
 
 def source_label(day: date, today: date) -> str:

@@ -47,6 +47,7 @@ from bud.composio.discovery import search
 from bud.composio.drafts import verify_reply_body
 from bud.harness.actions import ACCOUNT_GENERATION, COMPOSIO_ACTION, Policy
 from bud.harness.ask import ask_user
+from bud.harness.ui_catalog import present_ui
 
 APP_SEARCH = "find_app_actions"
 MAX_ACTIONS = 6
@@ -152,7 +153,9 @@ def single_recipient(value: str) -> str | None:
 def policy() -> Policy:
     return Policy(
         tools={
-            **dict.fromkeys(READ_TOOLS | {"current_time", "discover_tools", APP_SEARCH}, "allow"),
+            **dict.fromkeys(
+                READ_TOOLS | {"current_time", "discover_tools", "present_ui", APP_SEARCH}, "allow"
+            ),
             **dict.fromkeys(WRITE_TOOLS, "ask"),
             "ask_user": "ask",
         }
@@ -696,7 +699,7 @@ def build_toolset(
     discovery = (
         [discovery_tool(connections)] if connections.settings.composio_api_key is not None else []
     )
-    base: list[Tool[None]] = [Tool(current_time), Tool(ask_user)]
+    base: list[Tool[None]] = [Tool(current_time), Tool(ask_user), Tool(present_ui)]
     base.extend(Tool(find) for find in discovery)
     if binding is None or not binding.accounts:
         return CombinedToolset([FunctionToolset(base)])

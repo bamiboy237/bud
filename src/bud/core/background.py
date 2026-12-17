@@ -12,6 +12,7 @@ import contextlib
 import logging
 import os
 import sqlite3
+import threading
 from collections.abc import Awaitable, Callable, Generator
 from contextvars import Context
 from dataclasses import dataclass
@@ -28,11 +29,12 @@ from bud.core.events import EventType
 logger = logging.getLogger(__name__)
 
 STARTS = frozenset({"remind_me", "schedule_follow_up", "run_in_background"})
-TOOLS = STARTS | {"list_background", "cancel_background"}
+TOOLS = STARTS | {"list_background", "cancel_background", "wait_background"}
 GUIDANCE = """remind_me posts a reminder in this chat at a set time, with no job and no cost
 while it waits. Use it for "remind me", never start_task or a sleep. run_in_background runs a
 long shell command, such as a build or a download, while the chat goes on; its result appears
-in the chat when it ends. Use schedule_follow_up when the owner asks Bud to check a specific
+in the chat when it ends. Use wait_background to await a running item instead of polling
+list_background in a loop. Use schedule_follow_up when the owner asks Bud to check a specific
 thread or fact later. list_background and cancel_background manage these items.
 """
 LONGEST_WAIT = timedelta(days=30)
@@ -96,6 +98,9 @@ class Background:
         self.hub: Publisher | None = None
         self.wake_agent: Callable[[Item], bool] | None = None
         self._tasks: dict[int, asyncio.Task] = {}
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.execute(
@@ -111,10 +116,41 @@ class Background:
                     db.execute(f"ALTER TABLE items ADD COLUMN {name} TEXT")
         path.chmod(0o600)
 
+    def _open_connection(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA temp_store=MEMORY")
+        with self._conns_lock:
+            self._conns.append(db)
+        return db
+
+    def _close_dbs(self) -> None:
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+        self._local = threading.local()
+        for db in conns:
+            with contextlib.suppress(sqlite3.Error):
+                db.close()
+
+    def __del__(self) -> None:
+        self._close_dbs()
+
     @contextlib.contextmanager
     def _db(self) -> Generator[sqlite3.Connection]:
-        with contextlib.closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if db is None:
+            db = self._open_connection()
+            self._local.db = db
+        try:
             yield db
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
 
     def bind(self, hub: Publisher, wake_agent: Callable[[Item], bool] | None = None) -> None:
         self.hub = hub
@@ -273,6 +309,51 @@ class Background:
         return True
 
     cancel = cancel_by_id
+
+    async def wait_item(
+        self, session_id: str, item_id: int, *, timeout_seconds: float = 30.0
+    ) -> dict[str, Any]:
+        """Wait directly for a running background item's task instead of polling."""
+        if not 1 <= item_id <= 2**63 - 1:
+            return {"error": f"No background item has id {item_id} in this chat."}
+        item = self._get(item_id)
+        if item is None or item.session_id != session_id:
+            return {"error": f"No background item has id {item_id} in this chat."}
+
+        def _result(current: Item, *, timed_out: bool = False) -> dict[str, Any]:
+            view: dict[str, Any] = {
+                **current.view(),
+                "completed": current.status not in ("waiting", "running"),
+                "timed_out": timed_out,
+            }
+            if view["completed"] and current.kind == "command":
+                log_path = self.workspace / "background" / f"{current.id}.log"
+                try:
+                    raw = log_path.read_text("utf-8", errors="replace")
+                except OSError:
+                    raw = ""
+                if raw:
+                    view["log_tail"] = _tail(raw)
+            return view
+
+        if item.status not in ("waiting", "running"):
+            return _result(item)
+        task = self._tasks.get(item_id)
+        if task is None:
+            refreshed = self._get(item_id) or item
+            return _result(refreshed)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+        except TimeoutError:
+            refreshed = self._get(item_id) or item
+            return _result(refreshed, timed_out=True)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+        except Exception:
+            pass
+        refreshed = self._get(item_id) or item
+        return _result(refreshed)
 
     def stop_commands(self, session_id: str) -> int:
         """Stop this chat's running commands, as /stop does; reminders keep waiting."""
@@ -434,6 +515,7 @@ class Background:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._close_dbs()
 
     # The model's tools
 
@@ -574,12 +656,29 @@ class Background:
                 return {"error": f"Nothing waiting or running has id {id} in this chat."}
             return {"cancelled": id}
 
+        async def wait_background(
+            ctx: RunContext[None],
+            id: int,
+            timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 30,
+        ) -> dict[str, Any]:
+            """Wait for a running background command or timer without polling in a loop.
+
+            Args:
+                id: The id from run_in_background or list_background.
+                timeout_seconds: Maximum seconds to wait before returning current status.
+            """
+            where = session(ctx)
+            if where is None:
+                return {"error": f"Nothing waiting or running has id {id} in this chat."}
+            return await background.wait_item(where, id, timeout_seconds=timeout_seconds)
+
         return [
             Tool(remind_me),
             Tool(schedule_follow_up),
             Tool(run_in_background),
             Tool(list_background),
             Tool(cancel_background),
+            Tool(wait_background),
         ]
 
 

@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 use crate::{
     state::{State, string},
     theme::{
-        BODY, HERO, LABEL, META, Theme, button, content, hairline, input, label, paragraph, space,
+        HERO, LABEL, META, TITLE, Theme, button, card, content, hairline, input, label, paragraph,
+        space,
     },
 };
 
@@ -22,29 +23,42 @@ pub fn view(s: &State, t: Theme) -> El {
     let title = if s.needs_onboarding {
         "Set up Bud"
     } else {
-        "Model access"
+        "Accounts and API keys"
     };
-    let mut pane = content(520.0).pt(62.0).gap(18.0).child(
-        row()
-            .items_center()
-            .child(label(title, HERO, t.ink))
-            .child(space())
-            .child(if s.needs_onboarding {
-                rune::el()
-            } else {
-                button("Done", t, false).on_press(|s: &mut State| s.onboarding_open = false)
-            }),
-    );
-    if doc.is_null() {
-        return crate::scroll(
-            pane.key("loading")
-                .child(label("Loading model access…", BODY, t.secondary))
-                .child(button("Refresh", t, false).on_press(|s: &mut State| s.load("onboarding"))),
+    let mut pane = content(if s.needs_onboarding { 560.0 } else { 720.0 })
+        .pt(44.0)
+        .gap(16.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(label(
+                    title,
+                    if s.needs_onboarding { HERO } else { TITLE },
+                    t.ink,
+                ))
+                .child(space())
+                .child(if s.needs_onboarding {
+                    rune::el()
+                } else {
+                    button("Done", t, false)
+                        .key("account-access-done")
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.onboarding_open = false;
+                            tx.focus("manage-accounts", true);
+                        })
+                }),
         );
+    if doc.is_null() {
+        return crate::scroll(pane.key("loading").child(crate::settings::loading(
+            s,
+            "onboarding",
+            t,
+        )));
     }
     if s.needs_onboarding {
         pane = pane.child(paragraph(
-            "Sign in with ChatGPT or add a model provider API key.",
+            "Sign in with ChatGPT or add an API key.",
             t.secondary,
         ));
     }
@@ -61,6 +75,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 )
                 .child(
                     button("Open sign-in", t, true)
+                        .disabled(url.is_empty())
                         .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, tx, &url)),
                 )
         }
@@ -76,45 +91,37 @@ pub fn view(s: &State, t: Theme) -> El {
         ),
     };
     let login_detail = match status {
-        "waiting" => "Finish signing in in your browser.",
+        "waiting" => "Finish sign-in in your browser.",
         "connected" => "Connected",
-        _ => "Use your ChatGPT account.",
+        _ => "",
     };
-    let mut card = col()
-        .w_full()
-        .padding(15.0)
-        .gap(10.0)
-        .radius(10.0)
-        .fill(t.card)
-        .border(1.0, t.rule)
-        .child(
-            row()
-                .items_center()
-                .gap(10.0)
-                .child(
-                    col()
-                        .gap(3.0)
-                        .grow(1.0)
-                        .child(label("ChatGPT", LABEL, t.ink))
-                        .child(label(login_detail, META, t.secondary)),
-                )
-                .child(actions),
-        );
-    if let Some(error) = login["error"].as_str() {
-        card = card.child(paragraph(error, t.error));
+    let mut account = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(3.0)
+        .child(label("ChatGPT", LABEL, t.ink));
+    if !login_detail.is_empty() {
+        account = account.child(label(login_detail, META, t.secondary).w_full().wrap());
     }
-    pane = pane
-        .child(card)
-        .child(label("API keys", LABEL, t.ink))
-        .child(hairline(t));
-    if let Some(keys) = doc["keys"].as_object() {
-        pane = pane.children(
-            keys.iter()
-                .filter(|(_, spec)| spec["group"] == "model")
-                .map(|(key, spec)| provider(s, t, key, spec)),
-        );
+    let mut login_card = card(t).padding(t.space.xl).gap(10.0).child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .child(account)
+            .child(actions.shrink_by(0.0)),
+    );
+    if login["error"]
+        .as_str()
+        .is_some_and(|error| !error.is_empty())
+    {
+        login_card = login_card.child(paragraph("Sign-in didn’t finish. Try again.", t.error));
     }
-    crate::scroll(pane.key("model-access"))
+    crate::scroll(
+        pane.key("account-access")
+            .child(login_card)
+            .child(providers(s, t, "model")),
+    )
 }
 
 fn login_action(s: &mut State, action: &'static str) {
@@ -124,61 +131,108 @@ fn login_action(s: &mut State, action: &'static str) {
         None,
         Some("onboarding"),
         move |s, doc, tx| {
-            if action == "start" {
+            if action == "start" && doc["chatgpt"]["status"] == "waiting" {
                 open_link(s, tx, string(&doc["chatgpt"], "url"));
             }
-            s.load("models");
         },
     );
 }
 
-pub fn provider(s: &State, t: Theme, key: &str, spec: &Value) -> El {
-    let key = key.to_owned();
+pub fn providers(s: &State, t: Theme, group: &str) -> El {
+    let doc = s.doc("onboarding");
+    if doc.is_null() {
+        return crate::settings::loading(s, "onboarding", t);
+    }
+    let mut rows = card(t).px(t.space.xl);
+    let mut empty = true;
+    if let Some(keys) = doc["keys"].as_object() {
+        for (key, spec) in keys.iter().filter(|(_, spec)| spec["group"] == group) {
+            if !empty {
+                rows = rows.child(hairline(t));
+            }
+            rows = rows.child(provider(s, t, key, spec));
+            empty = false;
+        }
+    }
+    if empty {
+        return rune::el();
+    }
+    col()
+        .w_full()
+        .gap(12.0)
+        .pt(8.0)
+        .child(label("API keys", LABEL, t.ink))
+        .child(rows)
+}
+
+fn save_key(s: &mut State, key: &str) {
+    if s.field(key).is_empty() {
+        return;
+    }
+    let integration = s.doc("onboarding")["keys"][key]["group"] == "integration";
+    let saved = key.to_owned();
+    s.mutate(
+        Method::POST,
+        "onboarding/keys",
+        Some(json!({"keys": {(key): s.field(key)}})),
+        Some("onboarding"),
+        move |s, _, _| {
+            s.clear_fields(&[&saved]);
+            if integration {
+                s.load("connections");
+            }
+        },
+    );
+}
+
+fn provider(s: &State, t: Theme, key: &str, spec: &Value) -> El {
+    let name = string(spec, "label");
+    let submit_key = key.to_owned();
+    let save = key.to_owned();
     let configured = spec["configured"] == true;
     let hint = if configured { "Replace key" } else { "API key" };
     row()
         .key(format!("provider-{key}"))
         .w_full()
+        .py(t.space.lg)
         .gap(9.0)
         .items_center()
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(3.0)
-                .child(label(string(spec, "label"), LABEL, t.ink))
-                .child(label(
-                    if configured {
-                        "Configured"
-                    } else {
-                        string(spec, "description")
-                    },
-                    META,
-                    t.secondary,
-                )),
+                .child(label(name, LABEL, t.ink).w_full().wrap_anywhere())
+                .child(
+                    label(
+                        if configured {
+                            "Configured"
+                        } else {
+                            string(spec, "description")
+                        },
+                        META,
+                        t.secondary,
+                    )
+                    .w_full()
+                    .wrap_anywhere(),
+                ),
         )
         .child(
-            input(s, key.clone(), hint, t)
+            input(s, key, hint, t)
+                .label(format!("{name} API key"))
                 .w(178.0)
+                .shrink_by(0.0)
+                .disabled(s.busy)
                 .single_line()
                 .secure()
-                .max_len(1024),
+                .max_len(1024)
+                .on_submit(move |s: &mut State, _| save_key(s, &submit_key)),
         )
         .child(
             button("Save", t, false)
-                .disabled(s.busy || s.field(&key).is_empty())
-                .on_press(move |s: &mut State| {
-                    let body = json!({"keys": {(&key): s.field(&key)}});
-                    let saved = key.clone();
-                    s.mutate(
-                        Method::POST,
-                        "onboarding/keys",
-                        Some(body),
-                        Some("onboarding"),
-                        move |s, _, _| {
-                            s.clear_fields(&[&saved]);
-                            s.load("models");
-                        },
-                    );
-                }),
+                .key(format!("save-{key}"))
+                .label(format!("Save {name} API key"))
+                .disabled(s.busy || s.field(key).is_empty())
+                .on_press(move |s: &mut State| save_key(s, &save)),
         )
 }

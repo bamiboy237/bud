@@ -19,6 +19,25 @@ For an existing isolated backend, set `BUD_URL` and `BUD_TOKEN` before launch. U
 
 Use Command–1 for Home, Command–2 for Chat, Command–3 for Routines, and Command–comma for Settings. Command–K opens the command palette. In the composer, Return sends the message and Shift–Return adds a line.
 
+In Commands, Tab and Shift–Tab cycle through result types. People lists recipients from pending reviews, not your address book. Results searches the current conversation’s shared cards.
+
+Review an unconfirmed routine delivery before resuming. **Confirm delivery** records that it arrived. **Skip and resume** cancels unresolved runs without retrying them. Ordinary paused routines have a separate **Resume** action.
+
+Photo sharing is manual. File recovery tools prepare a draft for review. Browser controls require a connected tab and private takeover. They do not control the entire Mac.
+
+## Offline checks
+
+With Rust dependencies cached and the repository’s Python test dependencies installed, run from `desktop-rune/`:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo test --locked --offline
+../.venv/bin/python test_offline.py
+```
+
+The last command runs the ignored integration test against a temporary Bud server with an offline model and strict approvals. It uses an ephemeral loopback port and removes the workspace after the test.
+
 ## Screenshots
 
 Use Rune’s GPU renderer, or its software renderer on a machine without a GPU adapter.
@@ -28,4 +47,4 @@ cargo run --locked -- --scene home --scale 2 --snap /tmp/rune_home.png
 cargo run --locked -- --snap-cpu home /tmp/rune_home.png
 ```
 
-The `home`, `chat`, `settings-general`, `settings-appearance`, and `palette` scenes use sample data. The software renderer draws at 2× by default and saves 2240 × 1560 PNGs.
+Scenes use sample data. Try `home`, `home-dark`, `chat`, `chat-code`, `chat-active`, `question`, `guide`, `calendar`, `browser`, `routines`, `routine-review`, `routine-form`, `settings-appearance`, `onboarding` or `palette`. The software renderer saves 2240 × 1560 PNGs by default. Append `--wide` after the output path for a 1440 × 1024 reference-size render, or append `--compact` to check a 720 × 510 window at 2×.

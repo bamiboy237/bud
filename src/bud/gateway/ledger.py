@@ -5,8 +5,9 @@ Ledger write errors are logged, so the ledger may not contain every request.
 
 import logging
 import sqlite3
+import threading
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -87,9 +88,11 @@ class CostRow:
 class Ledger:
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._local = threading.local()
+        self._conns: list[sqlite3.Connection] = []
+        self._conns_lock = threading.Lock()
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
-            db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             columns = {row[1] for row in db.execute("PRAGMA table_info(model_requests)")}
             for column, definition in _EXTRA_COLUMNS.items():
@@ -97,10 +100,41 @@ class Ledger:
                     db.execute(f"ALTER TABLE model_requests ADD COLUMN {column} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS model_requests_by_run ON model_requests(run_id)")
 
+    def _open_connection(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA temp_store=MEMORY")
+        with self._conns_lock:
+            self._conns.append(db)
+        return db
+
+    def close(self) -> None:
+        with self._conns_lock:
+            conns, self._conns = self._conns, []
+        self._local = threading.local()
+        for db in conns:
+            with suppress(sqlite3.Error):
+                db.close()
+
+    def __del__(self) -> None:
+        self.close()
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+        db: sqlite3.Connection | None = getattr(self._local, "db", None)
+        if db is None:
+            db = self._open_connection()
+            self._local.db = db
+        try:
             yield db
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            if db.in_transaction:
+                db.rollback()
+            raise
 
     def record(self, entry: LedgerEntry) -> None:
         """Log SQLite errors without failing the model request."""

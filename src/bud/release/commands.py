@@ -12,20 +12,9 @@ from pathlib import Path
 from bud import __version__
 from bud.config import PORT, default_bud_home
 from bud.release import ReleaseError
-from bud.release.backup import backup_data_dir, list_backups, migrate_from_checkout
-from bud.release.service import ServiceManager
-from bud.release.updater import (
-    DEFAULT_APP_DIR,
-    DEFAULT_GITHUB_REPO,
-    apply_update,
-    build_local_release,
-    current_release_version,
-    download_and_verify_release,
-    fetch_github_release,
-    install_release_dir,
-    is_newer_version,
-    rollback_release,
-)
+
+DEFAULT_APP_DIR = Path("/Applications")
+DEFAULT_GITHUB_REPO = "bamiboy237/bud"
 
 
 def _resolve_bud_home(explicit: str | None) -> Path:
@@ -110,6 +99,15 @@ def add_parsers(commands: argparse._SubParsersAction) -> None:
 
 
 def _install(args: argparse.Namespace) -> None:
+    from bud.release.backup import migrate_from_checkout
+    from bud.release.updater import (
+        apply_update,
+        build_local_release,
+        download_and_verify_release,
+        fetch_github_release,
+        install_release_dir,
+    )
+
     bud_home = _resolve_bud_home(args.home)
     repo_source = _source_checkout(args.from_repo)
     migrate_source = (
@@ -164,6 +162,16 @@ def _install(args: argparse.Namespace) -> None:
 
 
 def _update(args: argparse.Namespace) -> None:
+    from bud.release.updater import (
+        apply_update,
+        build_local_release,
+        current_release_version,
+        download_and_verify_release,
+        fetch_github_release,
+        install_release_dir,
+        is_newer_version,
+    )
+
     bud_home = _resolve_bud_home(args.home)
     current = current_release_version(bud_home) or __version__
     if args.check:
@@ -218,6 +226,8 @@ def _update(args: argparse.Namespace) -> None:
 
 
 def _rollback(args: argparse.Namespace) -> None:
+    from bud.release.updater import rollback_release
+
     bud_home = _resolve_bud_home(args.home)
     backup_path: Path | None = None
     if args.backup:
@@ -233,6 +243,8 @@ def _rollback(args: argparse.Namespace) -> None:
 
 
 def _service(args: argparse.Namespace) -> None:
+    from bud.release.service import ServiceManager
+
     bud_home = _resolve_bud_home(args.home)
     svc = ServiceManager(bud_home)
     action = args.action
@@ -274,6 +286,9 @@ def _service(args: argparse.Namespace) -> None:
 
 
 def _backup(args: argparse.Namespace) -> None:
+    from bud.release.backup import backup_data_dir, list_backups
+    from bud.release.updater import current_release_version, rollback_release
+
     bud_home = _resolve_bud_home(args.home)
     data_dir = bud_home / "data"
     backups_root = bud_home / "backups"

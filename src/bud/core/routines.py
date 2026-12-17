@@ -277,6 +277,18 @@ class RoutineOccurrence(BaseModel):
     quiet_note: str | None = None
     queued_at: datetime | None = None
     delivery_channel: str | None = None
+    waiting_since: datetime | None = None
+    paused_seconds: float = 0.0
+
+    def active_elapsed(self, now_utc: datetime) -> timedelta:
+        """Wall-clock execution time since queue/trigger minus human approval wait time."""
+        start = _as_utc(self.queued_at or self.triggered_at)
+        current = _as_utc(now_utc)
+        total = max(0.0, (current - start).total_seconds())
+        wait = self.paused_seconds
+        if self.waiting_since is not None:
+            wait += max(0.0, (current - _as_utc(self.waiting_since)).total_seconds())
+        return timedelta(seconds=max(0.0, total - wait))
 
     def to_view(self) -> RoutineOccurrenceView:
         return RoutineOccurrenceView(
@@ -331,7 +343,7 @@ _OCC_COLS = (
     "trigger_kind, scheduled_for, triggered_at, execution_status, delivery_status, "
     "dispatch_claim_id, delivery_receipt, delivery_confirmed_at, report_path, "
     "uncertain_tools_json, error, completed_at, destination_json, quiet_note, queued_at, "
-    "delivery_channel"
+    "delivery_channel, waiting_since, paused_seconds"
 )
 
 
@@ -428,6 +440,8 @@ class RoutineStore:
                         "quiet_note": "TEXT",
                         "queued_at": "TEXT",
                         "delivery_channel": "TEXT",
+                        "waiting_since": "TEXT",
+                        "paused_seconds": "REAL NOT NULL DEFAULT 0.0",
                     },
                 ),
             ):
@@ -516,6 +530,8 @@ class RoutineStore:
             quiet_note=row[20],
             queued_at=datetime.fromisoformat(row[21]) if row[21] else None,
             delivery_channel=row[22],
+            waiting_since=datetime.fromisoformat(row[23]) if row[23] else None,
+            paused_seconds=float(row[24] or 0.0),
         )
 
     def _validate_skill(self, skill: str) -> str:
@@ -983,7 +999,7 @@ class RoutineStore:
         run_id = uuid4().hex
         cursor = db.execute(
             f"""INSERT OR IGNORE INTO routine_occurrences ({_OCC_COLS})
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 occ_id,
                 routine.routine_id,
@@ -1008,6 +1024,8 @@ class RoutineStore:
                 None,
                 None,
                 None,
+                None,
+                0.0,
             ),
         )
         if cursor.rowcount == 0:
@@ -1306,6 +1324,7 @@ class RoutineStore:
         error: str | None = None,
         completed_at: datetime | None = None,
         quiet_note: str | None = None,
+        now: datetime | None = None,
     ) -> RoutineOccurrence | None:
         with self.log._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1327,6 +1346,15 @@ class RoutineStore:
                 status != occ.execution_status or status == "failed"
             ):
                 return occ
+            ts = _as_utc(now or completed_at or datetime.now(UTC))
+            waiting_since = occ.waiting_since
+            paused_seconds = occ.paused_seconds
+            if status == "awaiting_approval":
+                if waiting_since is None:
+                    waiting_since = ts
+            elif waiting_since is not None:
+                paused_seconds += max(0.0, (ts - _as_utc(waiting_since)).total_seconds())
+                waiting_since = None
             tools = uncertain_tools if uncertain_tools is not None else occ.uncertain_tools
             delivery = occ.delivery_status
             if status == "needs_review":
@@ -1351,7 +1379,8 @@ class RoutineStore:
             db.execute(
                 """UPDATE routine_occurrences
                    SET execution_status=?, delivery_status=?, uncertain_tools_json=?,
-                       error=?, completed_at=?, quiet_note=COALESCE(?, quiet_note)
+                       error=?, completed_at=?, quiet_note=COALESCE(?, quiet_note),
+                       waiting_since=?, paused_seconds=?
                    WHERE occurrence_id=?""",
                 (
                     status,
@@ -1360,6 +1389,8 @@ class RoutineStore:
                     error if error is not None else occ.error,
                     done_at,
                     quiet_note,
+                    waiting_since.isoformat() if waiting_since else None,
+                    paused_seconds,
                     occ.occurrence_id,
                 ),
             )

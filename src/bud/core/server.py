@@ -27,8 +27,15 @@ from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, FunctionTools
 
 from bud import __version__, browser
 from bud.apps import CHANGES as APP_CHANGES
+from bud.apps import (
+    DOCUMENT_TYPES,
+    OPEN_IN_APP,
+    AppDispatch,
+    open_workspace_document,
+    quiet_open,
+    run_open,
+)
 from bud.apps import GUIDANCE as APP_GUIDANCE
-from bud.apps import OPEN_IN_APP, AppDispatch, quiet_open
 from bud.apps import READS as APP_READS
 from bud.apps import available as apps_available
 from bud.apps import build_tools as build_app_tools
@@ -135,6 +142,7 @@ from bud.workspace import (
     preview_document,
     read_workspace_bytes,
     read_workspace_text,
+    resolve_workspace_entry,
     save_attachment,
 )
 from bud.workspace import GUIDANCE as WORKSPACE_GUIDANCE
@@ -199,6 +207,14 @@ class NewSession(BaseModel):
 
 class EditMessage(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+
+
+class StopRequest(BaseModel):
+    run_id: str | None = None
+
+
+class WorkspacePathRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=512)
 
 
 class Decision(BaseModel):
@@ -670,7 +686,7 @@ def _create_app(
             read_tools=READ_TOOLS
             | WEB_READ_TOOLS
             | WORKSPACE_READ_TOOLS
-            | {DOCUMENT_TOOL, "current_time"},
+            | {DOCUMENT_TOOL, "current_time", "present_ui"},
             result_retention=retention,
             capabilities=workspace_read_capabilities(
                 workspace, deferred=active_profile.harness.defer_capabilities
@@ -1448,6 +1464,18 @@ def _create_app(
         data["transcript"] = [web_source_payload(turn) for turn in data["transcript"]]
         return data
 
+    @app.get("/home")
+    def get_home() -> dict[str, Any]:
+        session_id = log.existing_primary_session()
+        if session_id is None:
+            return {"surfaces": []}
+        surfaces = [
+            surface.model_dump()
+            for surface in runner.snapshot(session_id).surfaces
+            if surface.surface in ("home", "both")
+        ]
+        return {"surfaces": surfaces}
+
     @app.get("/sessions/{session_id}")
     def get_session(session_id: str) -> Snapshot:
         require_session(session_id)
@@ -1517,6 +1545,34 @@ def _create_app(
                 "form-action 'none'; base-uri 'none'"
             )
         return Response(content, media_type=media_type, headers=headers)
+
+    @app.post("/workspace/open")
+    async def post_workspace_open(request: WorkspacePathRequest) -> dict[str, bool]:
+        require_current_binding()
+        if not apps_available():
+            raise HTTPException(501, "Opening workspace documents requires macOS.")
+        if Path(request.path).suffix.lower() not in DOCUMENT_TYPES:
+            raise HTTPException(422, "Bud opens only allowed documents and images.")
+        if resolve_workspace_entry(workspace, request.path) is None:
+            raise HTTPException(404, "Unknown workspace file.")
+        outcome = await open_workspace_document(
+            workspace, settings.data_dir / "open-copies", request.path
+        )
+        if not outcome.get("ok"):
+            raise HTTPException(422, outcome.get("error") or "Could not open workspace file.")
+        return {"ok": True}
+
+    @app.post("/workspace/reveal")
+    async def post_workspace_reveal(request: WorkspacePathRequest) -> dict[str, bool]:
+        require_current_binding()
+        if not apps_available():
+            raise HTTPException(501, "Revealing workspace files requires macOS.")
+        target = resolve_workspace_entry(workspace, request.path)
+        if target is None:
+            raise HTTPException(404, "Unknown workspace file or folder.")
+        if not await run_open(["-R", str(target)]):
+            raise HTTPException(422, "Could not reveal workspace entry.")
+        return {"ok": True}
 
     @app.get("/sessions/{session_id}/tasks/{task_id}")
     def get_task(session_id: str, task_id: int) -> dict:
@@ -1630,15 +1686,27 @@ def _create_app(
         return {"changed": runner.pause_queue(session_id, False), "queue_paused": False}
 
     @app.post("/sessions/{session_id}/stop", status_code=202)
-    async def stop_session(session_id: str) -> dict:
+    async def stop_session(
+        session_id: str,
+        run_id: str | None = None,
+        body: StopRequest | None = None,
+    ) -> dict:
         require_session(session_id)
-        background.stop_commands(session_id)
-        return await runner.stop_session(session_id)
+        target_run_id = run_id or (body.run_id if body is not None else None)
+        result = await runner.stop_session(session_id, run_id=target_run_id)
+        if target_run_id is None or result.get("stop_requested"):
+            background.stop_commands(session_id)
+        return result
 
     @app.post("/sessions/{session_id}/stop-response", status_code=202)
-    async def stop_session_response(session_id: str) -> dict:
+    async def stop_session_response(
+        session_id: str,
+        run_id: str | None = None,
+        body: StopRequest | None = None,
+    ) -> dict:
         require_session(session_id)
-        return await runner.stop_session(session_id, include_children=False)
+        target_run_id = run_id or (body.run_id if body is not None else None)
+        return await runner.stop_session(session_id, include_children=False, run_id=target_run_id)
 
     @app.post("/sessions/{session_id}/approvals/{approval_id}")
     def decide(session_id: str, approval_id: str, decision: Decision) -> dict[str, bool]:
