@@ -1195,6 +1195,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
 }
 
 fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
+    let home = s.page == Page::Home;
     let id = string(item, "approval_id");
     let (orig_to, orig_subject, orig_body, header_label, cc_label) = email_origin(item);
     let (k_to, k_sub, k_body) = (
@@ -1284,7 +1285,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     let envelope = col()
         .w_full()
         .gap(4.0)
-        .pb(8.0)
+        .pb(if home { 6.0 } else { 8.0 })
         .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
         .child(recipients)
         .child(
@@ -1309,8 +1310,8 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
 
     let mut body_col = col()
         .w_full()
-        .px(10.0)
-        .py(8.0)
+        .px(if home { 8.0 } else { 10.0 })
+        .py(if home { 6.0 } else { 8.0 })
         .gap(6.0)
         .child(envelope)
         .child(inline_draft_field(
@@ -1318,7 +1319,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
             k_body.clone(),
             &orig_body,
             "Write your message…",
-            if embedded {
+            if embedded || home {
                 TextStyle::new(14.0, 400.0).lh(18.0)
             } else {
                 EMAIL_BODY
@@ -1636,6 +1637,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
 }
 
 fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
+    let home = s.page == Page::Home;
     let id = string(item, "approval_id");
     let tool = string(item, "tool");
     let heading = item["title"]
@@ -1660,22 +1662,27 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     let remember = grantable && s.flags.contains(&rem_key);
     let rev_open = s.flags.contains(&rev_open_key);
 
-    let mut body = col().w_full().px(10.0).py(8.0).gap(6.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(icon(
-                ICON_CHECK_CIRCLE,
-                if require_preview { t.warn } else { t.secondary },
-            ))
-            .child(
-                label(&heading, CARD_HEAD, t.ink)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-            ),
-    );
+    let mut body = col()
+        .w_full()
+        .px(if home { 8.0 } else { 10.0 })
+        .py(if home { 6.0 } else { 8.0 })
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(
+                    ICON_CHECK_CIRCLE,
+                    if require_preview { t.warn } else { t.secondary },
+                ))
+                .child(
+                    label(&heading, if home { ROW_TITLE } else { CARD_HEAD }, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
+        );
 
     if let Some(ref_str) = item["reference"]
         .as_str()
@@ -1690,7 +1697,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     if require_preview {
         body = body.child(hairline(t));
     } else if matches!(tool, "move_event" | "update_linear_issue") && !preview_rows.is_empty() {
-        let mut grid = col().w_full().gap(9.0);
+        let mut grid = col().w_full().gap(if home { 6.0 } else { 9.0 });
         for entry in preview_rows {
             let (Some(lbl), Some(before), Some(after)) = (
                 source_name(string(entry, "label")),
@@ -2282,6 +2289,7 @@ mod tests {
             .init(move || state)
             .headless_runtime((1440.0, 1024.0), Env::default());
         rt.frame(0.0);
+        rt.click("queue-approval:launch-decisions");
         assert!(rt.find("review-missing-launch-decisions").is_some());
         let tree = rt.accessibility_tree();
         assert!(

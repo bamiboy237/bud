@@ -10,12 +10,17 @@ use crate::{
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
         ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, ICON_VIDEO, LABEL, META, ROW_TITLE,
-        TABULAR, Theme, WORKSPACE_COLUMN_GAP, WORKSPACE_TOP, action, button, card, ghost_icon,
-        icon, label, workspace_frame,
+        Theme, WORKSPACE_COLUMN_GAP, WORKSPACE_TOP, action, button, card, ghost_icon, icon, label,
+        workspace_frame,
     },
 };
 
-const GREETING: TextStyle = TextStyle::new(28.0, 500.0).tracking(-0.6).lh(32.0);
+const GREETING: TextStyle = TextStyle::new(20.0, 500.0).tracking(-0.4).lh(26.0);
+const HOME_WIDTH: f32 = QUEUE_WIDTH + WORKSPACE_COLUMN_GAP + DETAIL_WIDTH;
+const QUEUE_WIDTH: f32 = 304.0;
+const DETAIL_WIDTH: f32 = 448.0;
+const HOME_DETAIL_TEXT: TextStyle = TextStyle::new(13.5, 400.0).lh(18.0);
+const HOME_META: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0).mono();
 const MONTH: TextStyle = TextStyle::new(10.0, 600.0).tracking(0.6).lh(12.0);
 const DAY: TextStyle = TextStyle::new(15.0, 500.0).lh(17.0).features("tnum");
 
@@ -72,6 +77,17 @@ fn queue_icon(kind: QueueKind, t: Theme) -> El {
             icon(ICON_CHECK_CIRCLE, t.secondary)
         }
         QueueKind::Routine => icon(ICON_CLOCK, t.secondary),
+    }
+}
+
+fn review_heading(kind: QueueKind) -> &'static str {
+    match kind {
+        QueueKind::Mail => "Email draft",
+        QueueKind::Calendar => "Calendar event",
+        QueueKind::Decision => "Review request",
+        QueueKind::Surface => "Result",
+        QueueKind::Setup => "Setup",
+        QueueKind::Routine => "Routine",
     }
 }
 
@@ -315,7 +331,27 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .map(|q| q.id.as_str())
         });
 
-    let mut left_col = col().key("home-left").min_w(0.0).gap(16.0);
+    let selection = active_queue
+        .iter()
+        .copied()
+        .find(|item| Some(item.id.as_str()) == selected_id && item.kind != QueueKind::Routine);
+    let detail = compact
+        && selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str()));
+    let split = !compact && selection.is_some();
+    let mut left_col = col().key("home-left").min_w(0.0).gap(12.0).child(
+        row()
+            .key("home-queue-title")
+            .min_h(20.0)
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(label("Up next", HOME_META, t.ink))
+            .child(label(
+                active_queue.len().to_string(),
+                HOME_META,
+                t.secondary,
+            )),
+    );
 
     if active_queue.is_empty() {
         left_col = left_col.child(
@@ -325,13 +361,36 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 } else if home.is_null() {
                     "Loading…"
                 } else {
-                    "Nothing to review."
+                    "You’re caught up."
                 },
                 BODY,
                 t.secondary,
             )
             .key("home-empty"),
         );
+        if !home.is_null() && snoozed_queue.is_empty() {
+            left_col = left_col.child(
+                col()
+                    .w_full()
+                    .max_w(340.0)
+                    .items_start()
+                    .gap(8.0)
+                    .child(
+                        label(
+                            "Drafts, approvals, and updates will appear here.",
+                            META,
+                            t.secondary,
+                        )
+                        .wrap(),
+                    )
+                    .child(
+                        button("Open chat", t, false)
+                            .key("home-empty-chat")
+                            .press_on_return()
+                            .on_press(|s: &mut State| s.open_primary_chat()),
+                    ),
+            );
+        }
         if home.is_null() && s.error.is_some() {
             left_col = left_col.child(
                 ghost_icon("home-retry", "Retry loading Home", ICON_REFRESH, t).on_press(
@@ -345,7 +404,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     } else {
         let mut list = col().key("home-queue").w_full().gap(4.0);
         for item in &active_queue {
-            let active = Some(item.id.as_str()) == selected_id;
+            let active = split && Some(item.id.as_str()) == selected_id;
             let item_id = item.id.clone();
             let target_key = item.card_key.clone();
             let kind = item.kind;
@@ -353,25 +412,25 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 action(&item.text, t)
                     .key(format!("queue-{}", item.id))
                     .w_full()
-                    .min_h(32.0)
+                    .min_h(38.0)
                     .px(8.0)
-                    .py(4.0)
+                    .py(6.0)
                     .gap(8.0)
                     .radius(8.0)
                     .fill(if active {
-                        t.selected.alpha(0.75)
+                        t.selected.alpha(0.85)
                     } else {
                         rune::Color::TRANSPARENT
                     })
-                    .hover_fill(t.selected.alpha(if active { 0.75 } else { 0.45 }))
+                    .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
                     .a11y_selected(active)
                     .press_on_return()
                     .child(queue_icon(item.kind, t))
                     .child(
                         label(
                             &item.text,
-                            if active { ROW_TITLE } else { BODY },
-                            if active { t.ink } else { t.secondary },
+                            if active { ROW_TITLE } else { HOME_DETAIL_TEXT },
+                            if active { t.ink } else { t.row_ink },
                         )
                         .grow(1.0)
                         .min_w(0.0)
@@ -479,29 +538,42 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         );
     }
 
-    let mut stack = col().key("home-right").min_w(0.0).max_w(460.0).gap(12.0);
-    let detail = compact
-        && s.home_selected
-            .as_deref()
-            .is_some_and(|id| Some(id) == selected_id);
-    if detail {
-        stack = stack.child(
-            ghost_icon("review-back", "Back to review", ICON_BACK, t)
-                .size(30.0, 30.0)
-                .press_on_return()
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    if let Some(selected) = s.home_selected.take() {
-                        tx.focus(format!("queue-{selected}"), true);
-                    }
-                    s.save_ui_state();
-                    tx.animated();
-                }),
-        );
-    }
-    for item in &active_queue {
-        if compact && (!detail || selected_id != Some(&item.id)) {
-            continue;
-        }
+    let mut stack = col()
+        .key("home-right")
+        .min_w(0.0)
+        .max_w(DETAIL_WIDTH)
+        .gap(12.0);
+    if let Some(item) = selection.filter(|_| split || detail) {
+        let header = row()
+            .key("home-review-title")
+            .w_full()
+            .min_h(20.0)
+            .gap(8.0)
+            .items_center();
+        let header = if detail {
+            header.child(
+                ghost_icon("review-back", "Back to queue", ICON_BACK, t)
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        if let Some(selected) = s.home_selected.take() {
+                            tx.focus(format!("queue-{selected}"), true);
+                        }
+                        s.save_ui_state();
+                        tx.animated();
+                    }),
+            )
+        } else {
+            header
+        };
+        stack = stack.child(header.child(label(
+            if detail {
+                review_heading(item.kind)
+            } else {
+                "Details"
+            },
+            HOME_META,
+            t.ink,
+        )));
         let panel =
             match item.kind {
                 QueueKind::Calendar => calendar_card(item.data, t),
@@ -557,7 +629,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     )
                 }
                 QueueKind::Setup => components::permission_card(s, item.data, t),
-                QueueKind::Routine => continue,
+                QueueKind::Routine => unreachable!("routine opens its own detail"),
                 _ => cards::approval(s, item.data, t),
             };
         stack = stack.child(panel.key(item.card_key.clone()));
@@ -571,14 +643,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .child(body.w_full().pb(24.0))
     };
     let greeting = greeting_el(&greeting, t).key("home-greeting");
-    let content = if compact || active_queue.is_empty() {
+    let content = if !split {
         let panel = if detail {
             stack
         } else {
             col()
                 .w_full()
-                .max_w(720.0)
-                .gap(16.0)
+                .max_w(560.0)
+                .gap(20.0)
                 .child(greeting)
                 .child(left_col)
         };
@@ -588,14 +660,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             panel
         })
         .w_full()
-        .max_w(720.0)
+        .max_w(if compact { 560.0 } else { HOME_WIDTH })
     } else {
         col()
             .w_full()
-            .max_w(868.0)
+            .max_w(HOME_WIDTH)
             .grow(1.0)
             .min_h(0.0)
-            .gap(16.0)
+            .gap(20.0)
             .child(greeting)
             .child(
                 row()
@@ -606,24 +678,26 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     .child(
                         pane(left_col)
                             .key("home-queue-pane")
-                            .w(0.0)
-                            .grow(5.0)
-                            .max_w(384.0),
+                            .w(QUEUE_WIDTH)
+                            .grow(0.0)
+                            .min_w(QUEUE_WIDTH)
+                            .shrink_by(0.0),
                     )
                     .child(
                         pane(stack)
                             .key("home-review-pane")
                             .w(0.0)
-                            .grow(7.0)
-                            .max_w(460.0),
+                            .grow(1.0)
+                            .max_w(DETAIL_WIDTH),
                     ),
             )
     };
-    workspace_frame()
-        .grow(1.0)
-        .min_h(0.0)
-        .pt(WORKSPACE_TOP)
-        .child(content)
+    let frame = workspace_frame().grow(1.0).min_h(0.0).pt(WORKSPACE_TOP);
+    if !compact {
+        frame.items_center().child(content)
+    } else {
+        frame.child(content)
+    }
 }
 
 fn calendar_card(event: &Value, t: Theme) -> El {
@@ -633,7 +707,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
         .ok()
         .map(|dt| dt.with_timezone(&Local));
     let mut stamp = col()
-        .size(34.0, 34.0)
+        .size(30.0, 30.0)
         .shrink_by(0.0)
         .center()
         .radius(7.0)
@@ -661,7 +735,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
 
     let mut meta = row().w_full().gap(6.0).flex_wrap().items_center();
     if !when.is_empty() {
-        meta = meta.child(label(when, TABULAR, t.secondary));
+        meta = meta.child(label(when, HOME_META, t.secondary));
     }
     if let Some(location) = field(event, "location") {
         meta = meta.child(
@@ -680,8 +754,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
     let mut out = card(t)
         .key("home-event")
         .w_full()
-        .px(10.0)
-        .py(10.0)
+        .padding(8.0)
         .gap(6.0)
         .child(
             row().w_full().items_start().gap(8.0).child(stamp).child(
@@ -690,7 +763,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                     .min_w(0.0)
                     .gap(4.0)
                     .child(
-                        label(title, CARD_HEAD, t.ink)
+                        label(title, ROW_TITLE, t.ink)
                             .w_full()
                             .wrap_anywhere()
                             .max_lines(2),
@@ -700,7 +773,11 @@ fn calendar_card(event: &Value, t: Theme) -> El {
         );
 
     if let Some(summary) = field(event, "summary") {
-        out = out.child(label(summary, BODY, t.ink).w_full().wrap_anywhere());
+        out = out.child(
+            label(summary, HOME_DETAIL_TEXT, t.ink)
+                .w_full()
+                .wrap_anywhere(),
+        );
     }
 
     let prep_prompt = format!("Prepare a brief for {title}.");
@@ -916,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn short_wide_home_scrolls_to_the_entire_last_card() {
+    fn short_wide_home_keeps_only_the_selected_card_in_view() {
         let mut state = State::default();
         preview(&mut state);
         let mut rt = crate::app()
@@ -924,13 +1001,15 @@ mod tests {
             .headless_runtime((1120.0, 510.0), Env::default());
         rt.frame(0.0);
         let last = "approval-launch-decisions";
-        let ([_, y, _, h], _) = rt.presented(last).unwrap();
-        assert!(y + h > 502.0);
+        assert!(rt.find(last).is_none());
+        assert!(rt.find("approval-email-jordan").is_some());
+        assert!(rt.find("home-event").is_none());
         rt.click("queue-approval:launch-decisions");
         rt.settle_all();
         rt.frame(0.1);
         let ([_, y, _, h], _) = rt.presented(last).unwrap();
         assert!(y >= 8.0 && y + h <= 502.0, "last card spans {y}..{}", y + h);
+        assert!(rt.find("approval-email-jordan").is_none());
         assert!(rt.presented("home-left").unwrap().0[1] >= 8.0);
         assert!(rt.find("Review routine").is_none());
         rt.click("queue-routine:weekly-brief");
@@ -948,6 +1027,8 @@ mod tests {
             .headless_runtime((1440.0, 1024.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("draft").is_none());
+        let id = event_key(&rt.state.doc("home")["next_event"]);
+        rt.click(&format!("queue-{id}"));
         rt.click("event-comment");
         assert!(rt.state.page == Page::Chat);
         assert!(
@@ -957,10 +1038,12 @@ mod tests {
                 .starts_with("Keep my draft\nAbout Northwind project sync")
         );
         rt.click("Home");
+        rt.click("queue-approval:email-jordan");
         rt.click("email-comment-email-jordan");
         assert!(rt.state.page == Page::Chat);
         assert!(rt.find("revise-email-jordan").is_some());
         rt.click("Home");
+        rt.click("queue-approval:launch-decisions");
         rt.click("approval-comment-launch-decisions");
         assert!(rt.state.page == Page::Chat);
         assert!(rt.find("revise-launch-decisions").is_some());
@@ -1004,7 +1087,7 @@ mod tests {
             .headless_runtime((1120.0, 780.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("home-later-toggle").is_some());
-        assert!(rt.find("home-event").is_some());
+        assert!(rt.find("home-event").is_none());
 
         let id = event_key(&rt.state.doc("home")["next_event"]);
         rt.click(&format!("queue-{id}"));
@@ -1026,12 +1109,15 @@ mod tests {
         rt.frame(0.0);
         assert!(!rt.state.snoozed.contains(&id));
         assert!(!rt.state.snooze_until.contains_key(&id));
+        rt.click(&format!("queue-{id}"));
         rt.click("event-done");
         assert!(rt.find("home-event").is_none());
         rt.state.docs.get_mut("home").unwrap()["next_event"]["start_iso"] =
             json!("2027-01-10T14:00:00-06:00");
         rt.invalidate();
         rt.frame(0.2);
+        let new_id = event_key(&rt.state.doc("home")["next_event"]);
+        rt.click(&format!("queue-{new_id}"));
         assert!(rt.find("home-event").is_some());
     }
 }
@@ -1057,6 +1143,9 @@ fn unloaded_home_with_an_error_offers_retry_instead_of_a_spinner() {
     rt.frame(0.0);
     assert!(rt.find("home-retry").is_none());
     assert!(rt.find("home-empty").is_some());
+    assert!(rt.find("home-review-pane").is_none());
+    rt.click("home-empty-chat");
+    assert!(rt.state.page == Page::Chat);
 }
 
 #[test]

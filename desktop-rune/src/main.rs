@@ -969,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_pages_share_the_home_grid_and_keep_review_columns_even() {
+    fn home_has_one_reading_grid_and_other_workspaces_keep_their_gutter() {
         fn near(a: f32, b: f32) {
             assert!((a - b).abs() < 0.75, "{a} != {b}");
         }
@@ -986,22 +986,32 @@ mod tests {
             let ([greeting_x, greeting_y, _, greeting_h], _) =
                 rt.presented("home-greeting").unwrap();
             let ([queue_x, queue_y, queue_w, _], _) = rt.presented("home-queue").unwrap();
-            near(greeting_x - base_x, theme::WORKSPACE_GUTTER);
             near(greeting_y - base_y, theme::WORKSPACE_TOP);
             near(greeting_x, queue_x);
-            near(queue_y - (greeting_y + greeting_h), 16.0);
+            let ([title_x, title_y, _, _], _) = rt.presented("home-queue-title").unwrap();
+            near(title_x, greeting_x);
+            near(title_y - (greeting_y + greeting_h), 20.0);
             if size.0 > 840.0 {
+                let ([review_title_x, review_title_y, _, _], _) =
+                    rt.presented("home-review-title").unwrap();
+                near(review_title_y, title_y);
                 let ([review_x, review_y, _, _], _) =
                     rt.presented("approval-email-jordan").unwrap();
                 near(review_x - (queue_x + queue_w), theme::WORKSPACE_COLUMN_GAP);
+                near(review_title_x, review_x);
                 near(review_y, queue_y);
+                assert!(greeting_x > base_x + theme::WORKSPACE_GUTTER);
+                assert!(rt.find("approval-launch-decisions").is_none());
+            } else {
+                near(greeting_x - base_x, theme::WORKSPACE_GUTTER);
+                assert!(rt.find("home-right").is_none());
             }
             rt.click("Settings");
             rt.settle_all();
             rt.frame(0.0);
             let ([tabs_x, tabs_y, _, _], _) = rt.presented("settings-tabs").unwrap();
             let ([name_x, _, _, _], _) = rt.presented("Owner name").unwrap();
-            near(tabs_x, greeting_x);
+            near(tabs_x - base_x, theme::WORKSPACE_GUTTER);
             near(tabs_y, greeting_y);
             near(name_x, tabs_x);
             rt.click("Routines");
@@ -1009,7 +1019,7 @@ mod tests {
             rt.frame(0.0);
             let ([routines_x, routines_y, _, _], _) =
                 rt.presented("routine-index-heading").unwrap();
-            near(routines_x, greeting_x);
+            near(routines_x, tabs_x);
             near(routines_y, greeting_y);
         }
     }
