@@ -260,6 +260,7 @@ pub struct State {
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
     pub home_selected: Option<String>,
+    pub(crate) home_receipt: Option<crate::home::Receipt>,
     pub snooze_target: Option<String>,
     pub snooze_until: HashMap<String, i64>,
     pub snoozed: HashSet<String>,
@@ -438,6 +439,9 @@ impl State {
         crate::onboarding::reset_step(self);
         self.onboarding_open = false;
         self.snooze_target = None;
+        if page != Page::Home {
+            self.home_receipt = None;
+        }
         self.docs.remove("task-detail");
         self.artifacts.close();
         self.page = page;
@@ -941,6 +945,18 @@ impl State {
         stages
     }
 
+    pub(crate) fn apply_live_event(
+        &mut self,
+        event: Event,
+        snapshot: Option<Snapshot>,
+        tx: &mut Tx,
+    ) -> bool {
+        let handled = crate::home::review_before_resolution(self, &event, snapshot.as_ref())
+            .is_some_and(|(id, label)| crate::home::begin_resolution(self, tx, &id, label));
+        self.apply_event(event, snapshot);
+        handled
+    }
+
     fn apply_event(&mut self, event: Event, snapshot: Option<Snapshot>) {
         let field = |key| event.data[key].as_str().unwrap_or("");
         match event.kind.as_str() {
@@ -1218,8 +1234,10 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                             let routine_changed = event.kind.starts_with("routine.");
                             let refresh_home =
                                 is_surface_result(&event) && s.session == s.primary_session;
-                            s.apply_event(event, snapshot);
-                            if review_before.is_some_and(|before| before != s.review_motion_state())
+                            let home_handled = s.apply_live_event(event, snapshot, tx);
+                            if !home_handled
+                                && review_before
+                                    .is_some_and(|before| before != s.review_motion_state())
                             {
                                 tx.animated();
                             }

@@ -141,7 +141,7 @@ fn offline_flow() {
         s.session == primary && s.snapshot.tasks.iter().any(|t| t["status"] == "completed")
     });
     assert_eq!(
-        std::fs::read_to_string(file).unwrap(),
+        std::fs::read_to_string(&file).unwrap(),
         "Draft for approval.\n"
     );
     let tid = rt.state.snapshot.tasks[0]["task_id"].as_i64().unwrap();
@@ -154,6 +154,50 @@ fn offline_flow() {
     assert!(rt.find("task-detail").is_some());
     rt.click("task-back");
     assert!(rt.find("draft").is_some());
+    send(&mut rt, "Save report.md with the revised draft text.");
+    wait(&mut rt, "new task asks, prior file is untouched", |s| {
+        !s.snapshot.pending_approvals.is_empty()
+    });
+    let declined_id = string(&rt.state.snapshot.pending_approvals[0], "approval_id").to_owned();
+    rt.set_system_reduced_motion(true);
+    rt.click("Home");
+    rt.click(&format!("approval-snooze-{declined_id}"));
+    assert!(rt.find("Until restored").is_some());
+    rt.click("Until restored");
+    assert!(
+        rt.state
+            .snapshot
+            .pending_approvals
+            .iter()
+            .any(|p| p["approval_id"] == declined_id)
+    );
+    assert!(
+        rt.state
+            .snoozed
+            .contains(&format!("approval:{declined_id}"))
+    );
+    assert!(rt.find("home-resolution-receipt").is_some());
+    rt.click("home-later-toggle");
+    rt.click(&format!("restore-approval:{declined_id}"));
+    rt.click(&format!("queue-approval:{declined_id}"));
+    rt.click(&format!("approval-deny-{declined_id}"));
+    wait(&mut rt, "real decline recorded", |s| {
+        !s.snapshot
+            .pending_approvals
+            .iter()
+            .any(|p| p["approval_id"] == declined_id)
+    });
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Declined"))
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "Draft for approval.\n"
+    );
+    rt.set_system_reduced_motion(false);
     rt.click("Settings");
     rt.click("Appearance");
     rt.click("Dark");
@@ -382,6 +426,22 @@ fn offline_approval_feedback() {
     let key = format!("approval-ok-{id}");
     rt.click("Home");
     wait(&mut rt, "approve from Home", |s| s.page == Page::Home);
+    // Second item is a disposable agenda fixture; the approval itself below
+    // is delivered by the actual Python backend and held before workspace dispatch.
+    rt.update(|s, _| {
+        let mut home = s.doc("home").clone();
+        if !home.is_object() {
+            home = serde_json::json!({});
+        }
+        home["next_event"] = serde_json::json!({
+            "title":"Pipeline review", "queue_label":"Pipeline review today at 2 PM",
+            "start_iso":"2026-12-17T14:00:00-06:00",
+            "when_label":"Thu, Dec 17 · 2:00 PM",
+            "summary":"Review the data pipeline and yesterday’s batch."
+        });
+        s.docs.insert("home", home);
+    });
+    rt.frame(0.0);
     let ([x, y, w, h], _) = rt.presented(&key).unwrap();
     let click_twice = |runtime: &mut Runtime<State>| {
         for _ in 0..2 {
@@ -400,11 +460,12 @@ fn offline_approval_feedback() {
             std::fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
-                .open(path)
+                .open(&path)
                 .unwrap(),
         );
         rt.set_renderer_kind(rune::RendererKind::Cpu);
         cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+        let mut timeline = Vec::new();
         for frame in 0..64 {
             if frame == 16 {
                 click_twice(&mut rt);
@@ -412,8 +473,29 @@ fn offline_approval_feedback() {
             rt.frame(1.0 / 24.0);
             file.write_all(&paint_cpu_frame(&mut rt, (1120, 780)).unwrap())
                 .unwrap();
+            timeline.push(serde_json::json!({
+                "frame":frame, "ms":frame * 1000 / 24,
+                "approval_pending":rt.find(&key).is_some(),
+                "decision_receipt":rt.find("home-resolution-receipt").is_some(),
+                "next_card":rt.find("home-event").is_some(),
+            }));
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(
+            timeline
+                .iter()
+                .any(|f| f["decision_receipt"] == true && f["next_card"] == false)
+        );
+        assert!(
+            timeline
+                .iter()
+                .any(|f| f["decision_receipt"] == true && f["next_card"] == true)
+        );
+        std::fs::write(
+            format!("{path}.json"),
+            serde_json::to_vec_pretty(&timeline).unwrap(),
+        )
+        .unwrap();
     } else {
         click_twice(&mut rt);
     }

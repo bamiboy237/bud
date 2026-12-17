@@ -1516,6 +1516,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 )
                 .child(
                     ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
+                        .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             dispatch(
@@ -1534,9 +1535,8 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         controls
             .child(space())
             .child(
-                crate::theme::inline("Not now", t)
-                    .h(28.0)
-                    .key(format!("email-defer-{id}"))
+                ghost_icon(format!("email-defer-{id}"), "Move to Later", ICON_CLOCK, t)
+                    .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(
@@ -1858,20 +1858,26 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                 ),
             )
             .child(
-                ghost_icon(format!("approval-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::SnoozeItem {
-                                item_id: format!("approval:{id_snooze}"),
-                            },
-                        );
-                    },
-                ),
+                ghost_icon(
+                    format!("approval-snooze-{id}"),
+                    "Move to Later",
+                    ICON_CLOCK,
+                    t,
+                )
+                .press_on_return()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::SnoozeItem {
+                            item_id: format!("approval:{id_snooze}"),
+                        },
+                    );
+                }),
             )
             .child(
                 ghost_icon(format!("approval-deny-{id}"), "Decline", ICON_CLOSE, t)
+                    .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(

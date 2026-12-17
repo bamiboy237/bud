@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use chrono::{DateTime, Local};
 use rune::tok::TextStyle;
 use rune::{El, Span, Tx, col, row};
@@ -6,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     actions::{ComponentAction, dispatch},
     cards, components, review_motion,
-    state::{Page, State, items, string},
+    state::{Page, Snapshot, State, items, string},
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
         ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, ICON_VIDEO, LABEL, META, ROW_TITLE,
@@ -40,6 +42,55 @@ struct QueueItem<'a> {
     card_key: String,
     kind: QueueKind,
     text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum QueuePriority {
+    NeedsDecision,
+    StartsSoon,
+    Blocked,
+    Upcoming,
+    Update,
+}
+
+fn has_attention_status(item: &Value) -> bool {
+    matches!(
+        string(item, "status"),
+        "awaiting_input" | "awaiting_approval" | "needs_you" | "needs_review" | "interrupted"
+    )
+}
+
+impl QueueItem<'_> {
+    fn is_update(&self) -> bool {
+        let needs_attention = has_attention_status(self.data);
+        match self.kind {
+            QueueKind::Routine => !needs_attention && !crate::routines::needs_review(self.data),
+            QueueKind::Surface => !needs_attention,
+            _ => false,
+        }
+    }
+
+    fn priority(&self, now: DateTime<chrono::FixedOffset>) -> QueuePriority {
+        if self.is_update() {
+            return QueuePriority::Update;
+        }
+        match self.kind {
+            QueueKind::Mail | QueueKind::Decision => QueuePriority::NeedsDecision,
+            QueueKind::Setup | QueueKind::Routine | QueueKind::Surface => QueuePriority::Blocked,
+            QueueKind::Calendar => {
+                let start = DateTime::parse_from_rfc3339(string(self.data, "start_iso")).ok();
+                let starts_soon = start.is_some_and(|start| {
+                    let until = start - now;
+                    until >= chrono::Duration::zero() && until <= chrono::Duration::hours(1)
+                });
+                if starts_soon {
+                    QueuePriority::StartsSoon
+                } else {
+                    QueuePriority::Upcoming
+                }
+            }
+        }
+    }
 }
 
 fn is_email_tool(tool: &str) -> bool {
@@ -80,6 +131,140 @@ fn queue_icon(kind: QueueKind, t: Theme) -> El {
     }
 }
 
+/// A small, local acknowledgement of an authoritative decision. It never owns
+/// an approval control and cannot authorize, resend or replay an action.
+pub(crate) struct Receipt {
+    label: &'static str,
+    advance_at: Option<f64>,
+    expires_at: f64,
+}
+
+pub(crate) fn review_before_resolution(
+    s: &State,
+    event: &crate::api::Event,
+    snapshot: Option<&Snapshot>,
+) -> Option<(String, &'static str)> {
+    if s.page != Page::Home || s.in_activity() || event.live {
+        return None;
+    }
+    let id = string(&event.data, "approval_id");
+    if id.is_empty()
+        || !s
+            .snapshot
+            .pending_approvals
+            .iter()
+            .any(|p| string(p, "approval_id") == id)
+        || snapshot?
+            .pending_approvals
+            .iter()
+            .any(|p| string(p, "approval_id") == id)
+    {
+        return None;
+    }
+    let label = match event.kind.as_str() {
+        "approval.granted" => "Approved",
+        "approval.denied"
+            if event.data["reason"].is_null()
+                && event.data["expired"] != true
+                && event.data["revision_message_id"].is_null() =>
+        {
+            "Declined"
+        }
+        "approval.resolved" if event.data["approved"] == true => "Approved",
+        "approval.resolved" if event.data["approved"] == false => "Declined",
+        _ => return None,
+    };
+    Some((format!("approval:{id}"), label))
+}
+
+fn visible_review(s: &State) -> (Option<String>, Vec<String>) {
+    let ids: Vec<_> = collect_queue(s, s.doc("home"))
+        .into_iter()
+        .filter(|item| {
+            item.kind != QueueKind::Routine
+                && !s.snoozed.contains(&item.id)
+                && !s.dismissed.contains(&item.id)
+        })
+        .map(|item| item.id)
+        .collect();
+    let selected = s
+        .home_selected
+        .as_ref()
+        .filter(|id| ids.contains(id))
+        .or_else(|| ids.first())
+        .cloned();
+    (selected, ids)
+}
+
+pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'static str) -> bool {
+    if s.page != Page::Home || s.in_activity() {
+        return false;
+    }
+    let (selected, ids) = visible_review(s);
+    if selected.as_deref() != Some(id) {
+        return false;
+    }
+    let idx = ids
+        .iter()
+        .position(|candidate| candidate == id)
+        .unwrap_or(0);
+    let next = ids
+        .get(idx + 1)
+        .or_else(|| idx.checked_sub(1).and_then(|prev| ids.get(prev)))
+        .cloned();
+    // Preserve explicit detail selection, but don't auto-navigate a compact
+    // queue into detail when the decision came from another client.
+    if s.home_selected.as_deref() == Some(id) {
+        s.home_selected = next.clone();
+        s.save_ui_state();
+    }
+    let is_keyboard = tx.focus_visible();
+    let now = tx.clock();
+    let pause = Duration::from_millis(120);
+    s.home_receipt = Some(Receipt {
+        label,
+        advance_at: (!is_keyboard).then_some(now + pause.as_secs_f64()),
+        expires_at: now + 1.35,
+    });
+    if is_keyboard {
+        tx.focus_when_shown("home-queue-title", true);
+        tx.instant();
+    } else {
+        tx.animated();
+        tx.wake_after(pause);
+    }
+    tx.wake_after(Duration::from_millis(1350));
+    true
+}
+
+pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = crate::motion_hold::poll(s, now, tx);
+    let Some(receipt) = &mut s.home_receipt else {
+        return changed;
+    };
+    if now >= receipt.expires_at {
+        s.home_receipt = None;
+        return true;
+    }
+    if receipt.advance_at.is_some_and(|deadline| now >= deadline) {
+        receipt.advance_at = None;
+        changed = true;
+        tx.animated();
+    }
+    changed
+}
+
+fn review_receipt(receipt: &Receipt, t: Theme) -> El {
+    crate::review_motion::reveal(
+        label(receipt.label, HOME_META, t.secondary)
+            .key("home-resolution-receipt")
+            .role("status")
+            .label(receipt.label)
+            .shrink_by(0.0),
+        t,
+    )
+}
+
 fn review_heading(kind: QueueKind) -> &'static str {
     match kind {
         QueueKind::Mail => "Email draft",
@@ -116,20 +301,19 @@ pub fn snooze_menu(t: Theme) -> El {
         ("1 day", 86400),
         ("Until restored", 0),
     ] {
-        menu = menu.child(
-            button(title, t, false)
-                .w_full()
-                .on_press(move |s: &mut State| {
-                    if let Some(key) = s.snooze_target.take() {
-                        if seconds > 0 {
-                            s.snooze_until
-                                .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
-                        }
-                        s.snoozed.insert(key);
-                        s.save_ui_state();
+        menu = menu.child(button(title, t, false).w_full().press_on_return().on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                if let Some(key) = s.snooze_target.take() {
+                    begin_resolution(s, tx, &key, "Moved to Later");
+                    if seconds > 0 {
+                        s.snooze_until
+                            .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
                     }
-                }),
-        );
+                    s.snoozed.insert(key);
+                    s.save_ui_state();
+                }
+            },
+        ));
     }
     col()
         .absolute(0.0, 0.0)
@@ -138,7 +322,11 @@ pub fn snooze_menu(t: Theme) -> El {
         .center()
         .fill(rune::Color::BLACK.alpha(0.28))
         .child(
-            menu.child(button("Cancel", t, false).on_press(|s: &mut State| s.snooze_target = None)),
+            menu.child(
+                button("Cancel", t, false)
+                    .press_on_return()
+                    .on_press(|s: &mut State| s.snooze_target = None),
+            ),
         )
 }
 pub fn surface_key(session: &str, surface: &Value) -> String {
@@ -223,7 +411,10 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
         });
     }
     for item in items(&s.doc("routines")["routines"]).iter().chain(needs) {
-        if !needs.contains(item) && !crate::routines::needs_review(item) {
+        if !needs.contains(item)
+            && !crate::routines::needs_review(item)
+            && !has_attention_status(item)
+        {
             continue;
         }
         let id = field(item, "id")
@@ -280,11 +471,11 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
             queue.push(next);
         }
     }
-    queue.sort_by_key(|item| match item.kind {
-        QueueKind::Mail => 0,
-        QueueKind::Calendar => 1,
-        _ => 2,
-    });
+    let now = field(home, "now_iso")
+        .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
+        .unwrap_or_else(|| Local::now().fixed_offset());
+    // Stable ordering keeps requests within the same tier in the server's sequence.
+    queue.sort_by_key(|item| item.priority(now));
     queue
 }
 
@@ -327,7 +518,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         .or_else(|| {
             active_queue
                 .iter()
-                .find(|q| q.kind != QueueKind::Routine)
+                .find(|q| q.kind != QueueKind::Routine && !q.is_update())
                 .map(|q| q.id.as_str())
         });
 
@@ -337,122 +528,137 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         .find(|item| Some(item.id.as_str()) == selected_id && item.kind != QueueKind::Routine);
     let detail = compact
         && selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str()));
-    let split = !compact && selection.is_some();
-    let mut left_col = col().key("home-left").min_w(0.0).gap(12.0).child(
-        row()
-            .key("home-queue-title")
-            .min_h(20.0)
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(label("Up next", HOME_META, t.ink))
-            .child(label(
-                active_queue.len().to_string(),
-                HOME_META,
-                t.secondary,
-            )),
-    );
+    let advancing = !t.reduced_motion
+        && s.home_receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.advance_at.is_some());
+    let split = !compact && (selection.is_some() || advancing);
+    let attention_count = active_queue.iter().filter(|item| !item.is_update()).count();
+    let mut left_col = col().key("home-left").min_w(0.0).gap(12.0);
+    if attention_count > 0 {
+        left_col = left_col.child(
+            row()
+                .key("home-queue-title")
+                .focusable(true)
+                .tab_index(-1)
+                .label("Up next")
+                .min_h(20.0)
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(label("Up next", HOME_META, t.ink))
+                .child(label(attention_count.to_string(), HOME_META, t.secondary)),
+        );
+    }
 
     if active_queue.is_empty() {
+        let loaded = !home.is_null();
+        let empty_text = if loaded {
+            "You’re caught up."
+        } else if s.error.is_some() {
+            "Home unavailable."
+        } else {
+            "Loading…"
+        };
         left_col = left_col.child(
-            label(
-                if home.is_null() && s.error.is_some() {
-                    "Home unavailable."
-                } else if home.is_null() {
-                    "Loading…"
+            row()
+                .key("home-empty")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    label(empty_text, BODY, t.secondary)
+                        .key("home-queue-title")
+                        .label(empty_text)
+                        .focusable(true)
+                        .tab_index(-1),
+                )
+                .child(if loaded {
+                    crate::theme::inline("Open chat", t)
+                        .key("home-empty-chat")
+                        .press_on_return()
+                        .on_press(|s: &mut State| s.open_primary_chat())
+                } else if s.error.is_some() {
+                    ghost_icon("home-retry", "Retry loading Home", ICON_REFRESH, t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| {
+                            s.error = None;
+                            s.load("home");
+                        })
                 } else {
-                    "You’re caught up."
-                },
-                BODY,
-                t.secondary,
-            )
-            .key("home-empty"),
+                    rune::el()
+                }),
         );
-        if !home.is_null() && snoozed_queue.is_empty() {
-            left_col = left_col.child(
-                col()
-                    .w_full()
-                    .max_w(340.0)
-                    .items_start()
-                    .gap(8.0)
-                    .child(
-                        label(
-                            "Drafts, approvals, and updates will appear here.",
-                            META,
-                            t.secondary,
-                        )
-                        .wrap(),
-                    )
-                    .child(
-                        button("Open chat", t, false)
-                            .key("home-empty-chat")
-                            .press_on_return()
-                            .on_press(|s: &mut State| s.open_primary_chat()),
-                    ),
-            );
-        }
-        if home.is_null() && s.error.is_some() {
-            left_col = left_col.child(
-                ghost_icon("home-retry", "Retry loading Home", ICON_REFRESH, t).on_press(
-                    |st: &mut State| {
-                        st.error = None;
-                        st.load("home");
-                    },
-                ),
-            );
-        }
     } else {
         let mut list = col().key("home-queue").w_full().gap(4.0);
+        let mut updates = false;
         for item in &active_queue {
+            if item.is_update() && !updates {
+                updates = true;
+                let mut title = label("Updates", HOME_META, t.secondary)
+                    .key("home-updates-title")
+                    .pt(8.0)
+                    .pb(2.0);
+                if attention_count == 0 {
+                    title = title
+                        .key("home-queue-title")
+                        .label("Updates")
+                        .focusable(true)
+                        .tab_index(-1);
+                }
+                list = list.child(title);
+            }
             let active = split && Some(item.id.as_str()) == selected_id;
             let item_id = item.id.clone();
             let target_key = item.card_key.clone();
             let kind = item.kind;
-            list = list.child(
-                action(&item.text, t)
-                    .key(format!("queue-{}", item.id))
-                    .w_full()
-                    .min_h(38.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .radius(8.0)
-                    .fill(if active {
-                        t.selected.alpha(0.85)
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
-                    .a11y_selected(active)
-                    .press_on_return()
-                    .child(queue_icon(item.kind, t))
-                    .child(
-                        label(
-                            &item.text,
-                            if active { ROW_TITLE } else { HOME_DETAIL_TEXT },
-                            if active { t.ink } else { t.row_ink },
-                        )
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
+            let queued = action(&item.text, t)
+                .key(format!("queue-{}", item.id))
+                .w_full()
+                .min_h(38.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(if active {
+                    t.selected.alpha(0.85)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
+                .a11y_selected(active)
+                .press_on_return()
+                .child(queue_icon(item.kind, t))
+                .child(
+                    label(
+                        &item.text,
+                        if active { ROW_TITLE } else { HOME_DETAIL_TEXT },
+                        if active { t.ink } else { t.row_ink },
                     )
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        if kind == QueueKind::Routine {
-                            crate::routines::open(st, item_id.trim_start_matches("routine:"));
-                            tx.focus("routine-back", true);
-                            tx.animated();
-                            return;
-                        }
-                        st.home_selected = Some(item_id.clone());
-                        st.save_ui_state();
-                        if compact {
-                            tx.focus("review-back", true);
-                        } else {
-                            tx.scroll_key_to(&target_key, 12.0);
-                        }
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    if kind == QueueKind::Routine {
+                        crate::routines::open(st, item_id.trim_start_matches("routine:"));
+                        tx.focus("routine-back", true);
                         tx.animated();
-                    }),
-            );
+                        return;
+                    }
+                    if let Some(receipt) = &mut st.home_receipt {
+                        receipt.advance_at = None;
+                    }
+                    st.home_selected = Some(item_id.clone());
+                    st.save_ui_state();
+                    if compact {
+                        tx.focus("review-back", true);
+                    } else {
+                        tx.scroll_key_to(&target_key, 12.0);
+                    }
+                    tx.animated();
+                });
+            list = list.child(crate::review_motion::home_row(queued, t));
         }
         left_col = left_col.child(list);
     }
@@ -543,37 +749,51 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         .min_w(0.0)
         .max_w(DETAIL_WIDTH)
         .gap(12.0);
-    if let Some(item) = selection.filter(|_| split || detail) {
-        let header = row()
-            .key("home-review-title")
-            .w_full()
-            .min_h(20.0)
-            .gap(8.0)
-            .items_center();
-        let header = if detail {
-            header.child(
-                ghost_icon("review-back", "Back to queue", ICON_BACK, t)
-                    .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        if let Some(selected) = s.home_selected.take() {
-                            tx.focus(format!("queue-{selected}"), true);
-                        }
-                        s.save_ui_state();
-                        tx.animated();
-                    }),
-            )
-        } else {
-            header
-        };
-        stack = stack.child(header.child(label(
-            if detail {
-                review_heading(item.kind)
-            } else {
-                "Details"
-            },
-            HOME_META,
-            t.ink,
-        )));
+    if detail {
+        stack = stack.child(
+            row()
+                .key("home-queue-title")
+                .focusable(true)
+                .tab_index(-1)
+                .label("Review")
+                .w_full()
+                .min_h(20.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    ghost_icon("review-back", "Back to queue", ICON_BACK, t)
+                        .press_on_return()
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            if let Some(selected) = s.home_selected.take() {
+                                tx.focus(format!("queue-{selected}"), true);
+                            }
+                            s.save_ui_state();
+                            tx.animated();
+                        }),
+                )
+                .child(label(
+                    selection.map_or("", |item| review_heading(item.kind)),
+                    HOME_META,
+                    t.ink,
+                )),
+        );
+    }
+    if split {
+        stack = stack.child(
+            rune::el()
+                .key("home-review-alignment")
+                .h(20.0)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        );
+    }
+    if compact
+        && (detail || advancing)
+        && let Some(receipt) = &s.home_receipt
+    {
+        stack = stack.child(review_receipt(receipt, t));
+    }
+    if let Some(item) = selection.filter(|_| (split || detail) && !advancing) {
         let panel =
             match item.kind {
                 QueueKind::Calendar => calendar_card(item.data, t),
@@ -632,7 +852,13 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 QueueKind::Routine => unreachable!("routine opens its own detail"),
                 _ => cards::approval(s, item.data, t),
             };
-        stack = stack.child(panel.key(item.card_key.clone()));
+        stack = stack.child(crate::review_motion::home_review(
+            col()
+                .key(format!("focus-{}", item.id))
+                .w_full()
+                .child(panel.key(item.card_key.clone())),
+            t,
+        ));
     }
     let pane = |body: El| {
         col()
@@ -642,9 +868,20 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .scroll(rune::ScrollSpec::default())
             .child(body.w_full().pb(24.0))
     };
-    let greeting = greeting_el(&greeting, t).key("home-greeting");
+    let mut greeting = greeting_el(&greeting, t).key("home-greeting");
+    if (!compact || !(detail || advancing))
+        && let Some(receipt) = &s.home_receipt
+    {
+        greeting = row()
+            .key("home-greeting-and-receipt")
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(greeting.shrink().grow(1.0))
+            .child(review_receipt(receipt, t));
+    }
     let content = if !split {
-        let panel = if detail {
+        let panel = if detail || advancing {
             stack
         } else {
             col()
@@ -1063,12 +1300,15 @@ mod tests {
         let mut rt = crate::app()
             .init(move || state)
             .headless_runtime((1120.0, 780.0), Env::default());
+        rt.set_system_reduced_motion(true);
         rt.frame(0.0);
+        rt.click("queue-surface:preview:sync:1");
         rt.click("snooze-surface:preview:sync:1");
         rt.click("Until restored");
         assert!(rt.find("Prep brief").is_none());
         rt.update(|s, _| s.snapshot.surfaces[0]["revision"] = json!(2));
         rt.frame(0.1);
+        rt.click("queue-surface:preview:sync:2");
         rt.click("Prep brief");
         assert!(rt.state.page == Page::Chat);
         assert!(
@@ -1175,4 +1415,268 @@ fn selected_home_review_survives_resizing_between_compact_and_wide() {
         Some("approval:launch-decisions")
     );
     assert!(!rt.state.busy && !rt.state.sending);
+}
+
+#[cfg(test)]
+mod queue_priority_tests {
+    use super::*;
+
+    #[test]
+    fn actual_decisions_and_sooner_calendar_are_ahead_of_passive_updates() {
+        let mut state = State::default();
+        state.primary_session = "main".to_owned();
+        state.session = "main".to_owned();
+        state.snapshot.pending_approvals = vec![
+            json!({"approval_id":"other","tool":"approve_change","title":"Review plan"}),
+            json!({"approval_id":"mail","tool":"send_email","title":"Review draft"}),
+        ];
+        state.snapshot.pending_setup =
+            vec![json!({"capability":"browser","label":"Set up access"})];
+        state.snapshot.surfaces = vec![
+            json!({"surface_id":"waiting","surface":"home","status":"awaiting_input"}),
+            json!({"surface_id":"report","surface":"home","status":"completed"}),
+        ];
+        state.docs.insert(
+            "routines",
+            json!({"routines":[
+                {"routine_id":"uncertain","title":"Check delivery","pause_reason":"uncertain"}
+            ]}),
+        );
+        let home = json!({
+            "now_iso":"2026-12-18T13:00:00-06:00",
+            "next_event":{"title":"Meeting","start_iso":"2026-12-18T20:00:00Z"},
+            "needs_you":[{"id":"routine:done","title":"Finished digest"}]
+        });
+        let queue = collect_queue(&state, &home);
+        assert_eq!(queue[0].id, "approval:other");
+        assert_eq!(
+            queue[1].id, "approval:mail",
+            "mail does not jump the decision queue"
+        );
+        assert!(queue[2].kind == QueueKind::Calendar);
+        assert_eq!(queue[3].id, "setup:browser");
+        assert_eq!(queue[4].id, "routine:uncertain");
+        assert_eq!(queue[5].id, "surface:main:waiting:1");
+        assert!(queue[..6].iter().all(|item| !item.is_update()));
+        assert_eq!(queue[6].id, "routine:done");
+        assert_eq!(queue[7].id, "surface:main:report:1");
+        assert!(queue[6..].iter().all(QueueItem::is_update));
+    }
+
+    #[test]
+    fn ordinary_past_and_malformed_calendar_starts_never_get_urgent_rank() {
+        let mut state = State::default();
+        state.snapshot.pending_setup =
+            vec![json!({"capability":"browser","label":"Set up access"})];
+        for start in [
+            "2026-12-18T20:00:01Z",
+            "2026-12-18T18:59:59Z",
+            "unspecified",
+        ] {
+            let home = json!({
+                "now_iso":"2026-12-18T13:00:00-06:00",
+                "next_event":{"title":"Meeting","start_iso":start}
+            });
+            let queue = collect_queue(&state, &home);
+            assert_eq!(queue[0].id, "setup:browser");
+            assert!(queue[1].kind == QueueKind::Calendar && !queue[1].is_update());
+        }
+    }
+}
+
+#[test]
+fn confirmed_review_advances_only_after_the_receipt_beat() {
+    for reduced in [false, true] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((1120.0, 780.0), rune::Env::default());
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        let current = "approval-email-jordan";
+        let next = "approval-launch-decisions";
+        let next_row = "queue-approval:launch-decisions";
+        let original_y = rt.presented(next_row).unwrap().0[1];
+        assert!(rt.find(current).is_some());
+        assert!(rt.find(next).is_none());
+        rt.update(|s, tx| {
+            let snapshot = Snapshot {
+                pending_approvals: s.snapshot.pending_approvals.clone(),
+                ..Snapshot::default()
+            };
+            assert!(!s.apply_live_event(
+                crate::api::Event {
+                    kind: "approval.granted".into(),
+                    data: json!({"approval_id":"email-jordan"}),
+                    seq: 1,
+                    live: false,
+                },
+                Some(snapshot),
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find(current).is_some());
+        assert!(rt.find("home-resolution-receipt").is_none());
+        rt.update(|s, tx| {
+            let snapshot = Snapshot {
+                pending_approvals: s.snapshot.pending_approvals[1..].to_vec(),
+                ..Snapshot::default()
+            };
+            assert!(s.apply_live_event(
+                crate::api::Event {
+                    kind: "approval.granted".into(),
+                    data: json!({"approval_id":"email-jordan"}),
+                    seq: 2,
+                    live: false,
+                },
+                Some(snapshot),
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find(current).is_none(),
+            "removed review no longer owns buttons"
+        );
+        assert!(rt.find("home-resolution-receipt").is_some());
+        assert_eq!(rt.find(next).is_some(), reduced);
+        if !reduced {
+            let first_y = rt.presented(next_row).unwrap().0[1];
+            assert!(
+                (first_y - original_y).abs() < 1.0,
+                "next row must not jump at the decision"
+            );
+            for _ in 0..5 {
+                rt.frame(0.01);
+            }
+            assert!(rt.find(next).is_none());
+        }
+        for _ in 0..28 {
+            rt.frame(0.016);
+        }
+        assert!(rt.find(next).is_some());
+        let after_y = rt.presented(next_row).unwrap().0[1];
+        assert!(after_y < original_y - 20.0, "next item must reflow upward");
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Approved"))
+        );
+        assert!(
+            !rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Sent"))
+        );
+        for _ in 0..90 {
+            rt.frame(0.016);
+        }
+        assert!(rt.find("home-resolution-receipt").is_none());
+    }
+}
+
+#[test]
+fn compact_decline_releases_last_card_and_shows_empty_without_replaying() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.pending_approvals.truncate(1);
+            s.docs
+                .insert("home", json!({"greeting":"Good afternoon, Alex"}));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.click("queue-approval:email-jordan");
+    assert!(rt.find("email-deny-email-jordan").is_some());
+    rt.click("email-deny-email-jordan");
+    assert!(rt.state.error.is_some());
+    assert!(rt.find("approval-email-jordan").is_some());
+    assert!(rt.find("home-resolution-receipt").is_none());
+    rt.update(|s, tx| {
+        let approval = || crate::api::Event {
+            kind: "approval.resolved".into(),
+            data: json!({"approval_id":"email-jordan","approved":false}),
+            seq: 3,
+            live: false,
+        };
+        assert!(s.apply_live_event(approval(), Some(Snapshot::default()), tx));
+        assert!(!s.apply_live_event(approval(), Some(Snapshot::default()), tx));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("home-empty-chat").is_some());
+    assert!(rt.find("email-deny-email-jordan").is_none());
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Declined"))
+    );
+}
+
+#[test]
+fn rapid_distinct_decisions_replace_the_one_receipt_and_do_not_leave_history() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.docs
+                .insert("home", json!({"greeting":"Good afternoon, Alex"}));
+            s
+        })
+        .headless_runtime((1120.0, 780.0), rune::Env::default());
+    rt.frame(0.0);
+    for (id, kind, seq) in [
+        ("email-jordan", "approval.granted", 1),
+        ("launch-decisions", "approval.denied", 2),
+    ] {
+        rt.update(move |s, tx| {
+            let snapshot = Snapshot {
+                pending_approvals: s.snapshot.pending_approvals[1..].to_vec(),
+                ..Snapshot::default()
+            };
+            assert!(s.apply_live_event(
+                crate::api::Event {
+                    kind: kind.into(),
+                    data: json!({"approval_id":id}),
+                    seq,
+                    live: false,
+                },
+                Some(snapshot),
+                tx
+            ));
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|node| node.key.as_deref() == Some("home-resolution-receipt"))
+                .count(),
+            1
+        );
+    }
+    let tree = rt.accessibility_tree();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Declined"))
+    );
+    assert!(
+        !tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Approved"))
+    );
+    for _ in 0..90 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("home-resolution-receipt").is_none());
+    assert!(rt.find("home-empty-chat").is_some());
 }

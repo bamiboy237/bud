@@ -274,7 +274,14 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             session,
             approval_id,
         } => {
+            if s.busy || s.approval_in_flight.is_some() {
+                return;
+            }
             if let Some(path) = approval_path(s, &session, &approval_id, "") {
+                if s.api.is_none() || s.handle.is_none() {
+                    s.error = Some("Bud isn’t connected. Nothing was declined.".into());
+                    return;
+                }
                 s.mutate(
                     Method::POST,
                     path,
@@ -360,6 +367,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             tx.animated();
         }
         ComponentAction::DismissItem { item_id } => {
+            crate::home::begin_resolution(s, tx, &item_id, "Marked done");
             s.dismissed.insert(item_id.clone());
             s.last_dismissed = Some(item_id);
             s.save_ui_state();

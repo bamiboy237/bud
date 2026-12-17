@@ -277,7 +277,7 @@ fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn spec() -> AppSpec<State> {
     AppSpec {
-        poll: Some(motion_hold::poll),
+        poll: Some(home::poll),
         min_size: Some((720.0, 510.0)),
         fonts: &[
             include_bytes!("../assets/fonts/InstrumentSans.ttf"),
@@ -993,13 +993,9 @@ mod tests {
             near(title_x, greeting_x);
             near(title_y - (greeting_y + greeting_h), 20.0);
             if size.0 > 840.0 {
-                let ([review_title_x, review_title_y, _, _], _) =
-                    rt.presented("home-review-title").unwrap();
-                near(review_title_y, title_y);
                 let ([review_x, review_y, _, _], _) =
                     rt.presented("approval-email-jordan").unwrap();
                 near(review_x - (queue_x + queue_w), theme::WORKSPACE_COLUMN_GAP);
-                near(review_title_x, review_x);
                 near(review_y, queue_y);
                 assert!(greeting_x > base_x + theme::WORKSPACE_GUTTER);
                 assert!(rt.find("approval-launch-decisions").is_none());
