@@ -1435,6 +1435,29 @@ Third line";
 }
 
 #[test]
+fn opening_email_actions_keeps_send_anchored_at_minimum_size() {
+    for reduce in [false, true] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_review(&mut s, "awaiting-approval");
+                s
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(reduce);
+        rt.frame(0.0);
+        let send = "email-send-fixture-send";
+        let before = rt.presented(send).unwrap().0;
+        rt.click("email-more-fixture-send");
+        assert!(rt.find("email-deny-fixture-send").is_some());
+        assert_eq!(before, rt.presented(send).unwrap().0);
+        rt.click("email-more-fixture-send");
+        assert!(rt.find("email-deny-fixture-send").is_none());
+        assert_eq!(before, rt.presented(send).unwrap().0);
+    }
+}
+
+#[test]
 fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
     let mut s = State::default();
     preview(&mut s);

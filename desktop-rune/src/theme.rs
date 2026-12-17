@@ -35,6 +35,7 @@ pub const ICON_OPEN: &str = "M8 4H4v12h12v-4 M10 10l6-6 M10.5 4H16v5.5";
 pub const ICON_COPY: &str = "M7 7h10v10H7z M13 5V3H3v10h2";
 pub const ICON_BACK: &str = "M12.5 4.5L7 10l5.5 5.5";
 pub const CHECK: &str = "M4.75 10.5L8.25 14L15.25 6.5";
+pub const ICON_SEND: &str = "M17 3L3 8.75L9.25 10.75L11.25 17L17 3Z M9.25 10.75L17 3";
 pub const ICON_MAIL: &str = "M2.75 7C2.75 5.76 3.76 4.75 5 4.75H15C16.24 4.75 17.25 5.76 17.25 7V13C17.25 14.24 16.24 15.25 15 15.25H5C3.76 15.25 2.75 14.24 2.75 13V7Z M3.5 6.25L10 10.75L16.5 6.25";
 pub const ICON_CALENDAR: &str = "M3.25 6.5C3.25 5.26 4.26 4.25 5.5 4.25H14.5C15.74 4.25 16.75 5.26 16.75 6.5V14.5C16.75 15.74 15.74 16.75 14.5 16.75H5.5C4.26 16.75 3.25 15.74 3.25 14.5V6.5Z M3.25 8.25H16.75 M7 2.75V5.25 M13 2.75V5.25";
 pub const ICON_CHECK_CIRCLE: &str =
@@ -600,6 +601,20 @@ pub fn primary_icon(key: impl Into<String>, title: &str, path: &str, t: Theme) -
         .hover_fill(t.primary.alpha(0.90))
         .press_fill(t.primary.alpha(0.80))
         .child(icon_sized(path, t.icon.md, t.icon.stroke, t.on_primary))
+}
+
+pub fn primary_send(key: impl Into<String>, title: &str, t: Theme, enabled: bool) -> El {
+    let control = primary_icon(key, title, ICON_SEND, t)
+        .disabled(!enabled)
+        .press_on_return();
+    if enabled && !t.reduced_motion {
+        control.press_scale(0.97).press_motion(
+            rune::tok::motion::INSTANT,
+            rune::Curve::tween(0.12, rune::Easing::EASE_OUT),
+        )
+    } else {
+        control
+    }
 }
 
 pub fn ghost_icon(key: impl Into<String>, title: impl Into<String>, path: &str, t: Theme) -> El {

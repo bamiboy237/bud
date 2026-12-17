@@ -8,9 +8,9 @@ use crate::{
     cards, components, review_motion,
     state::{Page, State, items, string},
     theme::{
-        BODY, CARD_HEAD, CHECK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_COMMENT,
-        ICON_MAIL, ICON_VIDEO, LABEL, META, ROW_TITLE, TABULAR, Theme, action, button, card,
-        ghost_icon, icon, label,
+        BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
+        ICON_COMMENT, ICON_MAIL, ICON_VIDEO, LABEL, META, ROW_TITLE, TABULAR, Theme, action,
+        button, card, ghost_icon, icon, label,
     },
 };
 
@@ -356,6 +356,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     })
                     .hover_fill(t.selected.alpha(if active { 0.75 } else { 0.45 }))
                     .a11y_selected(active)
+                    .press_on_return()
                     .child(queue_icon(item.kind, t))
                     .child(
                         label(
@@ -474,8 +475,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .is_some_and(|id| Some(id) == selected_id);
     if detail {
         stack = stack.child(
-            button("Back to review", t, false)
-                .key("review-back")
+            ghost_icon("review-back", "Back to review", ICON_BACK, t)
+                .size(30.0, 30.0)
+                .press_on_return()
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     if let Some(selected) = s.home_selected.take() {
                         tx.focus(format!("queue-{selected}"), true);
@@ -848,6 +850,43 @@ mod tests {
         rt.click("review-back");
         assert!(rt.find("queue-approval:launch-decisions").is_some());
         assert!(rt.find("approval-launch-decisions").is_none());
+        assert!(!rt.state.sending);
+    }
+
+    #[test]
+    fn long_queue_text_wraps_and_resolved_review_never_keeps_stale_controls() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                preview(&mut state);
+                state.snapshot.pending_approvals[0]["queue_label"] =
+                    json!("Long project review and release notes ".repeat(4));
+                state
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let queue_key = "queue-approval:email-jordan";
+        let ([x, _, width, height], _) = rt.presented(queue_key).unwrap();
+        let ([workspace_x, _, workspace_width, _], _) = rt.presented("workspace").unwrap();
+        assert!(x >= workspace_x && x + width <= workspace_x + workspace_width);
+        assert!(height > 30.0, "long queue copy should wrap");
+        rt.update(|_, tx| tx.focus(queue_key, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("approval-email-jordan").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("review-back"));
+        rt.update(|state, _| {
+            state.snapshot.pending_approvals.remove(0);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("home-queue").is_some());
+        assert!(rt.find("approval-email-jordan").is_none());
+        assert!(rt.find("review-back").is_none());
         assert!(!rt.state.sending);
     }
 

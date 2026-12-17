@@ -6,8 +6,8 @@ use crate::{
     review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
-        BODY, CHECK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button, content, dot,
-        ghost_icon, hairline, inline, input, label, paragraph, toggle,
+        BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button,
+        content, dot, ghost_icon, hairline, input, label, paragraph, toggle,
     },
 };
 
@@ -160,18 +160,31 @@ fn subsection(title: &str, body: El, t: Theme) -> El {
         .w_full()
         .gap(8.0)
         .child(
-            inline("Back to Permissions", t).on_press(|s: &mut State, tx: &mut Tx| {
-                let focus = if s.tab == Tab::Integrations {
-                    "permissions-integrations"
-                } else {
-                    "permissions-computers"
-                };
-                s.select_tab(Tab::Permissions);
-                tx.focus(focus, true);
-                tx.animated();
-            }),
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    ghost_icon(
+                        "settings-subsection-back",
+                        "Back to Permissions",
+                        ICON_BACK,
+                        t,
+                    )
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let focus = if s.tab == Tab::Integrations {
+                            "permissions-integrations"
+                        } else {
+                            "permissions-computers"
+                        };
+                        s.select_tab(Tab::Permissions);
+                        tx.focus(focus, true);
+                        tx.animated();
+                    }),
+                )
+                .child(heading(title, t).wrap_anywhere()),
         )
-        .child(heading(title, t))
         .child(body)
 }
 
@@ -304,7 +317,7 @@ fn permissions(s: &State, t: Theme) -> El {
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Integrations);
-                    tx.focus("Back to Permissions", true);
+                    tx.focus("settings-subsection-back", true);
                     tx.animated();
                 }),
                 t,
@@ -320,7 +333,7 @@ fn permissions(s: &State, t: Theme) -> El {
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Computers);
-                    tx.focus("Back to Permissions", true);
+                    tx.focus("settings-subsection-back", true);
                     tx.animated();
                 }),
                 t,
@@ -650,6 +663,37 @@ mod tests {
     use rune::Env;
 
     #[test]
+    fn subsection_navigation_preserves_keyboard_focus_at_minimum_width() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_permissions(&mut s);
+                s.docs.insert(
+                    "connections",
+                    json!({"statuses":{"calendar":"CONNECT_REQUESTED"}}),
+                );
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let focused = |rt: &rune::Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|part| part.key.as_deref() == Some(key) && part.focused)
+        };
+        rt.click("permissions-integrations");
+        assert!(focused(&rt, "settings-subsection-back"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(matches!(rt.state.tab, Tab::Permissions));
+        assert!(focused(&rt, "permissions-integrations"));
+    }
+
+    #[test]
     fn compact_settings_keeps_tabs_and_access_controls_reachable() {
         let mut s = State::default();
         preview(&mut s);
@@ -685,7 +729,7 @@ mod tests {
         rt.click("permissions-integrations");
         assert!(rt.find("connect-calendar").is_some());
         assert!(rt.find("connect-gmail").is_none());
-        rt.click("Back to Permissions");
+        rt.click("settings-subsection-back");
         rt.click("permissions-computers");
         assert!(rt.find("refresh-macs").is_some());
         rt.click("General");

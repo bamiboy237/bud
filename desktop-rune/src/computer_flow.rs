@@ -12,9 +12,9 @@ use crate::{
     review_motion::{interaction, reveal_without_exit},
     state::{Page, State, items, string},
     theme::{
-        CARD_HEAD, ICON_IMAGE, ICON_LOCK, ICON_REFRESH, LABEL, META, ROW_TITLE, TITLE, Theme,
-        action, button, card, content, dot, ghost_icon, icon, inline, input, label, paragraph,
-        space,
+        CARD_HEAD, ICON_BACK, ICON_IMAGE, ICON_LOCK, ICON_REFRESH, LABEL, META, ROW_TITLE, TITLE,
+        Theme, action, button, card, content, dot, ghost_icon, icon, inline, input, label,
+        paragraph, space,
     },
 };
 
@@ -789,12 +789,16 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             .w_full()
             .items_center()
             .gap(8.0)
+            .child(
+                ghost_icon("browser-back", "Back to chat", ICON_BACK, t)
+                    .press_on_return()
+                    .on_press(|s: &mut State| s.navigate(Page::Chat)),
+            )
             .child(reveal_without_exit(
                 label("Browser", TITLE, t.ink).key("browser-title"),
                 t,
             ))
             .child(space())
-            .child(inline("Chat", t).on_press(|s: &mut State| s.navigate(Page::Chat)))
             .child(
                 ghost_icon("refresh-browser", "Refresh browser", ICON_REFRESH, t)
                     .disabled(flow.posting)

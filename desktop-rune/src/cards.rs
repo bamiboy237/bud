@@ -1080,6 +1080,7 @@ fn directly_approve(
     item: &Value,
     key: String,
     title: &str,
+    send_icon: bool,
     remember: bool,
     t: Theme,
 ) -> El {
@@ -1090,21 +1091,23 @@ fn directly_approve(
     // replace that path, not update the old click handler beneath the pointer.
     let mut revision = DefaultHasher::new();
     (&session, item.to_string(), remember).hash(&mut revision);
+    let control = if send_icon {
+        crate::theme::primary_send(key.clone(), title, t, enabled)
+    } else {
+        button(title, t, enabled)
+            .help(title)
+            .key(&key)
+            .h(28.0)
+            .press_on_return()
+            .disabled(!enabled)
+    };
     row()
         .key(format!("{key}-revision-{:x}", revision.finish()))
-        .child(
-            button(title, t, enabled)
-                .help(title)
-                .key(key)
-                .h(28.0)
-                .press_on_return()
-                .disabled(!enabled)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if !tx.key_repeat() {
-                        approve_reviewed(s, tx, &session, &item, remember);
-                    }
-                }),
-        )
+        .child(control.on_press(move |s: &mut State, tx: &mut Tx| {
+            if !tx.key_repeat() {
+                approve_reviewed(s, tx, &session, &item, remember);
+            }
+        }))
 }
 
 fn confirmed_action(
@@ -1368,7 +1371,6 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     }
 
     let (session_deny, id_deny) = (s.session.clone(), id.to_owned());
-    let id_snooze = id.to_owned();
     let ro = rev_open_key;
 
     let footer = if edited {
@@ -1404,18 +1406,23 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                     }),
             )
             .child(
-                button("Reset", t, false)
-                    .key(format!("email-reset-{id}"))
-                    .disabled(s.busy)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::ResetDraft {
-                                keys: vec![rt.clone(), rs.clone(), rb.clone()],
-                            },
-                        );
-                    }),
+                ghost_icon(
+                    format!("email-reset-{id}"),
+                    "Reset draft edits",
+                    crate::theme::ICON_UNDO,
+                    t,
+                )
+                .press_on_return()
+                .disabled(s.busy)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::ResetDraft {
+                            keys: vec![rt.clone(), rs.clone(), rb.clone()],
+                        },
+                    );
+                }),
             )
             .child(
                 ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
@@ -1459,32 +1466,10 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 t,
             )
         } else {
-            directly_approve(s, item, send_key, title, false, t)
+            directly_approve(s, item, send_key, title, title == "Send email", false, t)
         };
         let defer_id = id.to_owned();
-        let mut controls = row()
-            .w_full()
-            .flex_wrap()
-            .pt(2.0)
-            .gap(4.0)
-            .items_center()
-            .child(space())
-            .child(
-                crate::theme::inline("Not now", t)
-                    .h(28.0)
-                    .key(format!("email-defer-{id}"))
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            ComponentAction::SnoozeItem {
-                                item_id: format!("approval:{defer_id}"),
-                            },
-                        );
-                    }),
-            )
-            .child(send);
+        let mut controls = row().w_full().flex_wrap().pt(2.0).gap(4.0).items_center();
         if chat {
             let key = k_body.clone();
             controls = controls
@@ -1495,6 +1480,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         crate::theme::ICON_EDIT,
                         t,
                     )
+                    .press_on_return()
                     .on_press(move |_: &mut State, tx: &mut Tx| tx.focus(key.clone(), false)),
                 )
                 .child(
@@ -1505,6 +1491,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         t,
                     )
                     .expanded(expanded)
+                    .press_on_return()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -1518,24 +1505,13 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         }
         if !chat || expanded || rev_open {
             let input_key = rev_input_key.clone();
-            controls = controls
+            let options = row()
+                .key(format!("email-secondary-{id}"))
+                .gap(4.0)
                 .child(
                     ghost_icon(format!("email-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
                         move |st: &mut State, tx: &mut Tx| {
                             toggle_note(st, tx, &ro, &input_key);
-                        },
-                    ),
-                )
-                .child(
-                    ghost_icon(format!("email-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            dispatch(
-                                st,
-                                tx,
-                                ComponentAction::SnoozeItem {
-                                    item_id: format!("approval:{id_snooze}"),
-                                },
-                            );
                         },
                     ),
                 )
@@ -1553,8 +1529,27 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                             );
                         }),
                 );
+            controls = controls
+                .child(crate::review_motion::reveal_without_exit(options, t).shrink_by(0.0));
         }
         controls
+            .child(space())
+            .child(
+                crate::theme::inline("Not now", t)
+                    .h(28.0)
+                    .key(format!("email-defer-{id}"))
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: format!("approval:{defer_id}"),
+                            },
+                        );
+                    }),
+            )
+            .child(send)
     };
     body_col = body_col.child(footer);
 
@@ -1841,7 +1836,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     {
         confirmed_action(s, item, key, primary_lbl, "Hold to approve", remember, t)
     } else {
-        directly_approve(s, item, key, primary_lbl, remember, t)
+        directly_approve(s, item, key, primary_lbl, false, remember, t)
     };
     body = body.child(
         row()
@@ -2234,6 +2229,9 @@ mod tests {
             .headless_runtime((900.0, 680.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("email-send-mail1").is_some());
+        let ([_, _, send_width, send_height], _) = rt.presented("email-send-mail1").unwrap();
+        assert_eq!(send_width, 44.0, "Send remains an icon target");
+        assert_eq!(send_height, 32.0);
         assert!(rt.find("email-revise-mail1").is_none());
         assert!(
             rt.accessibility_tree()

@@ -6,8 +6,8 @@ use crate::{
     review_motion::reveal_without_exit,
     state::{Page, State, string},
     theme::{
-        HERO, ICON_BACK, ICON_FORWARD, ICON_LOCK, LABEL, META, TITLE, Theme, action, button,
-        content, hairline, icon, input, label, paragraph, space,
+        HERO, ICON_BACK, ICON_CLOSE, ICON_FORWARD, ICON_LOCK, LABEL, META, TITLE, Theme, action,
+        button, content, ghost_icon, hairline, icon, input, label, paragraph, space,
     },
 };
 
@@ -44,17 +44,23 @@ pub fn view(s: &State, t: Theme) -> El {
                     row()
                         .w_full()
                         .items_center()
-                        .child(label("Accounts and API keys", TITLE, t.ink))
+                        .gap(8.0)
+                        .child(label("Accounts and API keys", TITLE, t.ink).wrap_anywhere())
                         .child(space())
                         .child(
-                            button("Done", t, false)
-                                .key("account-access-done")
-                                .disabled(s.busy)
-                                .on_press(|s: &mut State, tx: &mut Tx| {
-                                    reset_step(s);
-                                    s.onboarding_open = false;
-                                    tx.focus("manage-accounts", true);
-                                }),
+                            ghost_icon(
+                                "account-access-done",
+                                "Close accounts and API keys",
+                                ICON_CLOSE,
+                                t,
+                            )
+                            .press_on_return()
+                            .disabled(s.busy)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                reset_step(s);
+                                s.onboarding_open = false;
+                                tx.focus("manage-accounts", true);
+                            }),
                         ),
                 )
                 .child(account_row(s, t, login))

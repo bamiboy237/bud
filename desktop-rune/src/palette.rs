@@ -169,7 +169,7 @@ fn destinations(s: &State) -> Vec<Entry> {
     }
     for card in &s.snapshot.pending_approvals {
         let id = string(card, "approval_id");
-        if id.is_empty() {
+        if id.is_empty() || s.snoozed.contains(&format!("approval:{id}")) {
             continue;
         }
         let to = &card["args"]["to"];
@@ -279,10 +279,18 @@ fn run(s: &mut State, command: Command, tx: &mut Tx) {
             s.tab = tab;
             s.navigate(Page::Settings);
         }
-        Command::Routine(id) => crate::routines::open(s, &id),
+        Command::Routine(id) => {
+            crate::routines::open(s, &id);
+            tx.focus("routine-back", true);
+            tx.animated();
+        }
         Command::Review(id) => {
             s.navigate(Page::Chat);
+            // A grouped request can be collapsed; its interactive row still exists.
+            let row = format!("review-row-{id}");
             tx.scroll_into_view(format!("review-{id}"));
+            tx.scroll_into_view(&row);
+            tx.focus(row, true);
         }
         Command::Result(id) => {
             s.navigate(Page::Chat);
@@ -315,6 +323,10 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+fn visible_selection(selection: usize, count: usize) -> usize {
+    selection.min(count.saturating_sub(1))
+}
+
 fn query_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some((edit, selection)) = &s.palette else {
         return false;
@@ -335,10 +347,13 @@ fn query_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => s.palette = None,
         Key::Down | Key::Up if !choices.is_empty() => {
             let count = choices.len();
+            let selection = visible_selection(*selection, count);
             let next = if event.key == Key::Down {
                 (selection + 1) % count
+            } else if selection == 0 {
+                count - 1
             } else {
-                (selection + count - 1) % count
+                selection - 1
             };
             if let Some((_, index)) = &mut s.palette {
                 *index = next;
@@ -375,6 +390,7 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         light("#393831").alpha(0.15)
     };
     let choices = matches(s, &edit.text);
+    let selection = visible_selection(selection, choices.len());
     let show_recents = edit.text.is_empty() && s.filter == Filter::All && !choices.is_empty();
     let result_height = 30.0;
     let result_gap = 2.0;
@@ -489,10 +505,13 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
                         .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
                         .on_input_key(query_key)
                         .on_submit(|s: &mut State, tx| {
-                            if let Some((edit, selection)) = &s.palette
-                                && let Some(entry) = matches(s, &edit.text).get(*selection)
-                            {
-                                run(s, entry.3.clone(), tx);
+                            if let Some((edit, selection)) = &s.palette {
+                                let choices = matches(s, &edit.text);
+                                if let Some(entry) =
+                                    choices.get(visible_selection(*selection, choices.len()))
+                                {
+                                    run(s, entry.3.clone(), tx);
+                                }
                             }
                         })
                         .on_input_change(|s: &mut State, tx| {
@@ -588,6 +607,71 @@ fn typed_search_targets_real_records_and_filters() {
 mod tests {
     use super::*;
     use rune::Env;
+
+    #[test]
+    fn a_live_update_can_shorten_results_without_stranding_return() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                crate::routines::preview(&mut state);
+                state.filter = Filter::Routines;
+                state.palette = Some((TextEdit::default(), 2));
+                state
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("command-2").is_some());
+        rt.update(|state, _| {
+            state.docs.get_mut("routines").unwrap()["routines"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("command-2").is_none());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_none());
+        assert_eq!(rt.state.doc("routine-detail")["id"], "daily");
+        assert_eq!(rt.presented_focus_key(), Some("routine-back"));
+        assert!(!rt.state.busy);
+    }
+
+    #[test]
+    fn finding_a_recipient_reveals_its_collapsed_review_row() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                crate::chat::preview_review(&mut state, "awaiting-approval");
+                state.snapshot.pending_approvals[1] = json!({
+                    "approval_id":"fixture-calendar","tool":"send_email",
+                    "args":{"to":"morgan@example.com","subject":"Status","body":"Status is unchanged."}
+                });
+                state.filter = Filter::People;
+                state.palette = Some((TextEdit::new("morgan"), 0));
+                state
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("command-0").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_none());
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("review-row-fixture-calendar")
+        );
+        assert!(rt.find("review-disclosure-fixture-calendar").is_none());
+        assert!(!rt.state.sending);
+    }
 
     #[test]
     fn palette_enter_is_interruptible_and_typing_does_not_remount_it() {

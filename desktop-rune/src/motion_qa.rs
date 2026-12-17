@@ -181,8 +181,8 @@ fn settings_and_routine_navigation_restore_focus_without_animating_backend_opera
         press(&mut rt, "Permissions");
         press(&mut rt, "permissions-computers");
         assert!(rt.find("computers-tab").is_some());
-        assert_eq!(rt.presented_focus_key(), Some("Back to Permissions"));
-        press(&mut rt, "Back to Permissions");
+        assert_eq!(rt.presented_focus_key(), Some("settings-subsection-back"));
+        press(&mut rt, "settings-subsection-back");
         assert_eq!(rt.presented_focus_key(), Some("permissions-computers"));
         assert!(rt.find("computers-tab").is_none());
         assert!(!rt.state.busy);

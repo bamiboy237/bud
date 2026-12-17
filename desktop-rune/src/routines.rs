@@ -223,6 +223,7 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
             .label(format!("View {title}"))
     };
     control
+        .key(format!("routine-open-{id}"))
         .press_on_return()
         .on_press(move |s: &mut State, tx: &mut Tx| {
             open(s, &key);
@@ -402,13 +403,7 @@ pub fn view(s: &State, t: Theme) -> El {
 fn back(s: &mut State, tx: &mut Tx) {
     if let Some(detail) = s.docs.remove(DETAIL) {
         let id = string(&detail, "id");
-        let review = items(&s.doc("routines")["routines"])
-            .iter()
-            .any(|r| string(r, "routine_id") == id && needs_review(r));
-        tx.focus(
-            format!("{id}/{}", if review { "Review" } else { "details" }),
-            true,
-        );
+        tx.focus(format!("routine-open-{id}"), true);
     }
 }
 
@@ -943,6 +938,37 @@ fn repeat_controls_preserve_custom_input() {
     assert!(rt.find("New routine").is_some());
 }
 #[test]
+fn long_pending_title_keeps_its_keyboard_review_control_inside_the_compact_window() {
+    let mut state = State::default();
+    preview(&mut state);
+    let title = "Review before the next important Northwind handoff ".repeat(5);
+    state.docs.get_mut("routines").unwrap()["routines"][0]["title"] = json!(title);
+    let mut rt = crate::app()
+        .init(move || state)
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([x, y, width, height], _) = rt.presented("routine-open-weekly").unwrap();
+    assert!(x >= 0.0 && x + width <= 720.0 && y >= 0.0 && y + height <= 510.0);
+    assert!(rt.find("weekly/Run now").is_none());
+    rt.update(|_, tx| tx.focus("routine-open-weekly", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.find("run-brief/Confirm delivery").is_some());
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some("routine-open-weekly"));
+    assert!(!rt.state.busy);
+}
+
+#[test]
 fn review_never_resumes_or_runs_a_routine() {
     let mut state = State::default();
     preview(&mut state);
@@ -961,7 +987,7 @@ fn review_never_resumes_or_runs_a_routine() {
             .any(|(_, node)| { node.label() == Some("Review Weekly project brief") })
     );
     let before = rt.state.doc("routines").clone();
-    rt.click("weekly/Review");
+    rt.click("routine-open-weekly");
     assert!(rt.find("run-brief/Confirm delivery").is_some());
     assert!(rt.find("run-brief/View report").is_some());
     assert!(rt.find("recover-routine").is_some());
@@ -973,7 +999,7 @@ fn review_never_resumes_or_runs_a_routine() {
     assert!(rt.find("confirm-resume").is_none());
     rt.click("routine-back");
     assert_eq!(rt.state.doc("routines"), &before);
-    assert!(rt.find("weekly/Review").is_some());
+    assert!(rt.find("routine-open-weekly").is_some());
 }
 
 #[test]

@@ -28,8 +28,8 @@ const STAGES: [(u32, &str); 5] = [
     (182, "receipt"),
 ];
 
-const CLICKS: [(u32, &str); 3] = [
-    (91, "email-send-fixture-send"),
+const SEND: &str = "email-send-fixture-send";
+const CLICKS: [(u32, &str); 2] = [
     (120, "review-row-fixture-calendar"),
     (137, "decision-confirm-fixture-calendar"),
 ];
@@ -78,6 +78,16 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
                 });
             }
             timeline.push(json!({"frame":frame, "state":stage}));
+        }
+        if frame == 91 {
+            let (x, y) = center(&runtime, SEND)?;
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            timeline.push(json!({"frame":frame, "pointer_down":SEND}));
+        } else if frame == 93 {
+            let (x, y) = center(&runtime, SEND)?;
+            runtime.pointer_up(x, y);
+            timeline.push(json!({"frame":frame, "pointer_up":SEND}));
         }
         if let Some((_, key)) = CLICKS.iter().find(|(at, _)| *at == frame) {
             click(&mut runtime, key)?;
