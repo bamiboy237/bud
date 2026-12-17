@@ -145,7 +145,7 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
 /// A separate real input walkthrough: compact Home review/back, command palette, and Settings.
 pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
     const SIZE: (u32, u32) = (720, 510);
-    const COUNT: u32 = 195;
+    const COUNT: u32 = 256;
     fs::create_dir_all(path)?;
     let mut runtime = app()
         .on_key_capture(shortcut)
@@ -181,6 +181,16 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
                 });
                 Some("Open Commands")
             }
+            83..=87 => {
+                runtime.repeat_key(KeyEvent {
+                    key: Key::Command('k'),
+                    mods: Mods {
+                        cmd: true,
+                        ..Mods::default()
+                    },
+                });
+                Some("Held shortcut does not toggle Commands")
+            }
             100 => {
                 runtime.key(KeyEvent {
                     key: Key::Text("Appearance".into()),
@@ -203,6 +213,21 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
                 click(&mut runtime, "Appearance")?;
                 Some("Return to Appearance")
             }
+            193 => {
+                click(&mut runtime, "Permissions")?;
+                Some("Open Permissions")
+            }
+            215 => {
+                click(&mut runtime, "permissions-computers")?;
+                Some("Open paired computers")
+            }
+            237 => {
+                runtime.key(KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                });
+                Some("Keyboard activates the focused Back icon")
+            }
             _ => None,
         };
         if let Some(event) = event {
@@ -213,9 +238,12 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
             (24, "review-back"),
             (54, "home-queue"),
             (79, "command-palette"),
+            (89, "command-palette"),
             (123, "appearance-tab"),
             (149, "shortcuts-tab"),
             (174, "appearance-tab"),
+            (218, "settings-subsection-back"),
+            (241, "permissions-computers"),
         ] {
             if frame == at && runtime.find(key).is_none() {
                 return Err(io::Error::other(format!(

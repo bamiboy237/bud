@@ -225,7 +225,7 @@ impl List<'_> {
         let mut line = row().w_full().items_center().gap(6.0).child(
             action(&format!("File details: {}", file.path), t)
                 .key(format!("{key}:details"))
-                .a11y_selected(expanded)
+                .expanded(expanded)
                 .min_w(0.0)
                 .grow(1.0)
                 .py(4.0)
@@ -235,7 +235,11 @@ impl List<'_> {
                     t.secondary,
                 ))
                 .child(text)
-                .child(icon(CHEVRON, t.muted))
+                .child(icon(CHEVRON, t.muted).rotate(if expanded {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }))
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
@@ -591,7 +595,7 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     if !working && (failed || organized || disclosed) && !children.is_empty() {
         let list = List {
             s,
-            key: key.clone(),
+            key: format!("{key}:v{}", spec.revision),
             items: children,
             status: spec.status,
             mode: None,
@@ -637,19 +641,22 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             ));
         }
         if !is_proposal {
-            footer = footer.child(
-                button("Show in Finder", t, !failed && !stopped)
+            let finder = if failed || stopped {
+                crate::theme::ghost_icon(format!("{key}:finder"), "Show in Finder", ICON_FOLDER, t)
+            } else {
+                button("Show in Finder", t, true)
                     .key(format!("{key}:finder"))
                     .h(28.0)
-                    .disabled(s.busy)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::RevealInFinder { path: path.clone() },
-                        );
-                    }),
-            );
+            };
+            footer = footer.child(finder.disabled(s.busy).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::RevealInFinder { path: path.clone() },
+                    );
+                },
+            ));
         }
         if !children.is_empty() && !organized {
             footer = footer.child(space()).child(toggle(
@@ -835,8 +842,25 @@ pub fn preview_destructive_action(s: &mut State) {
 }
 
 pub fn preview_destructive_action_completed(s: &mut State) {
-    preview_destructive_action(s);
-    crate::questions::preview_turn(s, "assistant", "Duplicate review ready.", Vec::new());
+    crate::questions::preview_chat(
+        s,
+        "Duplicate photos",
+        "Delete the duplicate photos from my Downloads.",
+    );
+    crate::questions::preview_turn(
+        s,
+        "assistant",
+        "Moved two duplicate copies to Trash. The two originals are still in Downloads.",
+        Vec::new(),
+    );
+    let originals = duplicate_photos()
+        .into_iter()
+        .step_by(2)
+        .collect::<Vec<_>>();
+    s.snapshot.surfaces = vec![json!({
+        "surface_id":"copies","title":"Originals kept","status":"completed",
+        "root":{"kind":"file_list","items":originals}
+    })];
 }
 
 #[cfg(test)]
@@ -870,6 +894,39 @@ mod tests {
         items[1].path = "../outside".into();
         assert!(proposal(Review::Moves, &items, &["../outside".into()]).is_none());
         assert!(proposal(Review::Moves, &items, &picked).is_none());
+    }
+
+    #[test]
+    fn long_folder_entries_keep_the_finder_icon_reachable_and_do_not_reuse_details() {
+        for width in [320.0, 1440.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    crate::questions::preview_chat(&mut s, "Receipts", "Open receipts");
+                    s.snapshot.surfaces = vec![json!({
+                        "surface_id":"narrow","revision":1,"title":"Receipts","status":"completed","surface":"chat",
+                        "root":{"kind":"file_list","items":[
+                            {"name":"November 2026 International Research Reconciliation Reports","path":"receipts","entry_kind":"folder"},
+                            {"name":"IMG_20250914_183022_HDR_portrait_edited_edited_approved_final_HEIC_export",
+                             "path":"receipts/IMG_20250914_183022_HDR_portrait_edited_edited.HEIC","entry_kind":"file","size_label":"12,345,678.90 KB"}
+                        ]}
+                    })];
+                    s.flags.insert("folder-narrow:entries".into());
+                    s
+                })
+                .headless_runtime((width, 760.0), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let ([x, _, w, _], _) = rt.presented("folder-narrow:v1:0:finder").unwrap();
+            assert!(x >= 0.0 && x + w <= width + 1.0);
+            rt.click("folder-narrow:v1:0:details");
+            assert!(rt.find("folder-narrow:v1:0:copy").is_some());
+            rt.update(|s, _| s.snapshot.surfaces[0]["revision"] = json!(2));
+            rt.frame(0.0);
+            assert!(rt.find("folder-narrow:v1:0:details").is_none());
+            assert!(rt.find("folder-narrow:v2:0:finder").is_some());
+            assert!(rt.find("folder-narrow:v2:0:copy").is_none());
+        }
     }
 
     #[test]

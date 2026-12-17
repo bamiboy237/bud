@@ -9,8 +9,8 @@ use crate::{
     state::{Page, State, items, string},
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
-        ICON_COMMENT, ICON_MAIL, ICON_VIDEO, LABEL, META, ROW_TITLE, TABULAR, Theme, action,
-        button, card, ghost_icon, icon, label,
+        ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, ICON_VIDEO, LABEL, META, ROW_TITLE,
+        TABULAR, Theme, action, button, card, ghost_icon, icon, label,
     },
 };
 
@@ -323,7 +323,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     if active_queue.is_empty() {
         left_col = left_col.child(
             label(
-                if home.is_null() {
+                if home.is_null() && s.error.is_some() {
+                    "Home unavailable."
+                } else if home.is_null() {
                     "Loading…"
                 } else {
                     "Nothing to review."
@@ -333,6 +335,16 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             )
             .key("home-empty"),
         );
+        if home.is_null() && s.error.is_some() {
+            left_col = left_col.child(
+                ghost_icon("home-retry", "Retry loading Home", ICON_REFRESH, t).on_press(
+                    |st: &mut State| {
+                        st.error = None;
+                        st.load("home");
+                    },
+                ),
+            );
+        }
     } else {
         let mut list = col().key("home-queue").w_full().gap(6.0);
         for item in &active_queue {
@@ -426,11 +438,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                                 .truncate_fade(),
                         )
                         .child(
-                            button("Restore", t, false)
-                                .key(format!("restore-{}", item.id))
-                                .h(24.0)
-                                .px(9.0)
-                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                            ghost_icon(
+                                format!("restore-{}", item.id),
+                                format!("Restore {}", item.text),
+                                ICON_UNDO,
+                                t,
+                            )
+                            .on_press(
+                                move |st: &mut State, tx: &mut Tx| {
                                     dispatch(
                                         st,
                                         tx,
@@ -438,7 +453,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                                             item_id: item_id.clone(),
                                         },
                                     );
-                                }),
+                                },
+                            ),
                         ),
                 );
             }
@@ -1009,4 +1025,56 @@ mod tests {
         rt.frame(0.2);
         assert!(rt.find("home-event").is_some());
     }
+}
+
+#[test]
+fn unloaded_home_with_an_error_offers_retry_instead_of_a_spinner() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.docs.remove("home");
+            s.snapshot.pending_approvals.clear();
+            s.error = Some("Connection interrupted".into());
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("home-retry").is_some());
+    rt.update(|s, _| {
+        s.docs.insert("home", json!({}));
+        s.error = None;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("home-retry").is_none());
+    assert!(rt.find("home-empty").is_some());
+}
+
+#[test]
+fn selected_home_review_survives_resizing_between_compact_and_wide() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.click("queue-approval:launch-decisions");
+    assert!(rt.find("approval-launch-decisions").is_some());
+    assert!(rt.find("home-queue").is_none());
+    rt.set_viewport((1120.0, 780.0), 1.0);
+    rt.frame(0.0);
+    assert!(rt.find("home-queue").is_some());
+    assert!(rt.find("approval-launch-decisions").is_some());
+    rt.set_viewport((720.0, 510.0), 1.0);
+    rt.frame(0.0);
+    assert!(rt.find("approval-launch-decisions").is_some());
+    assert!(rt.find("review-back").is_some());
+    assert_eq!(
+        rt.state.home_selected.as_deref(),
+        Some("approval:launch-decisions")
+    );
+    assert!(!rt.state.busy && !rt.state.sending);
 }

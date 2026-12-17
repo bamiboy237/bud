@@ -7,13 +7,14 @@ use crate::{
     components::{permission_card, render_surface, task_bar},
     questions,
     state::{Page, State},
-    theme::{CARD_HEAD, META, Theme, action, inline, label, space},
+    theme::{CARD_HEAD, META, Theme, ghost_icon, inline, label, space},
 };
 
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, t: Theme, width: f32) -> El {
+    let narrow = width < 680.0;
     let states_mode = s.flags.contains("gallery-states");
-    let mode = if t.dark { "dark" } else { "light" };
-    let next_mode = if t.dark { "light" } else { "dark" };
+    let sun = "M10 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9Z M10 2v1 M10 17v1 M2 10h1 M17 10h1 M4.4 4.4l.8.8 M14.8 14.8l.8.8 M4.4 15.6l.8-.8 M14.8 5.2l.8-.8";
+    let moon = "M16.5 12A7 7 0 1 1 8 3.5a7 7 0 1 0 8.5 8.5Z";
 
     let header = row()
         .w_full()
@@ -34,18 +35,19 @@ pub fn view(s: &State, t: Theme) -> El {
                     t.ink,
                 )
                 .w_full()
-                .wrap())
+                .wrap_anywhere())
                 .child(label(
                     "Schema v2 primitives, 8-state work lifecycle, authorization boundaries, and Stitch design tokens.",
                     META,
                     t.secondary,
                 )
                 .w_full()
-                .wrap()),
+                .wrap_anywhere()),
         )
         .child(
             inline(if states_mode { "Show Primitives" } else { "Show States" }, t)
                 .key("gallery-toggle-mode")
+                .shrink_by(0.0)
                 .on_press(|st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
@@ -57,16 +59,12 @@ pub fn view(s: &State, t: Theme) -> El {
                 }),
         )
         .child(
-            action(if t.dark { "Light" } else { "Dark" }, t)
-                .key("gallery-toggle-theme")
-                .h(28.0)
-                .px(10.0)
-                .fill(t.well)
-                .child(label(
-                    format!("Mode: {mode} → {next_mode}"),
-                    META,
-                    t.secondary,
-                ))
+            ghost_icon(
+                "gallery-toggle-theme",
+                if t.dark { "Switch to light appearance" } else { "Switch to dark appearance" },
+                if t.dark { sun } else { moon },
+                t,
+            )
                 .on_press(move |st: &mut State| {
                     let target = if t.dark { "light" } else { "dark" };
                     st.docs.insert(
@@ -80,9 +78,9 @@ pub fn view(s: &State, t: Theme) -> El {
         );
 
     let columns = if states_mode {
-        states_columns(s, t)
+        states_columns(s, t, narrow)
     } else {
-        showcase_columns(s, t)
+        showcase_columns(s, t, narrow)
     };
 
     crate::scroll(
@@ -97,7 +95,7 @@ pub fn view(s: &State, t: Theme) -> El {
     )
 }
 
-fn showcase_columns(s: &State, t: Theme) -> El {
+fn showcase_columns(s: &State, t: Theme, narrow: bool) -> El {
     let mut left = col().grow(1.0).min_w(0.0).gap(8.0);
     for surface in s.snapshot.surfaces.iter().take(4) {
         left = left.child(render_surface(s, surface, t));
@@ -133,16 +131,32 @@ fn showcase_columns(s: &State, t: Theme) -> El {
         right = right.child(render_surface(s, surface, t));
     }
 
-    row()
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(left)
-        .child(right)
-        .child(space().max_w(0.0))
+    if narrow {
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(left.w_full())
+            .child(right.w_full())
+    } else {
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(left)
+            .child(right)
+            .child(space().max_w(0.0))
+    }
 }
 
-fn states_columns(s: &State, t: Theme) -> El {
+fn states_columns(s: &State, t: Theme, narrow: bool) -> El {
+    if narrow {
+        return col().w_full().gap(8.0).children(
+            s.snapshot
+                .surfaces
+                .iter()
+                .map(|surface| render_surface(s, surface, t)),
+        );
+    }
     let mut left = col().grow(1.0).min_w(0.0).gap(8.0);
     let mut right = col().grow(1.0).min_w(0.0).gap(8.0);
     for (idx, surface) in s.snapshot.surfaces.iter().enumerate() {
@@ -448,6 +462,25 @@ pub fn preview_states_dark(s: &mut State) {
 mod tests {
     use super::*;
     use rune::Env;
+
+    #[test]
+    fn narrow_gallery_has_a_full_width_stack_and_reachable_appearance_button() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                preview_light(&mut state);
+                state
+            })
+            .headless_runtime((320.0, 760.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let ([x, _, w, _], _) = rt.presented("gallery-toggle-theme").unwrap();
+        assert!(x >= 0.0 && x + w <= 320.0);
+        rt.click("gallery-toggle-theme");
+        assert_eq!(rt.state.doc("settings")["appearance"]["mode"], "dark");
+        rt.click("gallery-toggle-mode");
+        assert!(rt.state.flags.contains("gallery-states"));
+    }
 
     #[test]
     fn gallery_showcase_and_state_matrix_render_and_handle_interactions() {

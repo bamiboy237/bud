@@ -8,9 +8,9 @@ use crate::{
     schema::{PhotoEntry, bounded, safe_rel_path},
     state::{State, items, string},
     theme::{
-        CARD_HEAD, CHEVRON, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_IMAGE, ICON_LOCK, ICON_USER,
-        LABEL, META, MICRO, Theme, action, button, card, hairline, icon, inline, input, label,
-        paragraph,
+        CARD_HEAD, CHEVRON, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_IMAGE,
+        ICON_LOCK, ICON_USER, LABEL, META, MICRO, Theme, action, button, card, copy_icon,
+        ghost_icon, hairline, icon, inline, input, label, paragraph,
     },
 };
 
@@ -558,13 +558,17 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                     .justify_end()
                     .gap(8.0)
                     .child(
-                        button("Back", t, false)
-                            .key(format!("time-back-{id}"))
-                            .disabled(s.busy)
-                            .on_press(move |st: &mut State| {
-                                st.flags.remove(&reset[0]);
-                                st.fields.remove(&reset[1]);
-                            }),
+                        ghost_icon(
+                            format!("time-back-{id}"),
+                            "Back to proposed event",
+                            ICON_BACK,
+                            t,
+                        )
+                        .disabled(s.busy)
+                        .on_press(move |st: &mut State| {
+                            st.flags.remove(&reset[0]);
+                            st.fields.remove(&reset[1]);
+                        }),
                     )
                     .child(
                         button("Request new time", t, true)
@@ -773,19 +777,23 @@ pub fn photo_handoff(
             .justify_end()
             .gap(8.0)
             .child(
-                button("Cancel", t, false)
-                    .key(format!("{key}-cancel"))
-                    .on_press(move |st: &mut State| {
-                        st.flags.remove(&open);
-                        st.flags.insert(format!("{open}-cancelled"));
-                        for field in &fields {
-                            st.fields.remove(field);
-                        }
-                        st.copied_block = None;
-                    }),
+                ghost_icon(
+                    format!("{key}-cancel"),
+                    "Cancel photo handoff",
+                    ICON_CLOSE,
+                    t,
+                )
+                .on_press(move |st: &mut State| {
+                    st.flags.remove(&open);
+                    st.flags.insert(format!("{open}-cancelled"));
+                    for field in &fields {
+                        st.fields.remove(field);
+                    }
+                    st.copied_block = None;
+                }),
             )
             .child(
-                button("Copy caption", t, true)
+                copy_icon(s.copied_block.as_ref() == Some(&copied), "Copy caption", t)
                     .key(copied.clone())
                     .disabled(paths.is_empty() || s.field(&caption).is_empty())
                     .on_press(move |st: &mut State, tx: &mut Tx| {

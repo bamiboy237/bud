@@ -49,6 +49,18 @@ cargo run --locked -- --snap-cpu home /tmp/rune_home.png
 
 Scenes use sample data. The live review sequence has isolated fixtures: `review-working`, `review-evidence`, `review-awaiting-approval`, `review-executing`, and `review-receipt`. These do not call providers or perform real actions. Try `home`, `home-dark`, `chat`, `chat-code`, `chat-active`, `question`, `guide`, `calendar`, `browser`, `routines`, `routine-review`, `routine-form`, `settings-appearance`, `onboarding` or `palette`. For sign-in, use `onboarding`, `onboarding-providers`, `onboarding-key`, `onboarding-waiting`, `onboarding-connecting`, `onboarding-retry`, or `onboarding-accounts`. The software renderer saves 2240 × 1560 PNGs by default. Append `--wide` after the output path for a 1440 × 1024 reference-size render, or append `--compact` to check a 720 × 510 window at 2×.
 
+## Native UI stress snapshots
+
+In debug builds, switch the real screenshot entry point between demo and adversarial fixture data, without a server:
+
+```sh
+cargo run --locked -- --audit-cpu review-awaiting-approval /tmp/review-worst.png worst --compact
+cargo run --locked -- --audit-cpu home /tmp/home-empty.png empty --compact
+cargo run --locked -- --audit-cpu home /tmp/home-huge.png huge
+```
+
+Profiles: `demo`, `worst` (long, multilingual text and addresses), `empty`, `one`, and `huge` (1,024 recents). Omit `--compact` for the standard window. These flags never connect to a live account or change persisted settings.
+
 ## Motion checks
 
 Review, execution, and receipt share a native anchor. Ordinary reviewed emails

@@ -1051,3 +1051,21 @@ fn confirmed_delivery_does_not_clear_an_uncertain_pause() {
     rt.click("recover-routine");
     assert!(rt.find("confirm-resume").is_some());
 }
+
+#[test]
+fn loaded_empty_routines_has_create_but_no_retry_or_mutating_row_control() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.docs.insert("routines", json!({"routines":[]}));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("New routine").is_some());
+    assert!(rt.find("routines-empty").is_some());
+    assert!(rt.find("Retry").is_none());
+    assert!(rt.find("Run now").is_none());
+    assert!(!rt.state.busy);
+}

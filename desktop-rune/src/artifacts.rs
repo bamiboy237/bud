@@ -858,6 +858,8 @@ fn product_photo(s: &State, table: &Table, i: usize, t: Theme) -> Option<El> {
 
 fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
     let mut tabs = row()
+        .w_full()
+        .min_w(0.0)
         .flex_wrap()
         .items_center()
         .gap(4.0)
@@ -868,6 +870,9 @@ fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
     let segment = |title: &str, selected| {
         action(title, t)
             .h(28.0)
+            .max_w(166.0)
+            .min_w(0.0)
+            .help(title)
             .px(10.0)
             .radius(t.radius.sm)
             .a11y_selected(selected)
@@ -924,7 +929,9 @@ fn product_heading(table: &Table, i: usize, t: Theme) -> El {
                 PRODUCT_TITLE.features("tnum"),
                 t.ink,
             )
-            .shrink_by(0.0),
+            .max_w(150.0)
+            .min_w(0.0)
+            .wrap_anywhere(),
         )
 }
 
@@ -1094,7 +1101,7 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             .gap(4.0)
             .children(product_photo(s, table, i, t))
             .child(label(table.name(i), ROW_TITLE, t.ink).wrap_anywhere())
-            .child(label(table.field(i, table.price), PRICE, t.ink));
+            .child(label(table.field(i, table.price), PRICE, t.ink).wrap_anywhere());
         heads = heads.child(
             lane().child(
                 row()
@@ -1145,11 +1152,10 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
 
 fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     let retailer = table.field(i, table.column(&["Retailer", "Store"]));
-    let mut price =
-        row()
-            .gap(7.0)
-            .items_center()
-            .child(label(table.field(i, table.price), PRICE, t.ink));
+    let mut price = row()
+        .gap(7.0)
+        .items_center()
+        .child(label(table.field(i, table.price), PRICE, t.ink).wrap_anywhere());
     if !retailer.is_empty() {
         price = price.child(label(format!("· {retailer}"), META, t.secondary).wrap_anywhere());
     }
@@ -1346,14 +1352,17 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         .shrink_by(0.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
         .child(
-            action("Back to chat", t)
-                .key("artifact-close")
-                .h(28.0)
-                .px(5.0)
-                .gap(4.0)
-                .child(icon(crate::theme::ICON_BACK, t.secondary))
-                .child(label("Back to chat", META, t.secondary))
-                .on_press(leave),
+            ghost_icon(
+                "artifact-close",
+                if s.artifacts.origin == Page::Home {
+                    "Back to Home"
+                } else {
+                    "Back to chat"
+                },
+                crate::theme::ICON_BACK,
+                t,
+            )
+            .on_press(leave),
         );
     let shell = col()
         .w_full()
@@ -1361,11 +1370,14 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         .grow(1.0)
         .items_center()
         .child(top);
-    let Some(spec) = spec.filter(|spec| spec.revision == g.revision) else {
-        return Some(shell.child(paragraph(
+    let stale = || {
+        paragraph(
             "This result changed. Reopen it from the conversation.",
             t.secondary,
-        )));
+        )
+    };
+    let Some(spec) = spec.filter(|spec| spec.revision == g.revision) else {
+        return Some(shell.child(stale()));
     };
     let mut heading = col()
         .w_full()
@@ -1443,17 +1455,16 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
             .child(file.child(file_actions(s, path, t)))
             .child(follow_up(title, t));
     } else {
-        let table = Table::parse(&spec.root)?;
+        let Some(table) = Table::parse(&spec.root) else {
+            return Some(shell.child(stale()));
+        };
         if g.selected
             .iter()
             .chain(g.detail.iter())
             .any(|&i| i >= table.rows.len())
             || g.slide >= table.rows.len()
         {
-            return Some(shell.child(paragraph(
-                "This result changed. Reopen it from the conversation.",
-                t.secondary,
-            )));
+            return Some(shell.child(stale()));
         }
         let shopping = table.price.is_some();
         let comparing = g.comparing && g.replacing.is_none() && g.detail.is_none();
@@ -1877,6 +1888,51 @@ mod tests {
         }
         rt.click("artifact-ask");
         assert_eq!(rt.state.draft.text, "Keep my notes\nAbout Trip notes:");
+    }
+
+    #[test]
+    fn worst_case_artifact_is_reachable_at_narrow_width_and_stales_safely() {
+        for width in [320.0, 1440.0] {
+            let mut rt = crate::app()
+                .init(|| fixture(json!({
+                    "kind":"table","columns":["Product","Price","Category","Material","URL","Image"],
+                    "rows":[
+                        ["Atelier Aleksandra Wiśniewska-Kowalczyk Brushed Sterling Silver Architectural Drop Earrings",
+                         "$12,345,678.90","Benachrichtigungseinstellungen für Geschenkoptionen","Sterling silver","","photos/missing.jpg"],
+                        ["王秀英","$0","","","https://example.test/options",""],
+                        ["نور الهدى عبد الرحمن","$1","Limited batch","Glass","",""]
+                    ]
+                })))
+                .headless_runtime((width, 760.0), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.click("artifact-preview-guide");
+            for key in [
+                "artifact-close",
+                "category-1",
+                "compare-products",
+                "product-0",
+            ] {
+                let ([x, _, w, _], _) =
+                    rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    x >= 0.0 && x + w <= width + 1.0,
+                    "{key}: x={x}, w={w}, window={width}"
+                );
+            }
+            rt.update(|s, _| s.snapshot.surfaces[0]["revision"] = json!(2));
+            rt.frame(0.0);
+            assert!(rt.find("product-0").is_none());
+            assert!(rt.elements().iter().any(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("This result changed"))
+            }));
+            rt.click("artifact-close");
+            assert!(!is_open(&rt.state));
+            assert_eq!(rt.state.draft.text, "Keep my notes");
+        }
     }
 
     #[test]

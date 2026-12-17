@@ -60,15 +60,20 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
             .key("surface-fallback")
             .padding(10.0)
             .gap(6.0)
-            .child(label(
-                if title.trim().is_empty() {
-                    "Unsupported view"
-                } else {
-                    title
-                },
-                ROW_TITLE,
-                t.ink,
-            ))
+            .child(
+                label(
+                    if title.trim().is_empty() {
+                        "Unsupported view"
+                    } else {
+                        title
+                    },
+                    ROW_TITLE,
+                    t.ink,
+                )
+                .w_full()
+                .min_w(0.0)
+                .wrap_anywhere(),
+            )
             .child(paragraph("This view isn’t supported.", t.secondary));
     };
     if let Some(surface) = crate::file_flow::surface(s, &spec, t) {
@@ -1575,6 +1580,35 @@ mod tests {
             assert_ne!(receipt_status(decision, status).1, ICON_CHECK_CIRCLE);
         }
     }
+    #[test]
+    fn empty_components_remain_readable_with_long_unbroken_titles() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = crate::state::State::default();
+                state.session = "preview".into();
+                state.page = Page::Chat;
+                state.snapshot.surfaces = vec![
+                    json!({"surface_id":"empty-table","title":"Benachrichtigungseinstellungen","surface":"chat",
+                           "root":{"kind":"table","columns":["Product","Price"],"rows":[]}}),
+                    json!({"surface_id":"empty-files","title":"Receipts","surface":"chat",
+                           "root":{"kind":"file_list","items":[]}}),
+                ];
+                state
+            })
+            .headless_runtime((320.0, 760.0), Env::default());
+        rt.frame(0.0);
+        for expected in ["No entries.", "No files matching this request."] {
+            assert!(rt.elements().iter().any(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(expected))
+            }));
+        }
+        assert!(rt.find("artifact-preview-empty-table").is_none());
+        assert!(rt.find("surface-fallback").is_none());
+    }
+
     #[test]
     fn malformed_or_deep_surface_renders_read_only_fallback() {
         let mut state = crate::state::State::default();

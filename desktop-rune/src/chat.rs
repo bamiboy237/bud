@@ -817,7 +817,13 @@ pub fn composer(s: &State, t: Theme) -> El {
                                 .radius(t.radius.sm)
                                 .fill(t.well)
                                 .child(icon(ICON_FILE, t.secondary))
-                                .child(label(&file.name, META, t.prose).min_w(0.0).truncate_fade())
+                                .child(
+                                    label(&file.name, META, t.prose)
+                                        .max_w(150.0)
+                                        .min_w(0.0)
+                                        .shrink_by(1.0)
+                                        .truncate_fade(),
+                                )
                                 .child(
                                     ghost_icon(
                                         format!("remove-{id}"),
@@ -1455,6 +1461,39 @@ fn opening_email_actions_keeps_send_anchored_at_minimum_size() {
         assert!(rt.find("email-deny-fixture-send").is_none());
         assert_eq!(before, rt.presented(send).unwrap().0);
     }
+}
+
+#[test]
+fn long_attachment_and_live_approval_keep_controls_inside_the_window_after_resize() {
+    let long_name = "Séminaire_計測実験_النتائج_".repeat(8) + "final-draft.pdf";
+    let mut rt = crate::app()
+        .init(move || {
+            let mut s = State::default();
+            preview_review(&mut s, "awaiting-approval");
+            s.snapshot.transcript[0].attachments = vec![json!({
+                "id": "worst-file", "name": long_name
+            })];
+            s.snapshot.transcript[0].text = "É".repeat(170);
+            s
+        })
+        .headless_runtime((1120.0, 900.0), rune::Env::default());
+    for (width, height) in [(1120.0, 900.0), (720.0, 510.0), (1120.0, 900.0)] {
+        rt.set_viewport((width, height), 1.0);
+        rt.frame(0.0);
+        for id in [
+            "attachment-worst-file",
+            "email-send-fixture-send",
+            "attach-files",
+        ] {
+            let [x, _, w, _] = rt.presented(id).unwrap_or_else(|| panic!("missing {id}")).0;
+            assert!(
+                x >= 0.0 && w > 0.0 && x + w <= width + 0.5,
+                "{id} overflows: {x}+{w}/{width}"
+            );
+        }
+    }
+    rt.click("email-more-fixture-send");
+    assert!(rt.find("email-deny-fixture-send").is_some());
 }
 
 #[test]

@@ -312,6 +312,9 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !event.mods.shift
         && event.is_command('k')
     {
+        if tx.key_repeat() {
+            return true;
+        }
         if s.palette.take().is_none() {
             s.filter = Filter::All;
             s.palette = Some((TextEdit::default(), 0));
@@ -725,4 +728,64 @@ mod tests {
             assert!(rt.duplicate_keys().is_empty());
         }
     }
+}
+
+#[test]
+fn empty_palette_does_not_activate_or_close_on_return() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.palette = Some((TextEdit::new("no-such-bud-command-79f345a"), 50));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert!(rt.find("command-0").is_none());
+    for key in [Key::Down, Key::Up, Key::Enter] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_some());
+    }
+    assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+    assert!(!rt.state.busy && !rt.state.sending);
+}
+
+#[test]
+fn holding_command_k_does_not_toggle_the_palette_repeatedly() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut state = State::default();
+            crate::home::preview(&mut state);
+            state
+        })
+        .on_key_capture(crate::shortcut)
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    let mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    let command = KeyEvent {
+        key: Key::Command('k'),
+        mods,
+    };
+    rt.key(command.clone());
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_some());
+    for _ in 0..3 {
+        rt.repeat_key(command.clone());
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_some());
+    }
+    rt.key(command.clone());
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_none());
+    rt.repeat_key(command);
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_none());
 }

@@ -381,9 +381,15 @@ fn type_text(s: &mut State) {
 fn controls(s: &State, t: Theme) -> El {
     let mut keys = row().w_full().flex_wrap().gap(6.0);
     for key in ["Tab", "Enter", "Escape", "Backspace"] {
-        keys = keys.child(inline(key, t).on_press(move |s: &mut State| {
-            control(s, "control/key", json!({"key": key}));
-        }));
+        keys = keys.child(
+            inline(key, t)
+                .label(format!("Send {key} to Chrome"))
+                .help(format!("Send {key} to Chrome"))
+                .press_on_return()
+                .on_press(move |s: &mut State| {
+                    control(s, "control/key", json!({"key": key}));
+                }),
+        );
     }
     for (title, glyph, dy) in [
         ("Scroll up", crate::theme::ICON_UP, -480),
@@ -406,11 +412,16 @@ fn controls(s: &State, t: Theme) -> El {
                 .gap(6.0)
                 .child(
                     input(s, URL, "https://", t)
+                        .label("Browser address")
                         .min_w(0.0)
                         .grow(1.0)
                         .on_submit(|s: &mut State, _| go(s)),
                 )
-                .child(button("Go", t, false).on_press(go)),
+                .child(
+                    button("Go", t, false)
+                        .label("Open address in Chrome")
+                        .on_press(go),
+                ),
         )
         .child(
             row()
@@ -419,12 +430,17 @@ fn controls(s: &State, t: Theme) -> El {
                 .gap(6.0)
                 .child(
                     input(s, TEXT, "Type into the selected field", t)
+                        .label("Text for the selected Chrome field")
                         .secure()
                         .min_w(0.0)
                         .grow(1.0)
                         .on_submit(|s: &mut State, _| type_text(s)),
                 )
-                .child(button("Type", t, false).on_press(type_text)),
+                .child(
+                    button("Type", t, false)
+                        .label("Type into selected Chrome field")
+                        .on_press(type_text),
+                ),
         )
         .child(keys)
 }
@@ -862,7 +878,11 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     if flow.archived.is_none()
         && let Some(error) = flow.error
     {
-        panel = panel.child(paragraph(error, t.error));
+        panel = panel.child(
+            paragraph(error, t.error)
+                .key("browser-preview-error")
+                .wrap_anywhere(),
+        );
     }
     if let Some(id) = selected {
         let mut tabs = row().w_full().flex_wrap().gap(6.0);
@@ -905,6 +925,8 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 inline(&name, t)
                     .key(format!("tab-{key}"))
                     .max_w(260.0)
+                    .help(name)
+                    .press_on_return()
                     .fill(if id == key { t.selected } else { t.card })
                     .a11y_selected(id == key)
                     .disabled(private || flow.posting)
@@ -958,7 +980,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
         } else if doc["enabled"] != true {
             "Ask Bud to connect your browser in chat."
         } else if doc["connected"] != true {
-            "Browse is offline. Reconnect the Chrome extension, then refresh."
+            "Browser is offline. Reconnect the Chrome extension, then refresh."
         } else {
             "Open a tab in Chrome, then refresh."
         };

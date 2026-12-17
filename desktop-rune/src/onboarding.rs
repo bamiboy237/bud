@@ -80,7 +80,7 @@ pub fn view(s: &State, t: Theme) -> El {
             ),
             "connecting" => (
                 "Connecting your models",
-                "You’re signed in. Bud is getting your models ready.",
+                "Getting your models ready. This can take a moment.",
             ),
             _ => ("Couldn’t finish setup", string(login, "error")),
         };
@@ -149,7 +149,12 @@ pub fn view(s: &State, t: Theme) -> El {
                     .key("setup-provider")
                     .w_full()
                     .gap(14.0)
-                    .child(back(t, s.busy).on_press(reset_step))
+                    .child(back(t, s.busy, "Back to sign-in").on_press(
+                        |s: &mut State, tx: &mut Tx| {
+                            reset_step(s);
+                            tx.focus("Use an API key", true);
+                        },
+                    ))
                     .child(heading(
                         "Choose a provider",
                         "Use a key from an account you already have.",
@@ -159,7 +164,15 @@ pub fn view(s: &State, t: Theme) -> El {
                 t,
             )),
             SetupStep::Key(key) => pane
-                .child(back(t, s.busy).on_press(choose_provider))
+                .child({
+                    let focus = format!("choose-{key}");
+                    back(t, s.busy, "Back to providers").on_press(
+                        move |s: &mut State, tx: &mut Tx| {
+                            choose_provider(s);
+                            tx.focus(&focus, true);
+                        },
+                    )
+                })
                 .child(reveal_without_exit(
                     heading(string(&doc["keys"][key], "label"), "Enter your API key.", t)
                         .key(format!("setup-provider-heading-{key}")),
@@ -172,8 +185,11 @@ pub fn view(s: &State, t: Theme) -> El {
     crate::scroll(pane.key("bud-setup")).transition_motion(Anim::INSTANT, Anim::INSTANT)
 }
 
-fn back(t: Theme, busy: bool) -> El {
+fn back(t: Theme, busy: bool, destination: &str) -> El {
     action("Back", t)
+        .label(destination)
+        .help(destination)
+        .press_on_return()
         .w(70.0)
         .h(29.0)
         .px(5.0)
@@ -188,7 +204,7 @@ fn heading(title: &str, detail: &str, t: Theme) -> El {
         .w_full()
         .gap(4.0)
         .child(label(title, HERO, t.ink).w_full().wrap())
-        .child(paragraph(detail, t.secondary))
+        .child(paragraph(detail, t.secondary).wrap_anywhere())
 }
 
 pub fn reset_step(s: &mut State) {
@@ -356,6 +372,13 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
     if doc.is_null() {
         return crate::settings::loading(s, "onboarding", t);
     }
+    if group == "integration"
+        && !doc["keys"]
+            .as_object()
+            .is_some_and(|keys| keys.values().any(|spec| spec["group"] == group))
+    {
+        return rune::el();
+    }
     let mut rows = col().w_full().child(label(
         if group == "model" {
             "API keys"
@@ -403,7 +426,11 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                     } else {
                         button(if configured { "Replace" } else { "Add key" }, t, false)
                             .key(format!("select-{key}"))
-                            .label(format!("Edit {name} key"))
+                            .label(if configured {
+                                format!("Replace {name} key")
+                            } else {
+                                format!("Add {name} key")
+                            })
                             .disabled(s.busy)
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 reset_step(s);
@@ -449,6 +476,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
     let submit = key.to_owned();
     let save = key.to_owned();
     let remove = key.to_owned();
+    let cancel_focus = format!("select-{key}");
     col()
         .key(format!("key-form-{key}"))
         .instant_changes()
@@ -468,6 +496,8 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         )
         .child(if let Some(error) = &s.error {
             paragraph(error, t.error)
+                .key("api-key-error")
+                .wrap_anywhere()
         } else {
             row()
                 .gap(5.0)
@@ -481,9 +511,12 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                 .gap(6.0)
                 .items_center()
                 .child(if settings.is_some() {
-                    button("Cancel", t, false)
-                        .disabled(s.busy)
-                        .on_press(reset_step)
+                    button("Cancel", t, false).disabled(s.busy).on_press(
+                        move |s: &mut State, tx: &mut Tx| {
+                            reset_step(s);
+                            tx.focus(&cancel_focus, true);
+                        },
+                    )
                 } else {
                     rune::el()
                 })
@@ -582,5 +615,40 @@ mod motion_tests {
             assert!(rt.presented("setup-models").is_some());
             assert!(rt.find("Reopen sign-in").is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_key_edit_restores_provider_focus_and_clears_the_draft() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "accounts");
+                s
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("select-OPENAI_API_KEY");
+        rt.paste("test-key-only");
+        rt.frame(0.016);
+        assert_eq!(rt.state.field("OPENAI_API_KEY"), "test-key-only");
+        rt.click("Cancel");
+        assert!(rt.state.field("OPENAI_API_KEY").is_empty());
+        assert!(
+            rt.elements().iter().any(|part| {
+                part.key.as_deref() == Some("select-OPENAI_API_KEY") && part.focused
+            })
+        );
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Replace OpenAI key") })
+        );
     }
 }

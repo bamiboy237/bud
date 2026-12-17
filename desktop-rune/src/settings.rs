@@ -83,14 +83,24 @@ pub fn view(s: &State, t: Theme) -> El {
     )
 }
 
+fn resource_name(resource: &str) -> &str {
+    match resource {
+        "grants" => "permissions",
+        "connections" => "connected apps",
+        "macs" => "paired computers",
+        "onboarding" => "accounts and API keys",
+        _ => resource,
+    }
+}
+
 fn refresh(resource: &'static str, t: Theme) -> El {
     ghost_icon(
         format!("refresh-{resource}"),
-        format!("Refresh {resource}"),
+        format!("Refresh {}", resource_name(resource)),
         ICON_REFRESH,
         t,
     )
-    .help(format!("Refresh {resource}"))
+    .press_on_return()
     .on_press(move |s: &mut State| {
         s.error = None;
         s.load(resource);
@@ -450,7 +460,10 @@ fn preference_options(
 
 fn integrations(s: &State, t: Theme) -> El {
     if s.doc("runtime")["mode"] == "simulate" {
-        return paragraph("Simulation mode", t.secondary);
+        return paragraph(
+            "Connected apps aren’t available in simulation mode.",
+            t.secondary,
+        );
     }
     let doc = s.doc("connections");
     let mut pane = col().w_full().gap(8.0);

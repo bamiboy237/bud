@@ -27,6 +27,8 @@ mod schema;
 mod settings;
 mod state;
 mod theme;
+#[cfg(debug_assertions)]
+mod ui_audit;
 
 use std::path::Path;
 
@@ -46,6 +48,7 @@ const SETTINGS: &str = ICON_SLIDERS;
 
 fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Theme) -> El {
     let mut item = action(title, t)
+        .press_on_return()
         .w_full()
         .h(32.0)
         .px(8.0)
@@ -110,17 +113,32 @@ fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
+fn new_chat_ui(s: &mut State, tx: &mut Tx) {
+    if !tx.key_repeat() {
+        s.open_chat(None);
+    }
+}
+
 fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
-    let toggle = ghost_icon("toggle-sidebar", "Toggle sidebar", ICON_SIDEBAR, t).on_press(
-        |s: &mut State, tx: &mut Tx| {
-            s.sidebar_collapsed = !s.sidebar_collapsed;
-            tx.animated();
-        },
-    );
+    let description = if s.sidebar_collapsed {
+        "Expand sidebar"
+    } else {
+        "Collapse sidebar"
+    };
+    let toggle = ghost_icon("toggle-sidebar", description, ICON_SIDEBAR, t)
+        .press_on_return()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if !tx.key_repeat() {
+                s.sidebar_collapsed = !s.sidebar_collapsed;
+                tx.focus("toggle-sidebar", tx.press_point().is_none());
+                tx.animated();
+            }
+        });
     let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
     if s.sidebar_collapsed || compact {
         let nav = |title, glyph, page| {
             icon_button(title, glyph, t, s.page == page)
+                .press_on_return()
                 .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page))
         };
         let rail = col()
@@ -135,16 +153,19 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .child(if compact { rune::el() } else { toggle })
             .child(
                 icon_button("New chat", ICON_COMPOSE, t, false)
-                    .on_press(|s: &mut State| s.open_chat(None)),
+                    .press_on_return()
+                    .on_press(new_chat_ui),
             )
-            .child(icon_button("Commands", ICON_SEARCH, t, false).on_press(
-                |s: &mut State, tx: &mut Tx| {
-                    s.filter = palette::Filter::All;
-                    s.palette = Some((TextEdit::default(), 0));
-                    tx.focus("palette-query", true);
-                    tx.animated();
-                },
-            ))
+            .child(
+                icon_button("Commands", ICON_SEARCH, t, false)
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.filter = palette::Filter::All;
+                        s.palette = Some((TextEdit::default(), 0));
+                        tx.focus("palette-query", true);
+                        tx.animated();
+                    }),
+            )
             .child(nav("Home", HOME, Page::Home))
             .child(nav("Chat", CHAT, Page::Chat))
             .child(nav("Routines", ROUTINES, Page::Routines))
@@ -163,8 +184,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
     } else {
         format!("{owner} · Local Mac")
     };
-    let new_chat = nav_row("New chat", ICON_COMPOSE, false, None, t)
-        .on_press(|s: &mut State| s.open_chat(None));
+    let new_chat = nav_row("New chat", ICON_COMPOSE, false, None, t).on_press(new_chat_ui);
     let quick = col()
         .w_full()
         .gap(2.0)
@@ -241,6 +261,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             recent_col = recent_col.child(
                 action(title, t)
                     .key(format!("recent-{sid}"))
+                    .press_on_return()
                     .a11y_selected(active)
                     .w_full()
                     .h(32.0)
@@ -358,7 +379,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
-            Page::Gallery => gallery::view(s, t).key("gallery-page"),
+            Page::Gallery => gallery::view(s, t, width).key("gallery-page"),
         }
     };
     let page = if !account_setup && !s.session.is_empty() && s.page != Page::Browser {
@@ -468,7 +489,11 @@ fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         ',' => Page::Settings,
         _ => return false,
     };
+    if tx.key_repeat() {
+        return true;
+    }
     navigate_ui(s, tx, page);
+    tx.instant();
     if page == Page::Chat {
         tx.focus("draft", false);
     }
@@ -710,9 +735,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("Expected an output directory for --demo-app-motion.")?;
         return motion_demo::capture_app(Path::new(&path));
     }
-    if command.as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) {
+    let audit =
+        cfg!(debug_assertions) && command.as_deref() == Some(std::ffi::OsStr::new("--audit-cpu"));
+    if command.as_deref() == Some(std::ffi::OsStr::new("--snap-cpu")) || audit {
         let (Some(scene), Some(path)) = (args.next(), args.next()) else {
             return Err("Usage: bud-rune --snap-cpu SCENE PATH [--compact|--wide]".into());
+        };
+        let profile = if audit {
+            Some(
+                args.next()
+                    .ok_or("Usage: bud-rune --audit-cpu SCENE PATH PROFILE [--compact|--wide]")?,
+            )
+        } else {
+            None
         };
         let (w, h, scale) = match (args.next().as_deref(), args.next()) {
             (None, None) => (2240, 1560, 2.0),
@@ -728,6 +763,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("Unknown screenshot scene.")?;
         let mut state = State::default();
         setup(&mut state);
+        #[cfg(debug_assertions)]
+        if let Some(profile) = profile {
+            ui_audit::apply(
+                &mut state,
+                profile.to_str().ok_or("Invalid audit profile.")?,
+            )?;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = profile;
         let env = Env {
             system_dark: true,
             scale,
@@ -1196,6 +1240,55 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn shell_keeps_navigation_reachable_under_large_recents_resize_and_key_repeat() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                home::preview(&mut s);
+                let conversations = (0..1_024).map(|i| serde_json::json!({
+                    "session_id": format!("conversation-{i}"),
+                    "title": if i == 0 { "Aleksandra’s 東京 launch review ".repeat(8) } else if i == 1 { String::new() } else { format!("Conversation {i}") },
+                })).collect::<Vec<_>>();
+                s.docs.insert("sessions", serde_json::json!({"conversations":conversations}));
+                s.draft = TextEdit::new("Keep this draft across resize.");
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("recent-conversation-1023").is_some());
+        let ([x, y, w, h], _) = rt.presented("Settings").unwrap();
+        assert!(x + w <= 240.0 && y + h <= 780.0);
+        let enter = KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        };
+        rt.update(|_, tx| tx.focus("toggle-sidebar", true));
+        rt.frame(0.0);
+        rt.key(enter.clone());
+        rt.frame(0.0);
+        assert!(rt.state.sidebar_collapsed);
+        rt.repeat_key(enter.clone());
+        rt.frame(0.0);
+        assert!(
+            rt.state.sidebar_collapsed,
+            "held key flipped the rail twice"
+        );
+        rt.set_system_reduced_motion(true);
+        rt.set_viewport((720.0, 510.0), 1.0);
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("Settings", true));
+        rt.frame(0.0);
+        rt.key(enter);
+        rt.frame(0.0);
+        assert!(rt.state.page == Page::Settings);
+        rt.set_viewport((1120.0, 780.0), 2.0);
+        rt.frame(0.0);
+        assert!(rt.state.page == Page::Settings);
+        assert_eq!(rt.state.draft.text, "Keep this draft across resize.");
+        assert!(!rt.state.busy);
+    }
+
     #[test]
     fn sidebar_toggles_between_expanded_and_collapsed() {
         let mut state = State::default();
