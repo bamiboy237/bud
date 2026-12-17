@@ -2,6 +2,7 @@ use rune::{Color, El, Key, KeyEvent, Mods, TextEdit, Tx, col, text_input};
 use serde_json::json;
 
 use crate::{
+    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{BODY, LABEL, META, Theme, action, floating, hairline, icon, label, space},
 };
@@ -168,7 +169,7 @@ fn destinations(s: &State) -> Vec<Entry> {
     }
     for card in &s.snapshot.pending_approvals {
         let id = string(card, "approval_id");
-        if id.is_empty() {
+        if id.is_empty() || s.snoozed.contains(&format!("approval:{id}")) {
             continue;
         }
         let to = &card["args"]["to"];
@@ -278,10 +279,18 @@ fn run(s: &mut State, command: Command, tx: &mut Tx) {
             s.tab = tab;
             s.navigate(Page::Settings);
         }
-        Command::Routine(id) => crate::routines::open(s, &id),
+        Command::Routine(id) => {
+            crate::routines::open(s, &id);
+            tx.focus("routine-back", true);
+            tx.animated();
+        }
         Command::Review(id) => {
             s.navigate(Page::Chat);
+            // A grouped request can be collapsed; its interactive row still exists.
+            let row = format!("review-row-{id}");
             tx.scroll_into_view(format!("review-{id}"));
+            tx.scroll_into_view(&row);
+            tx.focus(row, true);
         }
         Command::Result(id) => {
             s.navigate(Page::Chat);
@@ -303,14 +312,22 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !event.mods.shift
         && event.is_command('k')
     {
+        if tx.key_repeat() {
+            return true;
+        }
         if s.palette.take().is_none() {
             s.filter = Filter::All;
             s.palette = Some((TextEdit::default(), 0));
+            tx.animated();
             tx.focus("palette-query", false);
         }
         return true;
     }
     false
+}
+
+fn visible_selection(selection: usize, count: usize) -> usize {
+    selection.min(count.saturating_sub(1))
 }
 
 fn query_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -333,10 +350,13 @@ fn query_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Escape => s.palette = None,
         Key::Down | Key::Up if !choices.is_empty() => {
             let count = choices.len();
+            let selection = visible_selection(*selection, count);
             let next = if event.key == Key::Down {
                 (selection + 1) % count
+            } else if selection == 0 {
+                count - 1
             } else {
-                (selection + count - 1) % count
+                selection - 1
             };
             if let Some((_, index)) = &mut s.palette {
                 *index = next;
@@ -373,18 +393,19 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         light("#393831").alpha(0.15)
     };
     let choices = matches(s, &edit.text);
+    let selection = visible_selection(selection, choices.len());
     let show_recents = edit.text.is_empty() && s.filter == Filter::All && !choices.is_empty();
-    let result_height = 34.0;
-    let result_gap = 4.0;
-    let list_padding = 8.0;
-    let visible_rows = 7.0;
+    let result_height = 30.0;
+    let result_gap = 2.0;
+    let list_padding = 6.0;
+    let visible_rows = choices.len().clamp(1, 7) as f32;
     let list_height = 2.0 * list_padding
         + visible_rows * result_height
         + (visible_rows - 1.0) * result_gap
         + if show_recents { 21.0 + result_gap } else { 0.0 };
     let mut list = col().padding(list_padding).gap(result_gap);
     if show_recents {
-        list = list.child(label("Recents", META, t.secondary).px(12.0).pt(4.0));
+        list = list.child(label("Recents", META, t.secondary).px(8.0).pt(3.0));
     }
     if choices.is_empty() {
         list = list.child(label("No results", LABEL, t.secondary).px(10.0).py(8.0));
@@ -396,8 +417,8 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
                 .key(format!("command-{index}"))
                 .w_full()
                 .h(result_height)
-                .px(12.0)
-                .gap(12.0)
+                .px(8.0)
+                .gap(8.0)
                 .a11y_selected(active)
                 .fill(if active { selected } else { Color::TRANSPARENT })
                 .child(icon(path, if active { t.primary } else { t.secondary }).size(16.0, 16.0))
@@ -416,9 +437,9 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         .w_full()
         .scroll_x()
         .items_center()
-        .gap(4.0)
-        .px(16.0)
-        .py(8.0)
+        .gap(3.0)
+        .px(12.0)
+        .py(5.0)
         .label("Filter results")
         .role("tablist")
         .children(FILTERS.map(|filter| {
@@ -437,12 +458,13 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         }));
     let overlay = col()
         .key("palette-layer")
+        .transition(rune::Transition::none())
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .items_center()
-        .pt(96.0)
-        .px(16.0)
+        .pt(64.0)
+        .px(72.0)
         .pb(16.0)
         .fill(scrim);
     let overlay = if t.solid {
@@ -450,94 +472,113 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
     } else {
         overlay.backdrop_blur(4.0)
     };
-    overlay.child(
-        floating(t)
-            .key("command-palette")
-            .w_full()
-            .max_w(672.0)
-            .min_h(0.0)
-            .shrink()
-            .radius(12.0)
-            .fill(paper.alpha(if t.solid { 1.0 } else { 0.95 }))
-            .border(1.0, rule)
-            .role("dialog")
-            .label("Command palette")
-            .modal(true, |s: &mut State| s.palette = None)
-            .focus_return("Commands")
-            .child(
-                rune::row()
-                    .w_full()
-                    .items_center()
-                    .gap(12.0)
-                    .px(16.0)
-                    .h(44.0)
-                    .shrink_by(0.0)
-                    .child(icon(SEARCH, t.primary))
-                    .child(
-                        text_input(edit, BODY)
-                            .key("palette-query")
-                            .autofocus()
-                            .label("Find anything")
-                            .single_line()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .color(t.ink)
-                            .placeholder("Find anything...", t.secondary)
-                            .caret(t.ink, t.accent.alpha(0.24))
-                            .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
-                            .on_input_key(query_key)
-                            .on_submit(|s: &mut State, tx| {
-                                if let Some((edit, selection)) = &s.palette
-                                    && let Some(entry) = matches(s, &edit.text).get(*selection)
+    let panel = floating(t)
+        .key("command-palette")
+        .w_full()
+        .max_w(700.0)
+        .min_h(0.0)
+        .shrink()
+        .radius(12.0)
+        .fill(paper.alpha(if t.solid { 1.0 } else { 0.95 }))
+        .border(1.0, rule)
+        .role("dialog")
+        .label("Command palette")
+        .modal(true, |s: &mut State| s.palette = None)
+        .focus_return("Commands")
+        .child(
+            rune::row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(12.0)
+                .h(40.0)
+                .shrink_by(0.0)
+                .child(icon(SEARCH, t.primary))
+                .child(
+                    text_input(edit, BODY)
+                        .key("palette-query")
+                        .autofocus()
+                        .label("Find anything")
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(t.ink)
+                        .placeholder("Find anything...", t.secondary)
+                        .caret(t.ink, t.accent.alpha(0.24))
+                        .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
+                        .on_input_key(query_key)
+                        .on_submit(|s: &mut State, tx| {
+                            if let Some((edit, selection)) = &s.palette {
+                                let choices = matches(s, &edit.text);
+                                if let Some(entry) =
+                                    choices.get(visible_selection(*selection, choices.len()))
                                 {
                                     run(s, entry.3.clone(), tx);
                                 }
-                            })
-                            .on_input_change(|s: &mut State, tx| {
-                                tx.scroll_into_view("command-0");
-                                if let Some((_, selection)) = &mut s.palette {
-                                    *selection = 0;
-                                }
-                            }),
-                    ),
-            )
-            .child(line())
-            .child(filters.shrink_by(0.0))
-            .child(line())
-            .child(
-                col()
-                    .w_full()
-                    .min_h(0.0)
-                    .max_h(list_height)
-                    .shrink()
-                    .scroll(rune::ScrollSpec::default())
-                    .child(list),
-            )
-            .child(line())
-            .child(
-                rune::row()
-                    .w_full()
-                    .justify_end()
-                    .shrink_by(0.0)
-                    .px(16.0)
-                    .py(8.0)
-                    .fill(selected.alpha(0.65))
-                    .child(
-                        label(
-                            "Tab Switch tabs   ·   ↑↓ Navigate   ·   ↵ Open   ·   Esc Close",
-                            META,
-                            t.secondary,
-                        )
-                        .min_w(0.0)
-                        .truncate_fade(),
-                    ),
-            ),
-    )
+                            }
+                        })
+                        .on_input_change(|s: &mut State, tx| {
+                            tx.scroll_into_view("command-0");
+                            if let Some((_, selection)) = &mut s.palette {
+                                *selection = 0;
+                            }
+                        }),
+                ),
+        )
+        .child(line())
+        .child(filters.shrink_by(0.0))
+        .child(line())
+        .child(
+            col()
+                .w_full()
+                .min_h(0.0)
+                .max_h(list_height)
+                .shrink()
+                .scroll(rune::ScrollSpec::default())
+                .child(list),
+        )
+        .child(line())
+        .child(
+            rune::row()
+                .w_full()
+                .justify_end()
+                .shrink_by(0.0)
+                .px(12.0)
+                .py(5.0)
+                .fill(selected.alpha(0.65))
+                .child(
+                    label(
+                        "Tab Switch tabs   ·   ↑↓ Navigate   ·   ↵ Open   ·   Esc Close",
+                        META,
+                        t.secondary,
+                    )
+                    .min_w(0.0)
+                    .truncate_fade(),
+                ),
+        );
+    overlay.child(review_motion::reveal_without_exit(panel, t))
 }
 
 pub fn preview(s: &mut State) {
     crate::home::preview(s);
     s.palette = Some((TextEdit::default(), 0));
+}
+
+#[test]
+fn command_palette_keeps_seven_results_and_shortcuts_visible_on_the_compact_window() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([x, y, width, height], _) = rt.presented("command-palette").unwrap();
+    assert!(x >= 60.0 && width <= 576.0 && y + height <= 500.0);
+    let ([_, result_y, _, result_height], _) = rt.presented("command-6").unwrap();
+    assert!(result_y + result_height < y + height);
 }
 
 #[test]
@@ -563,4 +604,188 @@ fn typed_search_targets_real_records_and_filters() {
         assert!(found.iter().all(|entry| entry.3.filter() == kind));
     }
     assert_eq!(Filter::All.cycle(true), Filter::Results);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Env;
+
+    #[test]
+    fn a_live_update_can_shorten_results_without_stranding_return() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                crate::routines::preview(&mut state);
+                state.filter = Filter::Routines;
+                state.palette = Some((TextEdit::default(), 2));
+                state
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("command-2").is_some());
+        rt.update(|state, _| {
+            state.docs.get_mut("routines").unwrap()["routines"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(1);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("command-2").is_none());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_none());
+        assert_eq!(rt.state.doc("routine-detail")["id"], "daily");
+        assert_eq!(rt.presented_focus_key(), Some("routine-back"));
+        assert!(!rt.state.busy);
+    }
+
+    #[test]
+    fn finding_a_recipient_reveals_its_collapsed_review_row() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut state = State::default();
+                crate::chat::preview_review(&mut state, "awaiting-approval");
+                state.snapshot.pending_approvals[1] = json!({
+                    "approval_id":"fixture-calendar","tool":"send_email",
+                    "args":{"to":"morgan@example.com","subject":"Status","body":"Status is unchanged."}
+                });
+                state.filter = Filter::People;
+                state.palette = Some((TextEdit::new("morgan"), 0));
+                state
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("command-0").is_some());
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_none());
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("review-row-fixture-calendar")
+        );
+        assert!(rt.find("review-disclosure-fixture-calendar").is_none());
+        assert!(!rt.state.sending);
+    }
+
+    #[test]
+    fn palette_enter_is_interruptible_and_typing_does_not_remount_it() {
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut state = State::default();
+                    crate::home::preview(&mut state);
+                    state
+                })
+                .on_key_capture(crate::shortcut)
+                .headless_runtime((1120.0, 780.0), Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            let open = KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            };
+
+            rt.key(open.clone());
+            rt.frame(1.0 / 60.0);
+            let (_, opacity) = rt.presented("command-palette").unwrap();
+            if reduced {
+                assert!(opacity > 0.99);
+            } else {
+                assert!(opacity < 0.99, "opening should not snap");
+            }
+            assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+
+            rt.key(KeyEvent {
+                key: Key::Text("c".into()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.palette.as_ref().unwrap().0.text, "c");
+            assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.palette.is_none());
+            assert!(rt.find("command-palette").is_none());
+            rt.key(open);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.palette.as_ref().unwrap().0.text.is_empty());
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
+}
+
+#[test]
+fn empty_palette_does_not_activate_or_close_on_return() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.palette = Some((TextEdit::new("no-such-bud-command-79f345a"), 50));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert!(rt.find("command-0").is_none());
+    for key in [Key::Down, Key::Up, Key::Enter] {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_some());
+    }
+    assert_eq!(rt.presented_focus_key(), Some("palette-query"));
+    assert!(!rt.state.busy && !rt.state.sending);
+}
+
+#[test]
+fn holding_command_k_does_not_toggle_the_palette_repeatedly() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut state = State::default();
+            crate::home::preview(&mut state);
+            state
+        })
+        .on_key_capture(crate::shortcut)
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    let mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    let command = KeyEvent {
+        key: Key::Command('k'),
+        mods,
+    };
+    rt.key(command.clone());
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_some());
+    for _ in 0..3 {
+        rt.repeat_key(command.clone());
+        rt.frame(0.0);
+        assert!(rt.state.palette.is_some());
+    }
+    rt.key(command.clone());
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_none());
+    rt.repeat_key(command);
+    rt.frame(0.0);
+    assert!(rt.state.palette.is_none());
 }

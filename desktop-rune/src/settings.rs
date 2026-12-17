@@ -3,10 +3,11 @@ use rune::{Color, El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
+    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
-        BODY, CHECK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button, content, dot,
-        ghost_icon, hairline, inline, input, label, paragraph, toggle,
+        BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button,
+        content, dot, ghost_icon, hairline, input, label, paragraph, toggle,
     },
 };
 
@@ -18,31 +19,7 @@ const TABS: [(Tab, &str); 5] = [
     (Tab::Memory, "Memory"),
 ];
 
-fn light_roles(mut t: Theme) -> Theme {
-    if !t.dark {
-        t.ink = rune::color::hex("#393831").unwrap();
-        t.row_ink = t.ink;
-        t.secondary = rune::color::hex("#66645C").unwrap();
-        t.card = Color::WHITE;
-        t.well = rune::color::hex("#FDF9F2").unwrap();
-        t.fill = rune::color::hex("#F7F3EB").unwrap();
-        t.strong_rule = rune::color::hex("#BCB9AF").unwrap();
-        t.rule = t.strong_rule.alpha(0.70);
-        t.primary = rune::color::hex("#5F5F52").unwrap();
-        t.on_primary = rune::color::hex("#FAF8E7").unwrap();
-    }
-    t
-}
-
 pub fn view(s: &State, t: Theme) -> El {
-    let t = if matches!(
-        string(&s.doc("settings")["appearance"], "theme"),
-        "stone" | "paper"
-    ) {
-        t
-    } else {
-        light_roles(t)
-    };
     let selected = match s.tab {
         Tab::Integrations | Tab::Computers => Tab::Permissions,
         tab => tab,
@@ -53,15 +30,15 @@ pub fn view(s: &State, t: Theme) -> El {
         .label("Settings sections")
         .focus_group()
         .tab_always(true)
-        .gap(4.0)
-        .padding(4.0)
-        .radius(8.0)
+        .gap(2.0)
+        .padding(2.0)
+        .radius(6.0)
         .fill(t.fill)
         .border(1.0, t.strong_rule)
         .scroll_x()
         .shrink()
         .min_w(0.0)
-        .max_w(448.0)
+        .max_w(430.0)
         .children(TABS.map(|(tab, name)| {
             let active = tab == selected;
             action(name, t)
@@ -72,10 +49,15 @@ pub fn view(s: &State, t: Theme) -> El {
                 .center()
                 .shrink_by(0.0)
                 .h(24.0)
-                .px(12.0)
+                .px(9.0)
                 .fill(if active { t.card } else { Color::TRANSPARENT })
                 .hover_fill(if active { t.card } else { t.hover })
-                .on_press(move |s: &mut State| s.select_tab(tab))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if s.tab != tab {
+                        s.select_tab(tab);
+                        tx.animated();
+                    }
+                })
                 .child(label(name, LABEL, if active { t.ink } else { t.secondary }))
         }));
     let pane = match s.tab {
@@ -91,24 +73,34 @@ pub fn view(s: &State, t: Theme) -> El {
     };
     crate::scroll(
         content(720.0)
-            .pt(30.0)
-            .pb(24.0)
-            .gap(16.0)
+            .pt(25.0)
+            .pb(16.0)
+            .gap(8.0)
             .child(label("Settings", crate::theme::HERO, t.ink))
             .child(col().items_start().w_full().child(tabs))
             .child(hairline(t))
-            .child(pane),
+            .child(review_motion::reveal_without_exit(pane, t)),
     )
+}
+
+fn resource_name(resource: &str) -> &str {
+    match resource {
+        "grants" => "permissions",
+        "connections" => "connected apps",
+        "macs" => "paired computers",
+        "onboarding" => "accounts and API keys",
+        _ => resource,
+    }
 }
 
 fn refresh(resource: &'static str, t: Theme) -> El {
     ghost_icon(
         format!("refresh-{resource}"),
-        format!("Refresh {resource}"),
+        format!("Refresh {}", resource_name(resource)),
         ICON_REFRESH,
         t,
     )
-    .help(format!("Refresh {resource}"))
+    .press_on_return()
     .on_press(move |s: &mut State| {
         s.error = None;
         s.load(resource);
@@ -133,7 +125,7 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
     let mut left = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(3.0)
+        .gap(2.0)
         .child(label(title, BODY, t.row_ink).w_full().wrap_anywhere());
     if !detail.is_empty() {
         left = left.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
@@ -141,20 +133,17 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
     row()
         .key(title.to_owned())
         .w_full()
-        .gap(14.0)
-        .px(12.0)
-        .py(8.0)
+        .gap(8.0)
+        .px(9.0)
+        .py(4.0)
+        .min_h(30.0)
         .items_center()
         .child(left)
         .child(control.shrink_by(0.0))
 }
 
 fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
-    let mut group = col()
-        .w_full()
-        .radius(10.0)
-        .fill(if t.dark { t.well } else { t.well.alpha(0.70) })
-        .border(1.0, t.rule);
+    let mut group = col().w_full().radius(8.0).fill(t.well).border(1.0, t.rule);
     for (index, row) in rows.into_iter().enumerate() {
         if index > 0 {
             group = group.child(hairline(t));
@@ -165,7 +154,7 @@ fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
 }
 
 fn heading(title: &str, t: Theme) -> El {
-    label(title, LABEL, t.ink).px(4.0)
+    label(title, LABEL, t.ink).px(2.0)
 }
 
 fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
@@ -179,12 +168,33 @@ fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
 fn subsection(title: &str, body: El, t: Theme) -> El {
     col()
         .w_full()
-        .gap(12.0)
+        .gap(8.0)
         .child(
-            inline("Back to Permissions", t)
-                .on_press(|s: &mut State| s.select_tab(Tab::Permissions)),
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    ghost_icon(
+                        "settings-subsection-back",
+                        "Back to Permissions",
+                        ICON_BACK,
+                        t,
+                    )
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let focus = if s.tab == Tab::Integrations {
+                            "permissions-integrations"
+                        } else {
+                            "permissions-computers"
+                        };
+                        s.select_tab(Tab::Permissions);
+                        tx.focus(focus, true);
+                        tx.animated();
+                    }),
+                )
+                .child(heading(title, t).wrap_anywhere()),
         )
-        .child(heading(title, t))
         .child(body)
 }
 
@@ -242,30 +252,27 @@ fn general(s: &State, t: Theme) -> El {
     };
     col()
         .w_full()
-        .gap(16.0)
+        .gap(8.0)
         .child(section(
             "Identity",
             [pair("Owner name", "", name_control, t)],
             t,
         ))
         .child(section(
-            "Approvals & accounts",
+            "Approvals & models",
             [
                 pair("Strict approvals", "", approval, t),
                 pair(
-                    "Accounts",
+                    "Model access",
                     "",
-                    ghost_icon(
-                        "manage-accounts",
-                        "Manage accounts and API keys",
-                        crate::theme::ICON_FORWARD,
-                        t,
-                    )
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.onboarding_open = true;
-                        s.load("onboarding");
-                        tx.focus("account-access-done", true);
-                    }),
+                    button("Manage", t, false)
+                        .key("manage-accounts")
+                        .label("Manage accounts and API keys")
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.onboarding_open = true;
+                            s.load("onboarding");
+                            tx.focus("account-access-done", true);
+                        }),
                     t,
                 ),
             ],
@@ -290,7 +297,7 @@ fn shortcuts(t: Theme) -> El {
     };
     col()
         .w_full()
-        .gap(16.0)
+        .gap(8.0)
         .child(section("Commands", [shortcut("Command palette", "⌘K")], t))
         .child(section(
             "Navigation",
@@ -306,7 +313,7 @@ fn shortcuts(t: Theme) -> El {
 
 fn permissions(s: &State, t: Theme) -> El {
     let doc = s.doc("grants");
-    let pane = col().w_full().gap(16.0).child(section(
+    let pane = col().w_full().gap(8.0).child(section(
         "Connections",
         [
             pair(
@@ -318,7 +325,11 @@ fn permissions(s: &State, t: Theme) -> El {
                     crate::theme::ICON_FORWARD,
                     t,
                 )
-                .on_press(|s: &mut State| s.select_tab(Tab::Integrations)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.select_tab(Tab::Integrations);
+                    tx.focus("settings-subsection-back", true);
+                    tx.animated();
+                }),
                 t,
             ),
             pair(
@@ -330,7 +341,11 @@ fn permissions(s: &State, t: Theme) -> El {
                     crate::theme::ICON_FORWARD,
                     t,
                 )
-                .on_press(|s: &mut State| s.select_tab(Tab::Computers)),
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.select_tab(Tab::Computers);
+                    tx.focus("settings-subsection-back", true);
+                    tx.animated();
+                }),
                 t,
             ),
         ],
@@ -339,7 +354,7 @@ fn permissions(s: &State, t: Theme) -> El {
     if doc.is_null() {
         return pane.child(section(
             "Allowed without asking",
-            [loading(s, "grants", t).px(12.0).py(8.0)],
+            [loading(s, "grants", t).px(2.0).py(4.0)],
             t,
         ));
     }
@@ -348,8 +363,8 @@ fn permissions(s: &State, t: Theme) -> El {
         return pane.child(section(
             "Allowed without asking",
             [label("No standing permissions.", BODY, t.secondary)
-                .px(12.0)
-                .py(8.0)],
+                .px(2.0)
+                .py(4.0)],
             t,
         ));
     }
@@ -445,10 +460,13 @@ fn preference_options(
 
 fn integrations(s: &State, t: Theme) -> El {
     if s.doc("runtime")["mode"] == "simulate" {
-        return paragraph("Simulation mode", t.secondary);
+        return paragraph(
+            "Connected apps aren’t available in simulation mode.",
+            t.secondary,
+        );
     }
     let doc = s.doc("connections");
-    let mut pane = col().w_full().gap(12.0);
+    let mut pane = col().w_full().gap(8.0);
     if doc.is_null() {
         pane = pane.child(loading(s, "connections", t));
     } else {
@@ -536,8 +554,8 @@ fn memory(s: &State, t: Theme) -> El {
                 .key(format!("memory-{id}"))
                 .w_full()
                 .gap(4.0)
-                .px(t.space.xl)
-                .py(t.space.lg)
+                .px(9.0)
+                .py(5.0)
                 .child(paragraph(text, t.ink).wrap_anywhere());
             if !detail.is_empty() {
                 note = note.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
@@ -547,7 +565,7 @@ fn memory(s: &State, t: Theme) -> El {
     let notes = group(rows, t);
     col()
         .w_full()
-        .gap(12.0)
+        .gap(8.0)
         .child(label("Used in this conversation", ROW_TITLE, t.ink))
         .child(if seen.is_empty() {
             label("No memories used.", BODY, t.secondary).key("memory-empty")
@@ -562,7 +580,7 @@ fn computers(s: &State, t: Theme) -> El {
         return loading(s, "macs", t);
     }
     let machines = items(&doc["macs"]);
-    let pane = col().w_full().gap(12.0).child(
+    let pane = col().w_full().gap(8.0).child(
         row()
             .w_full()
             .items_center()
@@ -658,6 +676,37 @@ mod tests {
     use rune::Env;
 
     #[test]
+    fn subsection_navigation_preserves_keyboard_focus_at_minimum_width() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_permissions(&mut s);
+                s.docs.insert(
+                    "connections",
+                    json!({"statuses":{"calendar":"CONNECT_REQUESTED"}}),
+                );
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let focused = |rt: &rune::Runtime<State>, key: &str| {
+            rt.elements()
+                .iter()
+                .any(|part| part.key.as_deref() == Some(key) && part.focused)
+        };
+        rt.click("permissions-integrations");
+        assert!(focused(&rt, "settings-subsection-back"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(matches!(rt.state.tab, Tab::Permissions));
+        assert!(focused(&rt, "permissions-integrations"));
+    }
+
+    #[test]
     fn compact_settings_keeps_tabs_and_access_controls_reachable() {
         let mut s = State::default();
         preview(&mut s);
@@ -693,7 +742,7 @@ mod tests {
         rt.click("permissions-integrations");
         assert!(rt.find("connect-calendar").is_some());
         assert!(rt.find("connect-gmail").is_none());
-        rt.click("Back to Permissions");
+        rt.click("settings-subsection-back");
         rt.click("permissions-computers");
         assert!(rt.find("refresh-macs").is_some());
         rt.click("General");

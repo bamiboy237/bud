@@ -27,8 +27,6 @@ pub const CHEVRON: &str = "M5 8l5 5 5-5";
 pub const ICON_UP: &str = "M10 16V4 M5.5 8.5L10 4l4.5 4.5";
 pub const ICON_DOWN: &str = "M10 4v12 M5.5 11.5L10 16l4.5-4.5";
 pub const ICON_FORWARD: &str = "M7.5 4.5l5.5 5.5-5.5 5.5";
-pub const ICON_PLANE: &str = "M17 3L3 8.5l5.75 2.75L11.5 17 17 3Z M8.75 11.25L17 3";
-pub const ICON_SAVE: &str = "M4 3.5h10l2.5 2.5v10.5H4z M7 3.5V8h6V3.5 M7 16.5V11h6v5.5";
 pub const ICON_EDIT: &str = "M4 16l1-4 8.5-8.5 3 3L8 15z M12 5l3 3";
 pub const ICON_MORE: &str = "M4 10h.2 M10 10h.2 M16 10h.2";
 pub const ICON_CLOSE: &str = "M5 5l10 10 M15 5L5 15";
@@ -37,6 +35,7 @@ pub const ICON_OPEN: &str = "M8 4H4v12h12v-4 M10 10l6-6 M10.5 4H16v5.5";
 pub const ICON_COPY: &str = "M7 7h10v10H7z M13 5V3H3v10h2";
 pub const ICON_BACK: &str = "M12.5 4.5L7 10l5.5 5.5";
 pub const CHECK: &str = "M4.75 10.5L8.25 14L15.25 6.5";
+pub const ICON_SEND: &str = "M17 3L3 8.75L9.25 10.75L11.25 17L17 3Z M9.25 10.75L17 3";
 pub const ICON_MAIL: &str = "M2.75 7C2.75 5.76 3.76 4.75 5 4.75H15C16.24 4.75 17.25 5.76 17.25 7V13C17.25 14.24 16.24 15.25 15 15.25H5C3.76 15.25 2.75 14.24 2.75 13V7Z M3.5 6.25L10 10.75L16.5 6.25";
 pub const ICON_CALENDAR: &str = "M3.25 6.5C3.25 5.26 4.26 4.25 5.5 4.25H14.5C15.74 4.25 16.75 5.26 16.75 6.5V14.5C16.75 15.74 15.74 16.75 14.5 16.75H5.5C4.26 16.75 3.25 15.74 3.25 14.5V6.5Z M3.25 8.25H16.75 M7 2.75V5.25 M13 2.75V5.25";
 pub const ICON_CHECK_CIRCLE: &str =
@@ -130,6 +129,7 @@ const DEFAULT_ICONS: IconTokens = IconTokens {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub compact: bool,
     pub reduced_motion: bool,
     pub canvas: Color,
     pub canvas_border: Color,
@@ -204,6 +204,7 @@ impl Theme {
         let mut theme = match string(appearance, "theme") {
             "paper" => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF3F0EA, 0x0E0E0B),
                 canvas: pick(0xFDFDFC, 0x141412),
@@ -258,6 +259,7 @@ impl Theme {
             },
             "stone" => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF5F4F2, 0x0C0C0E),
                 canvas: pick(0xFFFFFF, 0x141416),
@@ -312,6 +314,7 @@ impl Theme {
             },
             _ => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF5F4F2, 0x1A1A15),
                 canvas: pick(0xF7F7F5, 0x0F0E0C),
@@ -390,6 +393,29 @@ impl Theme {
             focus_ring: theme.accent,
         };
         theme
+    }
+
+    /// Approved Stitch density for the workspace; sign-in retains its existing treatment.
+    pub fn compact_workspace(mut self) -> Self {
+        self.compact = true;
+        self.space = SpaceTokens {
+            xs: 4.0,
+            sm: 6.0,
+            md: 8.0,
+            lg: 10.0,
+            xl: 12.0,
+            xxl: 20.0,
+        };
+        self.radius = RadiusTokens {
+            sm: 6.0,
+            md: 8.0,
+            lg: 10.0,
+            card: 10.0,
+            pill: DEFAULT_RADII.pill,
+        };
+        self.elevation.card_y = 1.0;
+        self.elevation.card_blur = 6.0;
+        self
     }
 
     pub fn aether_sheet(mut self) -> Self {
@@ -545,9 +571,9 @@ pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
     let border = if primary { t.primary } else { t.rule };
     action(&title, t)
         .center()
-        .h(32.0)
+        .h(if t.compact { 29.0 } else { 32.0 })
         .min_w(44.0)
-        .px(14.0)
+        .px(if t.compact { 10.0 } else { 14.0 })
         .radius(t.radius.md)
         .fill(fill)
         .border(1.0, border)
@@ -575,6 +601,20 @@ pub fn primary_icon(key: impl Into<String>, title: &str, path: &str, t: Theme) -
         .hover_fill(t.primary.alpha(0.90))
         .press_fill(t.primary.alpha(0.80))
         .child(icon_sized(path, t.icon.md, t.icon.stroke, t.on_primary))
+}
+
+pub fn primary_send(key: impl Into<String>, title: &str, t: Theme, enabled: bool) -> El {
+    let control = primary_icon(key, title, ICON_SEND, t)
+        .disabled(!enabled)
+        .press_on_return();
+    if enabled && !t.reduced_motion {
+        control.press_scale(0.97).press_motion(
+            rune::tok::motion::INSTANT,
+            rune::Curve::tween(0.12, rune::Easing::EASE_OUT),
+        )
+    } else {
+        control
+    }
 }
 
 pub fn ghost_icon(key: impl Into<String>, title: impl Into<String>, path: &str, t: Theme) -> El {
@@ -605,18 +645,21 @@ fn icon_control(key: impl Into<String>, title: String, t: Theme) -> El {
 }
 
 pub fn action(title: &str, t: Theme) -> El {
-    row()
-        .key(title.to_owned())
-        .role("button")
-        .label(title.to_owned())
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .radius(t.radius.sm)
-        .items_center()
-        .hover_fill(t.interaction.hover)
-        .press_fill(t.interaction.press)
-        .focus_ring(1.0, 1.0, t.interaction.focus_ring)
-        .motion(motion::SNAPPY)
+    crate::review_motion::interaction(
+        row()
+            .key(title.to_owned())
+            .role("button")
+            .label(title.to_owned())
+            .focusable(true)
+            .cursor(Cursor::Pointer)
+            .radius(t.radius.sm)
+            .items_center()
+            .hover_fill(t.interaction.hover)
+            .press_fill(t.interaction.press)
+            .focus_ring(1.0, 1.0, t.interaction.focus_ring)
+            .motion(motion::SNAPPY),
+        t,
+    )
 }
 
 pub fn inline(title: &str, t: Theme) -> El {
@@ -723,22 +766,25 @@ pub fn dot(color: Color, size: f32) -> El {
 }
 
 pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
-    el().key(title.to_owned())
-        .help(title.to_owned())
-        .a11y_selected(active)
-        .role("button")
-        .label(title.to_owned())
-        .focusable(true)
-        .focus_ring(1.0, 1.0, t.accent)
-        .cursor(Cursor::Pointer)
-        .size(36.0, 36.0)
-        .center()
-        .radius(8.0)
-        .fill(if active { t.fill } else { Color::TRANSPARENT })
-        .hover_fill(t.fill)
-        .press_fill(t.hover)
-        .motion(motion::SNAPPY)
-        .child(icon(path, if active { t.ink } else { t.rail_icon }))
+    crate::review_motion::interaction(
+        el().key(title.to_owned())
+            .help(title.to_owned())
+            .a11y_selected(active)
+            .role("button")
+            .label(title.to_owned())
+            .focusable(true)
+            .focus_ring(1.0, 1.0, t.accent)
+            .cursor(Cursor::Pointer)
+            .size(36.0, 36.0)
+            .center()
+            .radius(8.0)
+            .fill(if active { t.fill } else { Color::TRANSPARENT })
+            .hover_fill(t.fill)
+            .press_fill(t.hover)
+            .motion(motion::SNAPPY)
+            .child(icon(path, if active { t.ink } else { t.rail_icon })),
+        t,
+    )
 }
 
 const DITHER_COLS: u32 = 192;

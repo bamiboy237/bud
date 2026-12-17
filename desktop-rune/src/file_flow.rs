@@ -225,17 +225,21 @@ impl List<'_> {
         let mut line = row().w_full().items_center().gap(6.0).child(
             action(&format!("File details: {}", file.path), t)
                 .key(format!("{key}:details"))
-                .a11y_selected(expanded)
+                .expanded(expanded)
                 .min_w(0.0)
                 .grow(1.0)
-                .py(6.0)
+                .py(4.0)
                 .gap(6.0)
                 .child(icon(
                     if folder { ICON_FOLDER } else { ICON_FILE },
                     t.secondary,
                 ))
                 .child(text)
-                .child(icon(CHEVRON, t.muted))
+                .child(icon(CHEVRON, t.muted).rotate(if expanded {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }))
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
@@ -506,24 +510,18 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         LifecycleState::Failed | LifecycleState::AwaitingInput
     );
     let organized = !children.is_empty() && children.iter().all(|f| f.entry_kind == "folder");
-    let max_width = if failed {
-        440.0
-    } else if organized {
-        420.0
-    } else {
-        348.0
-    };
+    let max_width = if failed || organized { 400.0 } else { 348.0 };
     let mut out = col()
         .key(format!("surface-{}", spec.surface_id))
         .w_full()
-        .gap(14.0);
+        .gap(6.0);
     let summary = if spec.error.is_some() {
         Some("Some files need review.")
     } else {
         spec.summary.as_deref()
     };
     if let Some(text) = summary {
-        let mut summary = row().w_full().items_center().gap(10.0);
+        let mut summary = row().w_full().items_center().gap(6.0);
         if working {
             summary = summary.child(
                 col()
@@ -559,28 +557,27 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     let mut header = row()
         .w_full()
         .items_center()
-        .gap(12.0)
-        .child(icon_sized(ICON_FOLDER, 32.0, 1.3, t.secondary))
+        .gap(8.0)
+        .child(icon_sized(ICON_FOLDER, 22.0, 1.3, t.secondary))
         .child(identity);
     if !organized {
-        let page = |tilt: f32, fill, stroke| {
-            el().size(22.0, 30.0)
+        let page = |tilt, fill, stroke| {
+            el().size(16.0, 21.0)
                 .shrink_by(0.0)
                 .center()
-                .radius(3.0)
+                .radius(2.0)
                 .fill(fill)
-                .shadow(1.0, 3.0, t.ink.alpha(0.12))
                 .rotate(tilt)
-                .child(icon_sized(ICON_FILE, 16.0, 1.0, stroke))
+                .child(icon_sized(ICON_FILE, 11.0, 1.0, stroke))
         };
         header = header.child(
             row()
-                .w(48.0)
-                .h(40.0)
+                .w(29.0)
+                .h(28.0)
                 .shrink_by(0.0)
                 .items_center()
                 .justify_end()
-                .gap(-8.0)
+                .gap(-10.0)
                 .child(page(-0.10, t.fill, t.muted))
                 .child(page(0.03, t.well, t.secondary))
                 .child(page(0.10, t.card, t.secondary)),
@@ -590,15 +587,15 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         .key(key.clone())
         .max_w(max_width)
         .radius(13.0)
-        .padding(if failed { 20.0 } else { 16.0 })
-        .gap(14.0)
+        .padding(10.0)
+        .gap(6.0)
         .child(header);
     let show = format!("{key}:entries");
     let disclosed = s.flags.contains(&show);
     if !working && (failed || organized || disclosed) && !children.is_empty() {
         let list = List {
             s,
-            key: key.clone(),
+            key: format!("{key}:v{}", spec.revision),
             items: children,
             status: spec.status,
             mode: None,
@@ -644,22 +641,22 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             ));
         }
         if !is_proposal {
-            footer = footer.child(
-                crate::theme::ghost_icon(
-                    format!("{key}:finder"),
-                    "Show in Finder",
-                    crate::theme::ICON_FOLDER,
-                    t,
-                )
-                .disabled(s.busy)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
+            let finder = if failed || stopped {
+                crate::theme::ghost_icon(format!("{key}:finder"), "Show in Finder", ICON_FOLDER, t)
+            } else {
+                button("Show in Finder", t, true)
+                    .key(format!("{key}:finder"))
+                    .h(28.0)
+            };
+            footer = footer.child(finder.disabled(s.busy).on_press(
+                move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
                         tx,
                         ComponentAction::RevealInFinder { path: path.clone() },
                     );
-                }),
-            );
+                },
+            ));
         }
         if !children.is_empty() && !organized {
             footer = footer.child(space()).child(toggle(
@@ -845,8 +842,25 @@ pub fn preview_destructive_action(s: &mut State) {
 }
 
 pub fn preview_destructive_action_completed(s: &mut State) {
-    preview_destructive_action(s);
-    crate::questions::preview_turn(s, "assistant", "Duplicate review ready.", Vec::new());
+    crate::questions::preview_chat(
+        s,
+        "Duplicate photos",
+        "Delete the duplicate photos from my Downloads.",
+    );
+    crate::questions::preview_turn(
+        s,
+        "assistant",
+        "Moved two duplicate copies to Trash. The two originals are still in Downloads.",
+        Vec::new(),
+    );
+    let originals = duplicate_photos()
+        .into_iter()
+        .step_by(2)
+        .collect::<Vec<_>>();
+    s.snapshot.surfaces = vec![json!({
+        "surface_id":"copies","title":"Originals kept","status":"completed",
+        "root":{"kind":"file_list","items":originals}
+    })];
 }
 
 #[cfg(test)]
@@ -880,6 +894,39 @@ mod tests {
         items[1].path = "../outside".into();
         assert!(proposal(Review::Moves, &items, &["../outside".into()]).is_none());
         assert!(proposal(Review::Moves, &items, &picked).is_none());
+    }
+
+    #[test]
+    fn long_folder_entries_keep_the_finder_icon_reachable_and_do_not_reuse_details() {
+        for width in [320.0, 1440.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    crate::questions::preview_chat(&mut s, "Receipts", "Open receipts");
+                    s.snapshot.surfaces = vec![json!({
+                        "surface_id":"narrow","revision":1,"title":"Receipts","status":"completed","surface":"chat",
+                        "root":{"kind":"file_list","items":[
+                            {"name":"November 2026 International Research Reconciliation Reports","path":"receipts","entry_kind":"folder"},
+                            {"name":"IMG_20250914_183022_HDR_portrait_edited_edited_approved_final_HEIC_export",
+                             "path":"receipts/IMG_20250914_183022_HDR_portrait_edited_edited.HEIC","entry_kind":"file","size_label":"12,345,678.90 KB"}
+                        ]}
+                    })];
+                    s.flags.insert("folder-narrow:entries".into());
+                    s
+                })
+                .headless_runtime((width, 760.0), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let ([x, _, w, _], _) = rt.presented("folder-narrow:v1:0:finder").unwrap();
+            assert!(x >= 0.0 && x + w <= width + 1.0);
+            rt.click("folder-narrow:v1:0:details");
+            assert!(rt.find("folder-narrow:v1:0:copy").is_some());
+            rt.update(|s, _| s.snapshot.surfaces[0]["revision"] = json!(2));
+            rt.frame(0.0);
+            assert!(rt.find("folder-narrow:v1:0:details").is_none());
+            assert!(rt.find("folder-narrow:v2:0:finder").is_some());
+            assert!(rt.find("folder-narrow:v2:0:copy").is_none());
+        }
     }
 
     #[test]

@@ -135,7 +135,7 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
     let id = string(request, "approval_id");
     let args = &request["args"];
     let Some(questions) = decode(args).filter(|_| answer_path(s, &s.session, id).is_some()) else {
-        return card(t).padding(16.0).max_w(360.0).child(fallback(args, t));
+        return card(t).padding(10.0).max_w(360.0).child(fallback(args, t));
     };
 
     let standalone = questions.len() == 1
@@ -143,14 +143,14 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         && questions[0].context.is_none();
     let custom_active = custom_answer_id(s) == Some(id);
     let mut answers = Vec::with_capacity(questions.len());
-    let mut body = col().key(format!("approval-{id}")).w_full().gap(14.0);
+    let mut body = col().key(format!("approval-{id}")).w_full().gap(8.0);
     let mut standalone_multiple = None;
     for (index, question) in questions.into_iter().enumerate() {
         let key = format!("answer-{id}-{index}");
         let selected = s.choices.get(&key).map_or(&[][..], Vec::as_slice);
         let custom =
             (selected.is_empty() && !s.field(&key).is_empty()).then(|| s.field(&key).to_owned());
-        let mut group = col().w_full().gap(12.0).child(
+        let mut group = col().w_full().gap(6.0).child(
             label(question.question, PROMPT, t.ink)
                 .w_full()
                 .wrap_anywhere(),
@@ -166,14 +166,14 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         let has_options = !question.options.is_empty();
         if custom_active {
             let edit = format!("custom-answer-{id}");
-            let mut chips = row().w_full().max_w(460.0).flex_wrap().gap(8.0);
+            let mut chips = row().w_full().max_w(400.0).flex_wrap().gap(8.0);
             for option in question.options {
                 let option = option.label;
                 let edit = edit.clone();
                 chips = chips.child(
                     action(&option, t)
-                        .h(32.0)
-                        .px(12.0)
+                        .h(28.0)
+                        .px(8.0)
                         .fill(t.fill)
                         .radius(8.0)
                         .child(label(&option, TextStyle::new(13.5, 400.0).lh(18.0), t.ink))
@@ -229,9 +229,9 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                     })
                     .w_full()
                     .min_h(if multi { 38.0 } else { 40.0 })
-                    .px(if multi { 10.0 } else { 12.0 })
+                    .px(8.0)
                     .py(4.0)
-                    .gap(12.0)
+                    .gap(6.0)
                     .radius(8.0)
                     .fill(if picked && !multi {
                         t.selected
@@ -241,13 +241,17 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                     .children(if multi {
                         let mut check = el().size(16.0, 16.0).shrink_by(0.0).center().radius(5.0);
                         if picked {
-                            check = check.fill(t.primary).child(icon_sized(CHECK, 11.0, 1.8, t.on_primary));
+                            check = check.fill(t.primary).child(crate::review_motion::reveal_without_exit(
+                                icon_sized(CHECK, 11.0, 1.8, t.on_primary).key("choice-confirmed"), t
+                            ));
                         } else {
                             check = check.border(1.0, t.muted);
                         }
                         vec![check, content]
                     } else if picked {
-                        vec![content, icon(CHECK, t.primary)]
+                        vec![content, crate::review_motion::reveal_without_exit(
+                            icon(CHECK, t.primary).key("choice-confirmed"), t
+                        )]
                     } else {
                         vec![content]
                     })
