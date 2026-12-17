@@ -105,7 +105,6 @@ pub enum Tab {
     #[default]
     General,
     Appearance,
-    Shortcuts,
     Integrations,
     Permissions,
     Memory,
@@ -234,8 +233,6 @@ pub struct State {
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
     pub copied_block: Option<String>,
-    pub filter: crate::palette::Filter,
-    pub palette: Option<(TextEdit, usize)>,
     pub snapshot: Snapshot,
     pub stream: Vec<(String, String)>,
     pub starting: bool,

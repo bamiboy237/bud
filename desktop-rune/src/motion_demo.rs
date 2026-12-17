@@ -13,7 +13,7 @@ use std::{
 use rune::{Env, Key, KeyEvent, Mods, RendererKind, Runtime, render::cpu_boot};
 use serde_json::{Value, json};
 
-use crate::{app, chat, home, paint_cpu_frame, shortcut, state::State};
+use crate::{app, chat, handle_global_key, home, paint_cpu_frame, state::State};
 
 const VIEW_SIZE: (u32, u32) = (1120, 680);
 const CROP: (u32, u32, u32, u32) = (298, 18, 750, 632);
@@ -142,13 +142,13 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// A separate real input walkthrough: compact Home review/back, command palette, and Settings.
+/// A separate real input walkthrough: compact Home review/back, and Settings.
 pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
     const SIZE: (u32, u32) = (720, 510);
     const COUNT: u32 = 256;
     fs::create_dir_all(path)?;
     let mut runtime = app()
-        .on_key_capture(shortcut)
+        .on_key_capture(handle_global_key)
         .init(|| {
             let mut state = State::default();
             home::preview(&mut state);
@@ -172,46 +172,16 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
                 Some("Back to Home")
             }
             77 => {
-                runtime.key(KeyEvent {
-                    key: Key::Command('k'),
-                    mods: Mods {
-                        cmd: true,
-                        ..Mods::default()
-                    },
-                });
-                Some("Open Commands")
-            }
-            83..=87 => {
-                runtime.repeat_key(KeyEvent {
-                    key: Key::Command('k'),
-                    mods: Mods {
-                        cmd: true,
-                        ..Mods::default()
-                    },
-                });
-                Some("Held shortcut does not toggle Commands")
-            }
-            100 => {
-                runtime.key(KeyEvent {
-                    key: Key::Text("Appearance".into()),
-                    mods: Mods::default(),
-                });
-                Some("Search Appearance")
+                click(&mut runtime, "Settings")?;
+                Some("Open Settings")
             }
             119 => {
-                runtime.key(KeyEvent {
-                    key: Key::Enter,
-                    mods: Mods::default(),
-                });
+                click(&mut runtime, "Appearance")?;
                 Some("Open Appearance")
             }
             145 => {
                 click(&mut runtime, "General")?;
                 Some("Open General settings")
-            }
-            153 => {
-                click(&mut runtime, "settings-shortcuts")?;
-                Some("Open Keyboard shortcuts")
             }
             170 => {
                 click(&mut runtime, "Appearance")?;
@@ -241,10 +211,9 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
         for (at, key) in [
             (24, "review-back"),
             (54, "home-queue"),
-            (79, "command-palette"),
-            (89, "command-palette"),
+            (79, "general-tab"),
             (123, "appearance-tab"),
-            (156, "shortcuts-tab"),
+            (149, "general-tab"),
             (174, "appearance-tab"),
             (218, "settings-subsection-back"),
             (241, "permissions-computers"),
@@ -260,12 +229,7 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
             .iter()
             .any(|at| (*at..*at + 8).contains(&frame))
         {
-            for key in [
-                "home-right",
-                "command-palette",
-                "appearance-tab",
-                "shortcuts-tab",
-            ] {
+            for key in ["home-right", "appearance-tab", "general-tab"] {
                 if let Some((rect, opacity)) = runtime.presented(key) {
                     poses.push(json!({"frame":frame,"key":key,"rect":rect,"opacity":opacity}));
                 }

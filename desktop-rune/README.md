@@ -17,7 +17,7 @@ With no `BUD_URL`, the client starts Bud on a free loopback port. It stores the 
 
 For an existing isolated backend, set `BUD_URL` and `BUD_TOKEN` before launch. Use HTTPS for remote servers.
 
-Use Command–1 for Home, Command–2 for Chat, Command–3 for Routines, and Command–comma for Settings. Command–K opens the command palette. In the composer, Return sends the message and Shift–Return adds a line.
+In the composer, Return sends the message and Shift–Return adds a line.
 
 In Commands, Tab and Shift–Tab cycle through result types. People lists recipients from pending reviews, not your address book. Results searches the current conversation’s shared cards.
 

@@ -21,7 +21,6 @@ const TABS: [(Tab, &str); 4] = [
 pub fn view(s: &State, t: Theme) -> El {
     let selected = match s.tab {
         Tab::Integrations | Tab::Computers => Tab::Permissions,
-        Tab::Shortcuts => Tab::General,
         tab => tab,
     };
     let tabs = row()
@@ -63,16 +62,12 @@ pub fn view(s: &State, t: Theme) -> El {
     let pane = match s.tab {
         Tab::General => general(s, t).key("general-tab"),
         Tab::Appearance => appearance(s, t).key("appearance-tab"),
-        Tab::Shortcuts => {
-            subsection("Keyboard shortcuts", Tab::General, shortcuts(t), t).key("shortcuts-tab")
-        }
         Tab::Permissions => permissions(s, t).key("permissions-tab"),
-        Tab::Integrations => subsection("Connected apps", Tab::Permissions, integrations(s, t), t)
-            .key("integrations-tab"),
-        Tab::Memory => memory(s, t).key("memory-tab"),
-        Tab::Computers => {
-            subsection("Computers", Tab::Permissions, computers(s, t), t).key("computers-tab")
+        Tab::Integrations => {
+            subsection("Connected apps", integrations(s, t), t).key("integrations-tab")
         }
+        Tab::Memory => memory(s, t).key("memory-tab"),
+        Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
     };
     col()
         .w_full()
@@ -177,12 +172,7 @@ fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
         .child(group(rows, t))
 }
 
-fn subsection(title: &str, parent: Tab, body: El, t: Theme) -> El {
-    let back = if parent == Tab::General {
-        "Back to General"
-    } else {
-        "Back to Permissions"
-    };
+fn subsection(title: &str, body: El, t: Theme) -> El {
     col()
         .w_full()
         .gap(8.0)
@@ -192,19 +182,23 @@ fn subsection(title: &str, parent: Tab, body: El, t: Theme) -> El {
                 .items_center()
                 .gap(4.0)
                 .child(
-                    ghost_icon("settings-subsection-back", back, ICON_BACK, t)
-                        .press_on_return()
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            let (destination, focus) = match s.tab {
-                                Tab::Shortcuts => (Tab::General, "settings-shortcuts"),
-                                Tab::Integrations => (Tab::Permissions, "permissions-integrations"),
-                                Tab::Computers => (Tab::Permissions, "permissions-computers"),
-                                _ => return,
-                            };
-                            s.select_tab(destination);
-                            tx.focus(focus, true);
-                            tx.animated();
-                        }),
+                    ghost_icon(
+                        "settings-subsection-back",
+                        "Back to Permissions",
+                        ICON_BACK,
+                        t,
+                    )
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        let (destination, focus) = match s.tab {
+                            Tab::Integrations => (Tab::Permissions, "permissions-integrations"),
+                            Tab::Computers => (Tab::Permissions, "permissions-computers"),
+                            _ => return,
+                        };
+                        s.select_tab(destination);
+                        tx.focus(focus, true);
+                        tx.animated();
+                    }),
                 )
                 .child(heading(title, t).wrap_anywhere()),
         )
@@ -295,54 +289,6 @@ fn general(s: &State, t: Theme) -> El {
             ],
             t,
         ))
-        .child(section(
-            "Help",
-            [pair(
-                "Keyboard shortcuts",
-                "",
-                ghost_icon(
-                    "settings-shortcuts",
-                    "View keyboard shortcuts",
-                    crate::theme::ICON_FORWARD,
-                    t,
-                )
-                .press_on_return()
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.select_tab(Tab::Shortcuts);
-                    tx.focus("settings-subsection-back", true);
-                    tx.animated();
-                }),
-                t,
-            )],
-            t,
-        ))
-}
-
-fn shortcuts(t: Theme) -> El {
-    let shortcut = |name: &str, chord: &str| {
-        pair(
-            name,
-            "",
-            label(chord, META, t.secondary)
-                .px(8.0)
-                .py(2.0)
-                .radius(5.0)
-                .fill(t.card)
-                .border(1.0, t.rule),
-            t,
-        )
-        .key(format!("shortcut-{name}"))
-    };
-    col().w_full().gap(8.0).child(section(
-        "Navigation",
-        [
-            shortcut("Home", "⌘1"),
-            shortcut("Chat", "⌘2"),
-            shortcut("Routines", "⌘3"),
-            shortcut("Settings", "⌘,"),
-        ],
-        t,
-    ))
 }
 
 fn permissions(s: &State, t: Theme) -> El {
@@ -681,11 +627,6 @@ pub fn preview_appearance(s: &mut State) {
     s.docs.get_mut("settings").expect("sample settings")["appearance"]["mode"] = json!("system");
 }
 
-pub fn preview_shortcuts(s: &mut State) {
-    preview(s);
-    s.tab = Tab::Shortcuts;
-}
-
 pub fn preview_permissions(s: &mut State) {
     preview(s);
     s.tab = Tab::Permissions;
@@ -771,21 +712,6 @@ mod tests {
             rt.click(tab);
             assert!(rt.find(key).is_some(), "{key} missing in {tab}");
         }
-        rt.click("settings-shortcuts");
-        assert!(rt.find("shortcut-Home").is_some());
-        assert!(rt.find("shortcut-Command palette").is_none());
-        rt.key(rune::KeyEvent {
-            key: rune::Key::Enter,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.016);
-        assert!(matches!(rt.state.tab, Tab::General));
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|part| part.key.as_deref() == Some("settings-shortcuts") && part.focused)
-        );
-
         rt.click("Permissions");
         rt.click("permissions-integrations");
         assert!(rt.find("connect-calendar").is_some());

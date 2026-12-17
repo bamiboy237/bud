@@ -25,7 +25,7 @@ fn offline_flow() {
     );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
-    let client = app().on_key_capture(shortcut);
+    let client = app().on_key_capture(handle_global_key);
     let handle = client.handle();
     let ready = handle.clone();
     let mut rt = client
@@ -186,7 +186,7 @@ fn offline_approval_feedback() {
     );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _guard = runtime.enter();
-    let client = app().on_key_capture(shortcut);
+    let client = app().on_key_capture(handle_global_key);
     let handle = client.handle();
     let ready = handle.clone();
     let mut rt = client
@@ -225,21 +225,16 @@ fn offline_approval_feedback() {
                 rt.click("settings-subsection-back");
             }
             2 => {
-                let commands = KeyEvent {
-                    key: Key::Command('k'),
-                    mods: rune::Mods {
-                        cmd: true,
-                        ..Default::default()
-                    },
-                };
-                rt.key(commands.clone());
-                rt.repeat_key(commands);
+                rt.update(|_, tx| tx.focus("Routines", true));
                 rt.frame(0.0);
-                assert!(rt.find("command-palette").is_some());
-                rt.key(KeyEvent {
-                    key: Key::Escape,
+                let enter = KeyEvent {
+                    key: Key::Enter,
                     mods: Default::default(),
-                });
+                };
+                rt.key(enter.clone());
+                rt.repeat_key(enter);
+                rt.frame(0.0);
+                assert!(rt.state.page == crate::state::Page::Routines);
             }
             _ => {
                 // Opening the other real session closes the approval stream; returning attaches

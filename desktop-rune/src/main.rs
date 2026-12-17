@@ -19,7 +19,6 @@ mod motion_qa;
 #[cfg(test)]
 mod offline;
 mod onboarding;
-mod palette;
 mod questions;
 mod review_motion;
 mod routines;
@@ -36,8 +35,8 @@ use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 use state::{Page, State, items, string};
 use theme::{
-    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, META, MICRO, TITLE,
-    Theme, action, button, ghost_icon, icon_button, label, space,
+    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SIDEBAR, ICON_SLIDERS, META, MICRO, TITLE, Theme, action,
+    button, ghost_icon, icon_button, label, space,
 };
 
 const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
@@ -78,21 +77,6 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
         }
     }
     control
-}
-
-fn command_icon(t: Theme) -> El {
-    icon_button("Commands", ICON_SEARCH, t, false)
-        .label("Open command palette")
-        .help("Command palette (⌘K)")
-        .press_on_return()
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if !tx.key_repeat() {
-                s.filter = palette::Filter::All;
-                s.palette = Some((TextEdit::default(), 0));
-                tx.focus("palette-query", true);
-                tx.animated();
-            }
-        })
 }
 
 fn new_chat_icon(t: Theme) -> El {
@@ -151,7 +135,6 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                 toggle
             })
             .child(new_chat_icon(t))
-            .child(command_icon(t))
             .child(nav("Home", HOME, Page::Home))
             .child(nav("Chat", CHAT, Page::Chat))
             .child(nav("Routines", ROUTINES, Page::Routines))
@@ -176,7 +159,6 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
         .gap(4.0)
         .items_center()
         .child(new_chat_icon(t))
-        .child(command_icon(t))
         .child(nav("Home", HOME, Page::Home))
         .child(nav("Routines", ROUTINES, Page::Routines));
     let toolbar = if show_browser {
@@ -405,9 +387,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.snooze_target.is_some() {
         return app.child(home::snooze_menu(t));
     }
-    if let Some((edit, selection)) = &s.palette {
-        app = app.child(palette::view(s, t, edit, *selection));
-    }
     app
 }
 
@@ -422,49 +401,18 @@ fn scroll(body: El) -> El {
         .child(body.pb(36.0))
 }
 
-fn shortcut(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.session.is_empty() || s.needs_onboarding {
         return false;
     }
     if s.snooze_target.is_some() {
         return false;
     }
-    if palette::key(s, event, tx) {
-        return true;
-    }
-    if s.palette.is_none() && event.key == Key::Escape && artifacts::back(s) {
+    if event.key == Key::Escape && artifacts::back(s) {
         tx.animated();
         return true;
     }
-    if s.palette.is_some()
-        || !event.mods.cmd
-        || event.mods.shift
-        || event.mods.alt
-        || event.mods.ctrl
-    {
-        return false;
-    }
-    let key = match &event.key {
-        Key::Command(key) => *key,
-        Key::Text(text) if text.len() == 1 => text.as_bytes()[0].into(),
-        _ => return false,
-    };
-    let page = match key {
-        '1' => Page::Home,
-        '2' => Page::Chat,
-        '3' => Page::Routines,
-        ',' => Page::Settings,
-        _ => return false,
-    };
-    if tx.key_repeat() {
-        return true;
-    }
-    navigate_ui(s, tx, page);
-    tx.instant();
-    if page == Page::Chat {
-        tx.focus("draft", false);
-    }
-    true
+    false
 }
 
 fn spec() -> AppSpec<State> {
@@ -571,7 +519,6 @@ fn spec() -> AppSpec<State> {
             ("settings", settings::preview),
             ("settings-general", settings::preview),
             ("settings-appearance", settings::preview_appearance),
-            ("settings-shortcuts", settings::preview_shortcuts),
             ("settings-permissions", settings::preview_permissions),
             ("settings-memory", settings::preview_memory),
             ("onboarding", |s| onboarding::preview(s, "welcome")),
@@ -628,8 +575,6 @@ fn spec() -> AppSpec<State> {
                 routines::preview(s);
                 routines::start_form(s);
             }),
-            ("palette", palette::preview),
-            ("command_palette", palette::preview),
         ],
         ..AppSpec::new("Bud", (1120.0, 780.0), State::default, view)
     }
@@ -761,7 +706,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..rune::Chrome::DEFAULT
         })
         .standard_menus()
-        .on_key_capture(shortcut);
+        .on_key_capture(handle_global_key);
     let handle = app.handle();
     let ready = handle.clone();
     app.init(move || State::with_handle(handle))
@@ -971,12 +916,12 @@ mod tests {
     }
 
     #[test]
-    fn headless_chat_switches_to_settings_with_the_global_shortcut() {
+    fn headless_chat_switches_to_settings_with_focused_icon() {
         let mut state = State::default();
         chat::preview(&mut state);
         let mut runtime = app()
             .init(move || state)
-            .on_key_capture(shortcut)
+            .on_key_capture(handle_global_key)
             .headless_runtime(
                 (1120.0, 780.0),
                 Env {
@@ -986,12 +931,11 @@ mod tests {
             );
         runtime.frame(0.0);
         assert!(runtime.find("composer").is_some());
+        runtime.update(|_, tx| tx.focus("Settings", true));
+        runtime.frame(0.0);
         runtime.key(KeyEvent {
-            key: Key::Command(','),
-            mods: rune::Mods {
-                cmd: true,
-                ..Default::default()
-            },
+            key: Key::Enter,
+            mods: Default::default(),
         });
         let pixels = cpu_frame(&mut runtime, (1120, 780)).unwrap();
         assert!(
@@ -1003,80 +947,6 @@ mod tests {
         );
         assert!(runtime.state.page == Page::Settings);
         assert!(runtime.find("settings-tabs").is_some());
-    }
-
-    #[test]
-    fn palette_filters_and_takes_keyboard_navigation_with_reduced_motion() {
-        let mut state = State::default();
-        home::preview(&mut state);
-        let mut rt = app()
-            .init(move || state)
-            .on_key_capture(shortcut)
-            .headless_runtime((720.0, 510.0), Env::default());
-        rt.set_system_reduced_motion(true);
-        rt.frame(0.0);
-        let cmd_k = KeyEvent {
-            key: Key::Command('k'),
-            mods: rune::Mods {
-                cmd: true,
-                ..Default::default()
-            },
-        };
-        rt.key(cmd_k.clone());
-        rt.frame(0.016);
-        assert!(rt.find("command-palette").is_some());
-        rt.key(KeyEvent {
-            key: Key::Up,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.016);
-        assert_eq!(rt.state.palette.as_ref().unwrap().1, 21);
-        rt.key(KeyEvent {
-            key: Key::Down,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.016);
-        assert_eq!(rt.state.palette.as_ref().unwrap().1, 0);
-        for expected in [
-            palette::Filter::Chats,
-            palette::Filter::Actions,
-            palette::Filter::Pages,
-            palette::Filter::People,
-            palette::Filter::Routines,
-            palette::Filter::Settings,
-            palette::Filter::Results,
-            palette::Filter::All,
-        ] {
-            rt.key(KeyEvent {
-                key: Key::Tab,
-                mods: Default::default(),
-            });
-            rt.frame(0.016);
-            assert_eq!(rt.state.filter, expected);
-        }
-        for ch in ["r", "t", "n"] {
-            rt.key(KeyEvent {
-                key: Key::Text(ch.into()),
-                mods: rune::Mods::default(),
-            });
-            rt.frame(0.016);
-        }
-        assert_eq!(rt.state.palette.as_ref().unwrap().0.text, "rtn");
-        rt.key(KeyEvent {
-            key: Key::Enter,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.016);
-        assert!(rt.state.page == Page::Routines);
-        assert!(rt.state.palette.is_none());
-        rt.key(cmd_k);
-        rt.frame(0.016);
-        rt.key(KeyEvent {
-            key: Key::Escape,
-            mods: rune::Mods::default(),
-        });
-        rt.frame(0.016);
-        assert!(rt.state.palette.is_none());
     }
 
     #[test]
@@ -1156,7 +1026,7 @@ mod tests {
         home::preview(&mut state);
         let mut rt = app()
             .init(move || state)
-            .on_key_capture(shortcut)
+            .on_key_capture(handle_global_key)
             .headless_runtime((720.0, 510.0), Env::default());
         rt.frame(0.0);
         rt.click("queue-approval:email-jordan");
@@ -1170,14 +1040,8 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("email-revise-email-jordan").is_some());
-        for page in ['2', '1'] {
-            rt.key(KeyEvent {
-                key: Key::Command(page),
-                mods: rune::Mods {
-                    cmd: true,
-                    ..Default::default()
-                },
-            });
+        for destination in ["Chat", "Home"] {
+            rt.click(destination);
             rt.frame(0.0);
             assert!(rt.find("email-revise-email-jordan").is_some());
             assert!(rt.find("email-send-email-jordan").is_none());
@@ -1272,43 +1136,37 @@ mod tests {
     }
 
     #[test]
-    fn icon_navigation_keeps_commands_reachable_without_a_settings_duplicate() {
+    fn shell_has_no_palette_or_global_navigation_chords() {
         for size in [(720.0, 510.0), (1120.0, 780.0)] {
             let mut rt = app()
-                .on_key_capture(shortcut)
+                .on_key_capture(handle_global_key)
                 .init(|| {
                     let mut s = State::default();
-                    settings::preview_shortcuts(&mut s);
+                    home::preview(&mut s);
                     s
                 })
                 .headless_runtime(size, Env::default());
             rt.frame(0.0);
-            let ([_, _, w, h], _) = rt.presented("Commands").unwrap();
-            assert_eq!((w, h), (36.0, 36.0));
-            assert!(
-                rt.accessibility_tree()
-                    .nodes
-                    .iter()
-                    .any(|(_, node)| node.label() == Some("Open command palette"))
-            );
-            assert!(rt.find("shortcut-Command palette").is_none());
-            assert!(rt.find("shortcut-Settings").is_some());
-            rt.click("Commands");
-            assert!(rt.find("command-palette").is_some());
-            rt.key(KeyEvent {
-                key: Key::Escape,
-                mods: Default::default(),
-            });
-            rt.frame(0.0);
-            rt.key(KeyEvent {
-                key: Key::Command('k'),
-                mods: rune::Mods {
-                    cmd: true,
-                    ..Default::default()
-                },
-            });
-            rt.frame(0.0);
-            assert!(rt.find("command-palette").is_some());
+            for icon in ["New chat", "Home", "Routines", "Settings"] {
+                assert!(rt.find(icon).is_some(), "missing {icon}");
+            }
+            assert!(rt.find("Commands").is_none());
+            for key in ['k', '2', '3', ','] {
+                rt.key(KeyEvent {
+                    key: Key::Command(key),
+                    mods: rune::Mods {
+                        cmd: true,
+                        ..Default::default()
+                    },
+                });
+                rt.frame(0.0);
+                assert!(rt.state.page == Page::Home);
+                assert!(rt.find("command-palette").is_none());
+            }
+            rt.click("Settings");
+            assert!(rt.find("general-tab").is_some());
+            assert!(rt.find("settings-shortcuts").is_none());
+            assert!(rt.find("Commands").is_none());
         }
     }
 
