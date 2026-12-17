@@ -499,7 +499,8 @@ def _create_app(
     refresh_lock = RLock()
     loaded: dict[str, Any] = {}
     account_toolset: (
-        Callable[[AccountBinding | None, Path | None], CombinedToolset[None]] | None
+        Callable[[AccountBinding | None, Path | None, Settings | None], CombinedToolset[None]]
+        | None
     ) = None
     paired_apps: PairedApps
 

@@ -109,6 +109,12 @@ impl Api {
         body: Option<Value>,
     ) -> Result<T> {
         let mut request = self.request(method, path).timeout(Duration::from_secs(30));
+        let removing = path == "onboarding/keys"
+            && body
+                .as_ref()
+                .and_then(|value| value.get("keys"))
+                .and_then(Value::as_object)
+                .is_some_and(|keys| !keys.is_empty() && keys.values().all(Value::is_null));
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -116,10 +122,20 @@ impl Api {
         if path == "onboarding/keys" {
             match response.as_ref().map(Response::status) {
                 Ok(reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
-                    return Err("Bud couldn’t verify this key. Check it and try again.".into());
+                    return Err(if removing {
+                        "Bud couldn’t remove this key. Try again."
+                    } else {
+                        "Bud couldn’t verify this key. Check it and try again."
+                    }
+                    .into());
                 }
                 Ok(reqwest::StatusCode::SERVICE_UNAVAILABLE) => {
-                    return Err("Bud couldn’t check this key right now. Try again shortly.".into());
+                    return Err(if removing {
+                        "Bud couldn’t remove this key right now. Try again shortly."
+                    } else {
+                        "Bud couldn’t check this key right now. Try again shortly."
+                    }
+                    .into());
                 }
                 _ => {}
             }
@@ -223,16 +239,21 @@ async fn local_server() -> Result<(String, String, Child)> {
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let port = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some(line) = lines.next_line().await.ok().flatten() {
-            if let Some(port) = line.strip_prefix("BUD_PORT=") {
-                return port.parse::<u16>().ok();
+            if let Some(port) = line.strip_prefix("BUD_PORT=")
+                && let Ok(port) = port.parse::<u16>()
+            {
+                return Ok(port);
+            }
+            if line == "BUD_ERROR=already_running" {
+                return Err("Local Bud is already running.".to_owned());
             }
         }
-        None
+        Err("Local Bud did not start. Check your Bud installation and try again.".to_owned())
     })
     .await
-    .ok()
-    .flatten()
-    .ok_or("Local Bud did not start. Check your Bud installation and try again.")?;
+    .unwrap_or_else(|_| {
+        Err("Local Bud did not start. Check your Bud installation and try again.".to_owned())
+    })?;
     Ok((format!("http://127.0.0.1:{port}"), token, child))
 }
 

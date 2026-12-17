@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from dotenv import dotenv_values
 from pydantic import SecretStr
-from pydantic_ai.providers.openai_chatgpt import (
-    OpenAIChatGPTCredentials,
-    OpenAIChatGPTOAuthFlow,
-)
+from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTOAuthFlow
 
 from bud.config import MOVE_FENCE, Settings, get_settings
 from bud.gateway import Gateway
@@ -378,8 +376,9 @@ class ChatGPTLoginManager:
                 raise OnboardingError("ChatGPT returned no models.")
             credentials = await pending.load()
             pending.close()
+            credentials_bytes = json.dumps(asdict(credentials)).encode()
             with self._activation_lock:
-                await self._promote(state, credentials)
+                self._promote(state, credentials_bytes)
         except Exception:
             self._status = "error"
             self._error = "Couldn’t load ChatGPT models. Try connecting again."
@@ -392,9 +391,7 @@ class ChatGPTLoginManager:
         finally:
             pending.close()
 
-    async def _promote(
-        self, state: dict[str, Any], credentials: OpenAIChatGPTCredentials | None
-    ) -> None:
+    def _promote(self, state: dict[str, Any], credentials_bytes: bytes | None) -> None:
         if self._on_before_auth is not None:
             self._on_before_auth()
         store = ChatGPTStore(self.data_dir)
@@ -406,10 +403,10 @@ class ChatGPTLoginManager:
             previous = store.path.read_bytes() if store.connected else None
             try:
                 store.save_state(state)
-                if credentials is None:
+                if credentials_bytes is None:
                     store.path.unlink(missing_ok=True)
                 else:
-                    await store.save(credentials)
+                    _atomic_write_bytes(store.path, credentials_bytes)
                 store.close()
                 if self._on_complete is not None:
                     self._on_complete()
@@ -469,7 +466,7 @@ class ChatGPTLoginManager:
                 state = ChatGPTStore(self.data_dir).state()
                 state.pop("models", None)
                 state.pop("selected_model", None)
-                await self._promote(state, None)
+                self._promote(state, None)
             return self.snapshot()
 
     async def shutdown(self) -> None:

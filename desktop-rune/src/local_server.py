@@ -4,13 +4,13 @@ import socket
 import sys
 from contextlib import nullcontext
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Thread
 
 
 def runtime_home(isolated):
     if isolated:
-        return TemporaryDirectory(prefix="bud-rune-")
+        return TemporaryDirectory(prefix="bud-rune-", dir=os.path.realpath(gettempdir()))
     # Do not import or migrate the CLI/server's ~/.bud account.
     user_home = Path.home()
     if sys.platform == "darwin":
@@ -28,7 +28,8 @@ with runtime_home(os.environ.get("BUD_RUNE_DEV") == "1") as runtime:
     try:
         fcntl.flock(runtime_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        raise RuntimeError("Local Bud is already running.") from None
+        print("BUD_ERROR=already_running", flush=True)
+        raise SystemExit(1) from None
     os.environ.update(BUD_HOME=str(home), BROWSER_TOOLS="false", PYDANTIC_AI_NO_BANNER="1")
     Path(home, "workspace").mkdir(exist_ok=True, mode=0o700)
 

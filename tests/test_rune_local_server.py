@@ -72,6 +72,23 @@ def test_rune_local_launch_persists_private_state_but_never_reads_cli_home(tmp_p
         assert desktop.parent != cli
         assert desktop.parent.stat().st_mode & 0o777 == 0o700
         desktop.write_text("EXA_API_KEY=fake-key-persisted-for-offline-test")
+        duplicate = subprocess.run(
+            [sys.executable, "-c", LAUNCHER.read_text()],
+            cwd=tmp_path,
+            env={
+                "HOME": str(tmp_path),
+                "OWNER_TOKEN": TOKEN,
+                "BUD_RUNE_DEV": "",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PATH": os.environ["PATH"],
+            },
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert duplicate.returncode == 1
+        assert duplicate.stdout.strip() == "BUD_ERROR=already_running"
     with launch_rune(tmp_path, isolated=True) as port:
         isolated = get_onboarding(port)
         assert isolated["config_path"] != str(desktop)
