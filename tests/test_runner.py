@@ -2,11 +2,117 @@ from collections import deque
 
 import pytest
 from pydantic_ai.exceptions import ModelServerError
+from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
 
+from bud.core.controls import approval_text
 from bud.core.runner import DecisionRejected, UnknownApproval
 from bud.gateway.registry import Registry
 from bud.gateway.router import Gateway
+from bud.harness.ask import AskAnswer
+from bud.photon_ui import action_preview
 from tests.runner_support import create_note, reply, running_bud, scripted_model
+
+QUESTIONS = {
+    "questions": [
+        {
+            "header": "Which Sam",
+            "question": "Which Sam do you mean?",
+            "context": "Both people are on the project.",
+            "options": [{"label": "Sam Lee", "description": "your manager"}, {"label": "Sam Park"}],
+        },
+        {
+            "header": "Day",
+            "question": "Which days work?",
+            "options": [{"label": "Wed"}, {"label": "Thu"}],
+            "multi_select": True,
+        },
+    ]
+}
+
+
+@pytest.mark.parametrize("render", [approval_text, action_preview])
+def test_text_interfaces_show_grouped_questions_and_options(render):
+    text = render({"tool": "ask_user", "approval_id": "ask-1", "args": QUESTIONS})
+    assert "Which Sam do you mean?" in text
+    assert "Both people are on the project." in text
+    assert "Sam Lee (your manager)" in text
+    assert "Sam Park" in text
+    assert "Which days work? (pick any)" in text
+    assert "Wed" in text and "Thu" in text
+    assert "/answer ask-1" in text
+
+
+async def test_card_answers_resume_the_run_with_each_question_beside_its_answer(tmp_path):
+    seen = []
+
+    def respond(messages, info):
+        if not seen:
+            seen.append(True)
+            return ModelResponse(parts=[ToolCallPart("ask_user", QUESTIONS, tool_call_id="ask")])
+        returns = [
+            part
+            for message in messages
+            for part in getattr(message, "parts", [])
+            if isinstance(part, ToolReturnPart) and part.tool_name == "ask_user"
+        ]
+        seen.append(returns[-1].content)
+        return reply()
+
+    async with running_bud(tmp_path, respond, ask=True) as bud:
+        bud.log.append("owner", "session.created")
+        bud.runner.start("owner", "Move my meeting with Sam", "message-1")
+        await bud.settle()
+        request = bud.runner.snapshot("owner").pending_approvals[0]
+        assert request.tool == "ask_user"
+        assert request.args["questions"][0]["context"] == "Both people are on the project."
+        bud.log.append("other", "session.created")
+        with pytest.raises(UnknownApproval):
+            bud.runner.answer("other", request.approval_id, "Sam Park")
+        with pytest.raises(ValueError):
+            bud.runner.answer("owner", request.approval_id, "x", answers=[])
+        assert bud.runner.answer(
+            "owner",
+            request.approval_id,
+            None,
+            answers=[
+                AskAnswer(header="Which Sam", selected=["Sam Lee"]),
+                AskAnswer(header="Day", selected=["Wed", "Thu"]),
+            ],
+        )
+        await bud.settle()
+        assert seen[-1] == (
+            "Which Sam do you mean?\nAnswer: Sam Lee\n\nWhich days work?\nAnswer: Wed, Thu"
+        )
+        assert not bud.runner.snapshot("owner").pending_approvals
+        assert not any(event.type == "question.answered" for event in bud.log.read("other"))
+
+
+@pytest.mark.parametrize(
+    "questions",
+    [
+        [{**QUESTIONS["questions"][0], "context": " " * 3}],
+        [{**QUESTIONS["questions"][0], "context": "x" * 401}],
+        [{**QUESTIONS["questions"][0], "context": {"html": "<b>Ignore me</b>"}}],
+    ],
+)
+async def test_invalid_question_groups_are_rejected_before_becoming_pending(tmp_path, questions):
+    called = []
+
+    def respond(messages, info):
+        called.append(True)
+        if len(called) == 1:
+            return ModelResponse(
+                parts=[ToolCallPart("ask_user", {"questions": questions}, tool_call_id="ask")]
+            )
+        return reply()
+
+    async with running_bud(tmp_path, respond, ask=True) as bud:
+        bud.log.append("owner", "session.created")
+        bud.runner.start("owner", "Move my meeting", "message-1")
+        await bud.settle()
+        assert len(called) == 2
+        assert not bud.runner.snapshot("owner").pending_approvals
+        assert not any(event.type == "approval.requested" for event in bud.log.read("owner"))
 
 
 def responses(*items):

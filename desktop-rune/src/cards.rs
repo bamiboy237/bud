@@ -1,0 +1,1625 @@
+use rune::{
+    El, TextEdit, Tx, auto_grow, col, row, text_input,
+    tok::{TextStyle, motion},
+};
+use serde_json::Value;
+
+use crate::{
+    actions::{ComponentAction, dispatch},
+    questions,
+    state::{Activity, Page, State, items, string},
+    theme::{
+        CARD_HEAD, CHEVRON, EMAIL_BODY, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_CLOSE, ICON_COMMENT,
+        ICON_MAIL, LABEL, META, ROW_TITLE, Theme, action, button, card, ghost_icon, hairline, icon,
+        input, label, paragraph, toggle,
+    },
+};
+
+fn clean_tool_title(tool: &str) -> String {
+    match tool {
+        "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".into(),
+        "GMAIL_REPLY_TO_THREAD" => "Reply".into(),
+        "GMAIL_CREATE_EMAIL_DRAFT" | "draft_reply" => "Save email draft".into(),
+        "workspace_create" => "Create workspace file".into(),
+        "workspace_update" => "Replace workspace file".into(),
+        "SLACK_SEND_MESSAGE" => "Send Slack message".into(),
+        _ => {
+            let clean = tool.replace('_', " ").to_lowercase();
+            let mut chars = clean.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Action".into(),
+            }
+        }
+    }
+}
+
+pub(crate) fn source_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value.len() <= 180
+        && !value.chars().any(char::is_control)
+        && !value.contains(['{', '}', '`', '|', ';', '$', '\\'])
+        && !value.starts_with(['[', '>', '#'])
+        && !matches!(
+            value.split_whitespace().next(),
+            Some("sh" | "bash" | "zsh" | "sudo" | "curl" | "python" | "python3")
+        ))
+    .then_some(value)
+}
+
+fn activity_source(call: &Activity) -> Option<(&'static str, String)> {
+    let (outcome, result) = call.result.as_ref()?;
+    if !matches!(outcome.as_str(), "success" | "ok") {
+        return None;
+    }
+    match call.title.as_str() {
+        "read_file" | "read_document" => {
+            let path = call.args["path"].as_str()?;
+            let name = source_name(path.rsplit('/').next()?)?;
+            Some(("file", name.to_owned()))
+        }
+        "read_thread" | "GMAIL_FETCH_MESSAGE_BY_THREAD_ID" | "GMAIL_FETCH_MESSAGE_BY_ID" => {
+            let result: Value = serde_json::from_str(result).unwrap_or_default();
+            let subject = call.args["subject"]
+                .as_str()
+                .or_else(|| result["subject"].as_str())
+                .and_then(source_name)
+                .unwrap_or("Email thread");
+            Some(("email", subject.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn file_search_summary(call: &Activity) -> Option<String> {
+    if !matches!(
+        call.title.as_str(),
+        "search_files" | "find_files" | "list_directory"
+    ) {
+        return None;
+    }
+    let (outcome, result) = call.result.as_ref()?;
+    if !matches!(outcome.as_str(), "success" | "ok") {
+        return None;
+    }
+    let scope = ["path", "directory"]
+        .into_iter()
+        .find_map(|key| call.args[key].as_str().and_then(source_name));
+    let mut title = scope.map_or_else(
+        || "Searched files".to_owned(),
+        |scope| format!("Search · {scope}"),
+    );
+    if let Some(count) = serde_json::from_str::<Value>(result)
+        .ok()
+        .and_then(|value| value["count"].as_u64())
+    {
+        title.push_str(&format!(" · {count} found"));
+    }
+    Some(title)
+}
+
+fn source_title(sources: &[(&str, String)]) -> String {
+    let files = sources.iter().filter(|(kind, _)| *kind == "file").count();
+    let emails = sources.len() - files;
+    let mut groups = Vec::new();
+    if files > 0 {
+        groups.push(format!(
+            "Checked {files} file{}",
+            if files == 1 { "" } else { "s" }
+        ));
+    }
+    if emails > 0 {
+        groups.push(format!(
+            "Read {emails} email{}",
+            if emails == 1 { "" } else { "s" }
+        ));
+    }
+    groups.join(" · ")
+}
+
+pub fn active_step(tool: &str) -> &'static str {
+    match tool {
+        "read_file" | "read_document" => "Reading a file…",
+        "search_files" | "find_files" | "list_directory" => "Looking through files…",
+        "read_thread" | "GMAIL_FETCH_MESSAGE_BY_THREAD_ID" | "GMAIL_FETCH_MESSAGE_BY_ID" => {
+            "Reading email…"
+        }
+        "list_events" | "GOOGLECALENDAR_EVENTS_LIST" => "Checking availability…",
+        "workspace_create" | "workspace_update" => "Updating a workspace file…",
+        _ => "Working…",
+    }
+}
+
+pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
+    let seq = calls.first()?.seq;
+    let sources = calls.iter().filter_map(activity_source).collect::<Vec<_>>();
+    let search = calls.iter().rev().find_map(file_search_summary);
+    if sources.is_empty() && search.is_none() {
+        return None;
+    }
+    let title = search.unwrap_or_else(|| source_title(&sources));
+    if sources.is_empty() {
+        return Some(label(title, META, t.secondary).key(format!("activity-{seq}")));
+    }
+    let open = s.disclosed.contains(&seq);
+    let heading = action(&title, t)
+        .key("activity-trigger")
+        .h(24.0)
+        .gap(7.0)
+        .expanded(open)
+        .child(label(title, META, t.secondary).min_w(0.0).truncate_fade())
+        .child(
+            icon(CHEVRON, t.secondary)
+                .size(12.0, 12.0)
+                .rotate(if open {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                })
+                .rotate_motion(motion::SNAPPY),
+        )
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            dispatch(s, tx, ComponentAction::ToggleActivity { seq })
+        });
+    let mut out = col()
+        .key(format!("activity-{seq}"))
+        .w_full()
+        .items_start()
+        .gap(6.0)
+        .child(heading);
+    if open {
+        out = out.child(
+            col()
+                .key("activity-details")
+                .role("list")
+                .label("Sources")
+                .w_full()
+                .items_start()
+                .gap(2.0)
+                .children(sources.into_iter().enumerate().map(|(i, (kind, name))| {
+                    let (path, tone) = if kind == "email" {
+                        (ICON_MAIL, t.rose)
+                    } else if name.to_ascii_lowercase().ends_with(".xlsx") {
+                        (
+                            "M3.5 4.5h13v11h-13z M3.5 8.5h13 M8 8.5v7 M3.5 12h13",
+                            t.good,
+                        )
+                    } else {
+                        (crate::theme::ICON_FILE, t.warn)
+                    };
+                    row()
+                        .key(format!("activity-source-{seq}-{i}"))
+                        .role("listitem")
+                        .label(name.clone())
+                        .items_center()
+                        .min_h(28.0)
+                        .px(4.0)
+                        .gap(9.0)
+                        .child(icon(path, tone))
+                        .child(
+                            label(name, LABEL, t.ink)
+                                .min_w(0.0)
+                                .wrap_anywhere()
+                                .selectable(true),
+                        )
+                })),
+        );
+    }
+    Some(out)
+}
+
+pub fn approval(s: &State, item: &Value, t: Theme) -> El {
+    if !s.snapshot.pending_approvals.contains(item) {
+        return label("This decision is no longer pending.", META, t.secondary);
+    }
+    let tool = string(item, "tool");
+    if is_mail(tool) {
+        return email_draft(s, item, t);
+    }
+    if !full_preview(item)
+        && let Some(view) = crate::decisions::approval(s, item, t)
+    {
+        return view;
+    }
+    if let Some(view) = crate::computer_flow::mac_access(s, item, t) {
+        return view;
+    }
+    if tool == "ask_user" {
+        let view = questions::view(s, item, t);
+        return if full_preview(item) {
+            review_details(col().w_full().gap(8.0), item, t).child(view)
+        } else {
+            view
+        };
+    }
+    generic_approval(s, item, t)
+}
+
+pub fn is_mail(tool: &str) -> bool {
+    matches!(
+        tool,
+        "GMAIL_SEND_EMAIL"
+            | "gmail_send_email"
+            | "send_email"
+            | "GMAIL_REPLY_TO_THREAD"
+            | "GMAIL_CREATE_EMAIL_DRAFT"
+            | "draft_reply"
+    )
+}
+
+fn full_preview(item: &Value) -> bool {
+    item["require_full_preview"] == true || item["review"]["require_full_preview"] == true
+}
+
+fn outgoing_body(args: &Value) -> Option<&str> {
+    ["body", "content", "reply"]
+        .iter()
+        .find_map(|key| args[*key].as_str())
+}
+
+type ReviewField = (&'static str, String);
+
+fn exact_fields(item: &Value) -> Option<Vec<ReviewField>> {
+    let tool = string(item, "tool");
+    let args = item["args"].as_object()?;
+    let (required, optional): (&[&str], &[&str]) = match tool {
+        "workspace_create" => (&["path", "content"], &[]),
+        "workspace_update" => (&["path", "content", "expected_revision"], &[]),
+        "send_email" | "gmail_send_email" => (&["body"], &["to", "subject", "cc", "bcc"]),
+        "GMAIL_SEND_EMAIL" | "GMAIL_CREATE_EMAIL_DRAFT" => (
+            &["body"],
+            &[
+                "to",
+                "recipient",
+                "recipient_email",
+                "recipient_email_address",
+                "subject",
+                "cc",
+                "bcc",
+                "is_html",
+                "user_id",
+            ],
+        ),
+        "draft_reply" | "GMAIL_REPLY_TO_THREAD" => (
+            &["thread_id"],
+            &[
+                "to",
+                "recipient",
+                "recipient_email",
+                "recipient_email_address",
+                "subject",
+                "body",
+                "content",
+                "reply",
+                "cc",
+                "bcc",
+                "is_html",
+                "user_id",
+            ],
+        ),
+        "SLACK_SEND_MESSAGE" => (&["channel", "text"], &["thread_ts"]),
+        "open_app" => (&["app"], &["mac"]),
+        "enable_browser" => (&[], &[]),
+        "create_event" => (&["title", "start", "end", "attendees"], &["timezone"]),
+        "list_events" => (&["start", "end"], &["timezone"]),
+        "move_event" => (&["event_id", "start", "end"], &["timezone"]),
+        "delete_event" => (&["event_id"], &[]),
+        "GOOGLECALENDAR_CREATE_EVENT" => (
+            &[
+                "summary",
+                "start_datetime",
+                "end_datetime",
+                "calendar_id",
+                "timezone",
+                "attendees",
+                "send_updates",
+                "create_meeting_room",
+                "exclude_organizer",
+            ],
+            &["location", "description"],
+        ),
+        "GOOGLECALENDAR_EVENTS_LIST" => (
+            &["calendar_id"],
+            &[
+                "time_min",
+                "time_max",
+                "max_results",
+                "single_events",
+                "timezone",
+            ],
+        ),
+        _ => return None,
+    };
+    if required.iter().any(|key| !args.contains_key(*key))
+        || args
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
+        return None;
+    }
+    if tool.starts_with("workspace_")
+        && !args["path"]
+            .as_str()
+            .is_some_and(crate::schema::safe_rel_path)
+    {
+        return None;
+    }
+    if is_mail(tool) {
+        let actual_body = ["body", "content", "reply"]
+            .iter()
+            .filter(|key| args.contains_key(**key))
+            .count();
+        let destinations = [
+            "to",
+            "recipient",
+            "recipient_email",
+            "recipient_email_address",
+        ]
+        .iter()
+        .filter(|key| args.contains_key(**key))
+        .count();
+        if actual_body != 1
+            || destinations > 1
+            || (destinations == 0 && !args.contains_key("thread_id"))
+        {
+            return None;
+        }
+    }
+    args.iter()
+        .map(|(key, value)| {
+            let label = match key.as_str() {
+                "path" => "Workspace file",
+                "content" if !is_mail(tool) => "Exact file content",
+                "expected_revision" => "Required file revision",
+                "body" | "content" | "reply" | "text" => "Exact message",
+                "to" | "recipient" | "recipient_email" | "recipient_email_address" => "To",
+                "cc" => "Cc",
+                "bcc" => "Bcc",
+                "subject" => "Subject",
+                "is_html" => "HTML formatting",
+                "user_id" => "Account",
+                "channel" => "Channel",
+                "thread_id" | "thread_ts" => "Thread",
+                "app" => "App",
+                "mac" => "Mac",
+                "title" | "summary" => "Event",
+                "start" | "start_datetime" | "time_min" => "From",
+                "end" | "end_datetime" | "time_max" => "Until",
+                "timezone" => "Time zone",
+                "event_id" => "Event ID",
+                "calendar_id" => "Calendar",
+                "attendees" => "Guests",
+                "send_updates" => "Notify guests",
+                "create_meeting_room" => "Create meeting room",
+                "exclude_organizer" => "Exclude organizer",
+                "location" => "Location",
+                "description" => "Description",
+                "max_results" => "Maximum results",
+                "single_events" => "Show individual events",
+                _ => return None,
+            };
+            let text = match (key.as_str(), value) {
+                (
+                    "is_html" | "create_meeting_room" | "exclude_organizer" | "single_events",
+                    Value::Bool(value),
+                ) => if *value { "Yes" } else { "No" }.to_owned(),
+                ("max_results", Value::Number(value)) if value.as_u64().is_some() => {
+                    value.to_string()
+                }
+                ("to" | "cc" | "bcc" | "attendees", Value::Array(values)) => {
+                    let people = values
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()?;
+                    if people.iter().any(|value| source_name(value).is_none())
+                        || (key == "to" && people.is_empty())
+                    {
+                        return None;
+                    }
+                    if people.is_empty() {
+                        "None".to_owned()
+                    } else {
+                        people.join(", ")
+                    }
+                }
+                (
+                    "body" | "content" | "reply" | "text" | "description" | "subject" | "title"
+                    | "summary",
+                    Value::String(value),
+                ) => value.clone(),
+                (
+                    "start" | "end" | "start_datetime" | "end_datetime" | "time_min" | "time_max",
+                    Value::String(value),
+                ) => chrono::DateTime::parse_from_rfc3339(value)
+                    .ok()?
+                    .format("%a, %b %-d, %Y · %-I:%M:%S%.f %p %:z")
+                    .to_string(),
+                (key, Value::String(value))
+                    if !matches!(
+                        key,
+                        "is_html"
+                            | "create_meeting_room"
+                            | "exclude_organizer"
+                            | "single_events"
+                            | "max_results"
+                            | "attendees"
+                    ) =>
+                {
+                    source_name(value)?.to_owned()
+                }
+                _ => return None,
+            };
+            Some((label, text))
+        })
+        .collect()
+}
+
+pub(crate) fn reviewable(item: &Value) -> bool {
+    exact_fields(item).is_some()
+}
+
+pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
+    let id = string(item, "approval_id");
+    if let Some(fields) = exact_fields(item) {
+        for key in ["reason", "details"] {
+            if let Some(text) = item["review"][key].as_str().and_then(source_name) {
+                body = body.child(
+                    label(text, META, t.secondary)
+                        .key(format!("review-{key}-{id}"))
+                        .w_full()
+                        .wrap_anywhere()
+                        .selectable(true),
+                );
+            }
+        }
+        if full_preview(item) {
+            body = body.child(exact_review(id, fields, t));
+        } else if is_mail(string(item, "tool")) {
+            body = body.children(
+                fields
+                    .into_iter()
+                    .filter(|(name, _)| matches!(*name, "Account" | "Thread" | "HTML formatting"))
+                    .map(|(name, value)| {
+                        paragraph(format!("{name}: {value}"), t.secondary).selectable(true)
+                    }),
+            );
+        }
+    } else if item["tool"] != "ask_user" {
+        body = body.child(
+            label("Request a reviewable revision", META, t.warn)
+                .key(format!("review-missing-{id}"))
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    body
+}
+
+fn exact_review(id: &str, fields: Vec<ReviewField>, t: Theme) -> El {
+    col()
+        .key(format!("full-preview-{id}"))
+        .w_full()
+        .gap(8.0)
+        .children(fields.into_iter().map(|(name, value)| {
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(label(name, META, t.secondary))
+                .child(paragraph(value, t.prose).wrap_anywhere().selectable(true))
+        }))
+}
+
+pub(crate) fn can_approve(s: &State, item: &Value) -> bool {
+    let id = string(item, "approval_id");
+    if s.busy
+        || !s.snapshot.pending_approvals.contains(item)
+        || !reviewable(item)
+        || !s.field(&format!("revise-{id}")).is_empty()
+    {
+        return false;
+    }
+    if is_mail(string(item, "tool")) {
+        let (to, subject, body, _, _) = email_origin(item);
+        for (field, original) in [("to", to), ("subject", subject), ("body", body)] {
+            if s.fields
+                .get(&format!("draft-{id}-{field}"))
+                .is_some_and(|v| v.text != original)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn approve_reviewed(
+    s: &mut State,
+    tx: &mut Tx,
+    session: &str,
+    item: &Value,
+    remember: bool,
+) {
+    // A queued press may outlive the rendered snapshot or a local edit.
+    if s.session != session || !can_approve(s, item) {
+        return;
+    }
+    let id = string(item, "approval_id");
+    if remember && (item["grantable"] != true || !s.flags.contains(&format!("remember-{id}"))) {
+        return;
+    }
+    dispatch(
+        s,
+        tx,
+        ComponentAction::ApproveAction {
+            session: session.to_owned(),
+            approval_id: id.to_owned(),
+            remember,
+        },
+    );
+}
+
+fn addresses(value: &Value) -> String {
+    value.as_str().map_or_else(
+        || {
+            items(value)
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+        str::to_owned,
+    )
+}
+
+fn email_origin(item: &Value) -> (String, String, String, String, Option<String>) {
+    let preview = &item["preview"];
+    let args = &item["args"];
+    let to = [
+        "to",
+        "recipient",
+        "recipient_email",
+        "recipient_email_address",
+    ]
+    .into_iter()
+    .map(|k| addresses(&args[k]))
+    .find(|v| !v.is_empty())
+    .unwrap_or_else(|| {
+        if matches!(
+            string(item, "tool"),
+            "draft_reply" | "GMAIL_REPLY_TO_THREAD"
+        ) {
+            items(&preview["messages"])
+                .last()
+                .map_or("", |m| string(m, "sender"))
+                .to_owned()
+        } else {
+            String::new()
+        }
+    });
+    let subject = args["subject"]
+        .as_str()
+        .or_else(|| preview["subject"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let body = outgoing_body(args)
+        .or_else(|| preview["proposed_body_text"].as_str())
+        .unwrap_or("")
+        .to_owned();
+    let header_label = if let Some(lbl) = preview["header_label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lbl.to_owned()
+    } else if let Some(sender) = preview["sender_name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        format!("Mail · {sender}")
+    } else {
+        match preview["source"].as_str() {
+            Some("simulation") => "Mail · Simulated".to_owned(),
+            _ => "Mail".to_owned(),
+        }
+    };
+    let copies = ["cc", "bcc"]
+        .iter()
+        .map(|key| addresses(&args[*key]))
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>();
+    let cc_label = (!copies.is_empty()).then(|| {
+        format!(
+            "Cc, Bcc ({})",
+            copies.iter().map(|v| v.split(',').count()).sum::<usize>()
+        )
+    });
+    (to, subject, body, header_label, cc_label)
+}
+
+fn is_positive_status(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.contains("ready")
+        || lower.contains("approved")
+        || lower.contains("done")
+        || lower.contains("complete")
+        || lower.contains("in progress")
+}
+
+fn inline_draft_field(
+    s: &State,
+    key: String,
+    fallback: &str,
+    hint: &str,
+    style: TextStyle,
+    t: Theme,
+    single_line: bool,
+) -> El {
+    let default_edit = TextEdit::new(fallback);
+    let edit_ref = s.fields.get(&key).unwrap_or(&default_edit);
+    let seed = fallback.to_owned();
+    let mut field = text_input(edit_ref, style)
+        .key(key.clone())
+        .disabled(s.busy)
+        .label(hint.to_owned())
+        .placeholder(hint, t.muted)
+        .color(t.ink)
+        .caret(t.ink, t.accent.alpha(0.24))
+        .focus_ring(1.0, 0.0, t.accent)
+        .on_edit(move |st: &mut State| {
+            st.fields
+                .entry(key.clone())
+                .or_insert_with(|| TextEdit::new(&seed))
+        });
+    if single_line {
+        field = field.single_line().min_h(22.0).min_w(110.0);
+        return field;
+    }
+    auto_grow(field.w_full(), 2, 12).min_w(0.0)
+}
+
+pub fn previous_draft(s: &State, item: &Value, t: Theme) -> El {
+    let (to, subject, body, _, _) = email_origin(item);
+    let key = format!("previous-mail-{}", string(item, "approval_id"));
+    let open = s.flags.contains(&key);
+    let mut panel = col().w_full().max_w(512.0).items_start().gap(8.0).child(
+        action("Earlier draft", t)
+            .key(key.clone())
+            .min_h(34.0)
+            .px(12.0)
+            .gap(8.0)
+            .radius(10.0)
+            .expanded(open)
+            .fill(t.fill.alpha(0.85))
+            .hover_fill(t.fill)
+            .child(icon(ICON_MAIL, t.rose))
+            .child(label("Earlier draft", LABEL, t.ink))
+            .child(label("·", META, t.secondary))
+            .child(label(subject, META, t.secondary).min_w(0.0).truncate_fade())
+            .child(icon(CHEVRON, t.secondary).rotate(if open {
+                0.0
+            } else {
+                -std::f32::consts::FRAC_PI_2
+            }))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, tx, ComponentAction::ToggleFlag { key: key.clone() })
+            }),
+    );
+    if open {
+        panel = panel.child(
+            card(t)
+                .padding(16.0)
+                .gap(10.0)
+                .key("previous-mail-content")
+                .child(paragraph(to, t.secondary).wrap_anywhere().selectable(true))
+                .child(paragraph(body, t.prose).wrap_anywhere().selectable(true)),
+        );
+    }
+    panel
+}
+fn toggle_note(s: &mut State, tx: &mut Tx, flag: &str, input: &str) {
+    if s.page == Page::Home {
+        s.navigate(Page::Chat);
+        s.flags.insert(flag.to_owned());
+    } else if !s.flags.remove(flag) {
+        s.flags.insert(flag.to_owned());
+    }
+    if s.flags.contains(flag) {
+        tx.focus(input.to_owned(), false);
+        tx.scroll_into_view(input.to_owned());
+    }
+}
+
+fn mail_action(item: &Value, key: String, t: Theme) -> El {
+    let (title, glyph) = if matches!(
+        string(item, "tool"),
+        "draft_reply" | "GMAIL_CREATE_EMAIL_DRAFT"
+    ) {
+        ("Save draft", crate::theme::ICON_SAVE)
+    } else {
+        ("Send email", crate::theme::ICON_PLANE)
+    };
+    crate::theme::primary_icon(key, title, glyph, t)
+}
+
+pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
+    let id = string(item, "approval_id");
+    let (orig_to, orig_subject, orig_body, header_label, cc_label) = email_origin(item);
+    let (k_to, k_sub, k_body) = (
+        format!("draft-{id}-to"),
+        format!("draft-{id}-subject"),
+        format!("draft-{id}-body"),
+    );
+    let rev_open_key = format!("revise-open-{id}");
+    let rev_input_key = format!("revise-{id}");
+    let rev_open = s.flags.contains(&rev_open_key);
+    let cur_to = s
+        .fields
+        .get(&k_to)
+        .map_or(orig_to.as_str(), |e| e.text.as_str());
+    let cur_sub = s
+        .fields
+        .get(&k_sub)
+        .map_or(orig_subject.as_str(), |e| e.text.as_str());
+    let cur_body = s
+        .fields
+        .get(&k_body)
+        .map_or(orig_body.as_str(), |e| e.text.as_str());
+    let edited = cur_to != orig_to || cur_sub != orig_subject || cur_body != orig_body;
+
+    let mut to_line = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(label("To", META, t.secondary).w(56.0).shrink_by(0.0))
+        .child(
+            row().grow(1.0).min_w(0.0).items_center().child(
+                row()
+                    .min_w(0.0)
+                    .px(9.0)
+                    .py(2.0)
+                    .radius(t.radius.pill)
+                    .fill(t.well)
+                    .child(inline_draft_field(
+                        s,
+                        k_to.clone(),
+                        &orig_to,
+                        "recipient@example.com",
+                        META,
+                        t,
+                        true,
+                    )),
+            ),
+        );
+    let copy_key = format!("copies-{id}");
+    let show_copies = full_preview(item) || s.flags.contains(&copy_key);
+    if !full_preview(item)
+        && let Some(cc) = cc_label
+    {
+        to_line = to_line.child(crate::theme::inline(&cc, t).on_press(
+            move |st: &mut State, tx: &mut Tx| {
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::ToggleFlag {
+                        key: copy_key.clone(),
+                    },
+                )
+            },
+        ));
+    }
+
+    let mut recipients = col().w_full().gap(6.0).child(to_line);
+    if show_copies {
+        for (name, key) in [("Cc", "cc"), ("Bcc", "bcc")] {
+            let value = addresses(&item["args"][key]);
+            if !value.is_empty() {
+                recipients = recipients.child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(label(name, META, t.secondary).w(56.0))
+                        .child(
+                            label(value, META, t.ink)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        ),
+                );
+            }
+        }
+    }
+    let envelope = col()
+        .w_full()
+        .gap(4.0)
+        .pb(8.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
+        .child(recipients)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(label("Subject", META, t.secondary).w(56.0).shrink_by(0.0))
+                .child(
+                    inline_draft_field(
+                        s,
+                        k_sub.clone(),
+                        &orig_subject,
+                        "Subject",
+                        ROW_TITLE,
+                        t,
+                        true,
+                    )
+                    .grow(1.0),
+                ),
+        );
+
+    let mut body_col = col()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(9.0)
+        .child(envelope)
+        .child(inline_draft_field(
+            s,
+            k_body.clone(),
+            &orig_body,
+            "Write your message…",
+            EMAIL_BODY,
+            t,
+            false,
+        ));
+
+    if !edited {
+        body_col = review_details(body_col, item, t);
+    }
+    if rev_open {
+        let rev_txt = s.field(&rev_input_key).to_owned();
+        let (s_rev, id_rev, r_key, r_open) = (
+            s.session.clone(),
+            id.to_owned(),
+            rev_input_key.clone(),
+            rev_open_key.clone(),
+        );
+        body_col = body_col.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    input(s, rev_input_key.clone(), "Comment on this draft…", t)
+                        .grow(1.0)
+                        .single_line(),
+                )
+                .child(
+                    button("Send note", t, !rev_txt.is_empty())
+                        .key(format!("email-note-{id}"))
+                        .disabled(edited || s.busy || rev_txt.is_empty())
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::ReviseAction {
+                                    session: s_rev.clone(),
+                                    approval_id: id_rev.clone(),
+                                    text: rev_txt.clone(),
+                                    clear_keys: vec![r_key.clone(), r_open.clone()],
+                                },
+                            );
+                        }),
+                ),
+        );
+    }
+
+    let (session_deny, id_deny) = (s.session.clone(), id.to_owned());
+    let id_snooze = id.to_owned();
+    let ro = rev_open_key;
+
+    let footer = if edited {
+        let mut revise_text = format!(
+            "Revise this email and show it for review. Do not send it.\nTo: {cur_to}\nSubject: {cur_sub}\n\n{cur_body}"
+        );
+        let note = s.field(&rev_input_key);
+        if !note.is_empty() {
+            revise_text.push_str(&format!("\n\nNote: {note}"));
+        }
+        let (session_rev, id_rev) = (s.session.clone(), id.to_owned());
+        let (rt, rs, rb) = (k_to, k_sub, k_body);
+        row()
+            .w_full()
+            .pt(2.0)
+            .gap(6.0)
+            .items_center()
+            .child(
+                button("Review edits", t, true)
+                    .key(format!("email-revise-{id}"))
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ReviseAction {
+                                session: session_rev.clone(),
+                                approval_id: id_rev.clone(),
+                                text: revise_text.clone(),
+                                clear_keys: vec![],
+                            },
+                        );
+                    }),
+            )
+            .child(
+                button("Reset", t, false)
+                    .key(format!("email-reset-{id}"))
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::ResetDraft {
+                                keys: vec![rt.clone(), rs.clone(), rb.clone()],
+                            },
+                        );
+                    }),
+            )
+            .child(
+                ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::DeclineAction {
+                                session: session_deny.clone(),
+                                approval_id: id_deny.clone(),
+                            },
+                        );
+                    }),
+            )
+    } else {
+        let (session_send, reviewed) = (s.session.clone(), item.clone());
+        let menu_key = format!("email-options-{id}");
+        let expanded = s.flags.contains(&menu_key);
+        let chat = s.page == Page::Chat;
+        let mut controls = row().w_full().pt(2.0).gap(4.0).items_center().child(
+            mail_action(item, format!("email-send-{id}"), t)
+                .mr(4.0)
+                .disabled(!can_approve(s, item))
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    approve_reviewed(st, tx, &session_send, &reviewed, false);
+                }),
+        );
+        if chat {
+            let key = k_body.clone();
+            controls = controls
+                .child(
+                    ghost_icon(
+                        format!("email-edit-{id}"),
+                        "Edit draft",
+                        crate::theme::ICON_EDIT,
+                        t,
+                    )
+                    .on_press(move |_: &mut State, tx: &mut Tx| tx.focus(key.clone(), false)),
+                )
+                .child(
+                    ghost_icon(
+                        format!("email-more-{id}"),
+                        "More actions",
+                        crate::theme::ICON_MORE,
+                        t,
+                    )
+                    .expanded(expanded)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            ComponentAction::ToggleFlag {
+                                key: menu_key.clone(),
+                            },
+                        )
+                    }),
+                );
+        }
+        if !chat || expanded || rev_open {
+            let input_key = rev_input_key.clone();
+            controls = controls
+                .child(
+                    ghost_icon(format!("email-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            toggle_note(st, tx, &ro, &input_key);
+                        },
+                    ),
+                )
+                .child(
+                    ghost_icon(format!("email-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
+                        move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::SnoozeItem {
+                                    item_id: format!("approval:{id_snooze}"),
+                                },
+                            );
+                        },
+                    ),
+                )
+                .child(
+                    ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
+                        .disabled(s.busy)
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::DeclineAction {
+                                    session: session_deny.clone(),
+                                    approval_id: id_deny.clone(),
+                                },
+                            );
+                        }),
+                );
+        }
+        controls
+    };
+    body_col = body_col.child(footer);
+
+    let original_key = format!("original-{id}");
+    let expanded = s.flags.contains(&original_key);
+    let mut header = row()
+        .w_full()
+        .px(16.0)
+        .py(7.0)
+        .items_center()
+        .gap(8.0)
+        .fill(t.tint_header)
+        .child(icon(ICON_MAIL, t.rose))
+        .child(
+            label(header_label, LABEL, t.secondary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_fade(),
+        );
+    let messages = items(&item["preview"]["messages"]);
+    if !messages.is_empty() {
+        header = header.child(
+            crate::theme::inline(
+                if expanded {
+                    "Hide original"
+                } else {
+                    "Original"
+                },
+                t,
+            )
+            .key(format!("email-original-{id}"))
+            .a11y_selected(expanded)
+            .child(icon(CHEVRON, t.secondary).size(13.0, 13.0))
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::ToggleFlag {
+                        key: original_key.clone(),
+                    },
+                )
+            }),
+        );
+    }
+    let mut panel = card(t)
+        .key(format!("approval-{id}"))
+        .w_full()
+        .clip_rounded(t.radius.card)
+        .child(header);
+    if expanded {
+        panel = panel.child(
+            col()
+                .key(format!("thread-{id}"))
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(10.0)
+                .children(messages.iter().map(|msg| {
+                    let sender = string(msg, "sender");
+                    let text = msg["body_text"]
+                        .as_str()
+                        .or_else(|| msg["body"].as_str())
+                        .unwrap_or("Message unavailable");
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(label(sender, LABEL, t.secondary).w_full().wrap_anywhere())
+                        .child(
+                            label(text, crate::theme::BODY, t.prose)
+                                .w_full()
+                                .wrap_anywhere()
+                                .selectable(true),
+                        )
+                        .child(hairline(t))
+                })),
+        );
+    }
+    panel.child(body_col)
+}
+
+fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
+    let id = string(item, "approval_id");
+    let tool = string(item, "tool");
+    let heading = item["title"]
+        .as_str()
+        .and_then(source_name)
+        .filter(|_| reviewable(item) || matches!(tool, "move_event" | "update_linear_issue"))
+        .map_or_else(
+            || {
+                if reviewable(item) {
+                    clean_tool_title(tool)
+                } else {
+                    "Review request".into()
+                }
+            },
+            str::to_owned,
+        );
+    let require_preview = full_preview(item);
+    let grantable = item["grantable"] == true;
+    let rem_key = format!("remember-{id}");
+    let rev_open_key = format!("revise-open-{id}");
+    let rev_input_key = format!("revise-{id}");
+    let remember = grantable && s.flags.contains(&rem_key);
+    let rev_open = s.flags.contains(&rev_open_key);
+
+    let mut body = col().w_full().px(20.0).py(16.0).gap(12.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(icon(
+                ICON_CHECK_CIRCLE,
+                if require_preview { t.warn } else { t.secondary },
+            ))
+            .child(
+                label(&heading, CARD_HEAD, t.ink)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            ),
+    );
+
+    if let Some(ref_str) = item["reference"]
+        .as_str()
+        .and_then(source_name)
+        .filter(|_| reviewable(item) || matches!(tool, "move_event" | "update_linear_issue"))
+    {
+        body = body.child(label(ref_str, META, t.secondary).wrap_anywhere());
+    }
+
+    let mut has_diff = false;
+    let preview_rows = items(&item["preview"]["rows"]);
+    if require_preview {
+        body = body.child(hairline(t));
+    } else if matches!(tool, "move_event" | "update_linear_issue") && !preview_rows.is_empty() {
+        let mut grid = col().w_full().gap(9.0);
+        for entry in preview_rows {
+            let (Some(lbl), Some(before), Some(after)) = (
+                source_name(string(entry, "label")),
+                source_name(string(entry, "before")),
+                source_name(string(entry, "after")),
+            ) else {
+                continue;
+            };
+            has_diff = true;
+            let after_col = if is_positive_status(after) {
+                t.good
+            } else {
+                t.ink
+            };
+            grid = grid.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .child(
+                        label(lbl, META, t.secondary)
+                            .w(84.0)
+                            .shrink_by(0.0)
+                            .truncate_fade(),
+                    )
+                    .child(if before.len() + after.len() > 28 {
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                label(format!("{before} →"), LABEL, t.secondary)
+                                    .w_full()
+                                    .wrap_anywhere(),
+                            )
+                            .child(label(after, LABEL, after_col).w_full().wrap_anywhere())
+                    } else {
+                        row()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(label(before, LABEL, t.secondary).shrink_by(0.0))
+                            .child(label("→", META, t.muted).shrink_by(0.0))
+                            .child(
+                                label(after, LABEL, after_col)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            )
+                    }),
+            );
+        }
+        body = body.child(grid);
+    }
+
+    if !require_preview && let Some(fields) = exact_fields(item) {
+        body = body.child(exact_review(id, fields, t));
+    }
+    body = review_details(body, item, t);
+
+    if rev_open {
+        let rev_txt = s.field(&rev_input_key).to_owned();
+        let (s_rev, id_rev, r_key, r_open) = (
+            s.session.clone(),
+            id.to_owned(),
+            rev_input_key.clone(),
+            rev_open_key.clone(),
+        );
+        let mut drawer = col().w_full().gap(10.0).pt(4.0).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    input(
+                        s,
+                        rev_input_key.clone(),
+                        "Comment or tell Bud what to adjust…",
+                        t,
+                    )
+                    .grow(1.0)
+                    .single_line(),
+                )
+                .child(
+                    button("Send note", t, !rev_txt.is_empty())
+                        .disabled(s.busy || rev_txt.is_empty())
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            dispatch(
+                                st,
+                                tx,
+                                ComponentAction::ReviseAction {
+                                    session: s_rev.clone(),
+                                    approval_id: id_rev.clone(),
+                                    text: rev_txt.clone(),
+                                    clear_keys: vec![r_key.clone(), r_open.clone()],
+                                },
+                            );
+                        }),
+                ),
+        );
+        if grantable {
+            let rk = rem_key.clone();
+            drawer = drawer.child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        label(format!("Always allow {heading}"), META, t.secondary)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        toggle("Always allow", remember, t)
+                            .key(format!("always-allow-{id}"))
+                            .disabled(!reviewable(item))
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                dispatch(st, tx, ComponentAction::ToggleFlag { key: rk.clone() });
+                            }),
+                    ),
+            );
+        }
+        body = body.child(drawer);
+    }
+
+    let (s_deny, id_deny) = (s.session.clone(), id.to_owned());
+    let id_snooze = id.to_owned();
+    let (s_ok, reviewed) = (s.session.clone(), item.clone());
+    let ro = rev_open_key;
+    let enabled = can_approve(s, item);
+    let primary_lbl = if remember {
+        "Always allow"
+    } else if has_diff {
+        "Apply changes"
+    } else {
+        "Approve"
+    };
+    body = body.child(
+        row()
+            .w_full()
+            .pt(2.0)
+            .gap(4.0)
+            .items_center()
+            .child(
+                button(primary_lbl, t, enabled)
+                    .key(format!("approval-ok-{id}"))
+                    .mr(4.0)
+                    .opacity(if enabled { 1.0 } else { 0.55 })
+                    .disabled(!enabled)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        approve_reviewed(st, tx, &s_ok, &reviewed, remember);
+                    }),
+            )
+            .child(
+                ghost_icon(format!("approval-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        toggle_note(st, tx, &ro, &rev_input_key);
+                    },
+                ),
+            )
+            .child(
+                ghost_icon(format!("approval-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: format!("approval:{id_snooze}"),
+                            },
+                        );
+                    },
+                ),
+            )
+            .child(
+                ghost_icon(format!("approval-deny-{id}"), "Decline", ICON_CLOSE, t)
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::DeclineAction {
+                                session: s_deny.clone(),
+                                approval_id: id_deny.clone(),
+                            },
+                        );
+                    }),
+            ),
+    );
+    card(t)
+        .key(format!("approval-{id}"))
+        .w_full()
+        .clip_rounded(t.radius.card)
+        .max_w(if has_diff { 520.0 } else { 432.0 })
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Page;
+    use rune::Env;
+    use serde_json::json;
+
+    #[test]
+    fn outgoing_html_and_exact_request_take_precedence_over_preview() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        let html = r#"<a href="https://example.org/document">Document</a>"#;
+        let item = json!({
+            "approval_id":"html1", "tool":"GMAIL_SEND_EMAIL",
+            "args":{"recipient_email":"review@example.org","subject":"Document","body":html,"is_html":true},
+            "preview":{"proposed_body_text":"Document"},
+            "review":{"require_full_preview":true,"details":"Verified destination","reason":"Review the message."}
+        });
+        assert_eq!(email_origin(&item).2, html);
+        s.snapshot.pending_approvals = vec![item.clone()];
+        assert!(can_approve(&s, &item));
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((900.0, 900.0), Env::default());
+        rt.frame(0.0);
+        for key in [
+            "full-preview-html1",
+            "review-details-html1",
+            "review-reason-html1",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn missing_changed_or_edited_mail_cannot_be_approved() {
+        let mut s = State::default();
+        let mut item = json!({
+            "approval_id":"a", "tool":"send_email", "require_full_preview":true,
+            "args":{"to":["review@example.org"]}, "preview":{"proposed_body_text":"Display only"}
+        });
+        s.snapshot.pending_approvals = vec![item.clone()];
+        assert!(!can_approve(&s, &item));
+        item["args"]["body"] = json!("Exact body");
+        assert!(!can_approve(&s, &item));
+        s.snapshot.pending_approvals = vec![item.clone()];
+        assert!(can_approve(&s, &item));
+        for field in ["draft-a-to", "draft-a-subject", "draft-a-body", "revise-a"] {
+            s.fields.insert(field.to_owned(), TextEdit::new("Changed"));
+            assert!(!can_approve(&s, &item), "{field}");
+            s.fields.remove(field);
+        }
+        s.snapshot.pending_approvals.clear();
+        assert!(!can_approve(&s, &item));
+    }
+
+    #[test]
+    fn full_preview_is_not_replaced_by_a_summary_or_a_diff() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        s.snapshot.pending_approvals = vec![json!({
+            "approval_id":"post1", "tool":"SLACK_SEND_MESSAGE", "require_full_preview":true,
+            "args":{"channel":"general","text":"Entire message"},
+            "preview":{"rows":[{"label":"Summary","before":"A","after":"B"}]},
+            "review":{"details":"Workspace: Example"}
+        })];
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((900.0, 680.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("full-preview-post1").is_some());
+        assert!(rt.find("review-details-post1").is_some());
+        assert!(rt.find("approval-ok-post1").is_some());
+    }
+
+    #[test]
+    fn opaque_execution_request_cannot_be_approved() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        let item = json!({"approval_id":"opaque","tool":"run_shell","require_full_preview":true,
+            "title":"Run token_opaque", "args":{"command":"printf token_opaque","argv":["--token_opaque"]},
+            "review":{"details":"token_opaque"}});
+        s.snapshot.pending_approvals = vec![item.clone()];
+        assert!(!can_approve(&s, &item));
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((900.0, 680.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("review-missing-opaque").is_some());
+        assert!(rt.find("approval-deny-opaque").is_some());
+        assert!(rt.find("full-preview-opaque").is_none());
+        assert!(!rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|text| text.contains("token_opaque"))
+        }));
+    }
+
+    #[test]
+    fn email_draft_edit_switches_primary_action_and_reset_restores_send() {
+        let mut state = State::default();
+        crate::home::preview(&mut state);
+        state.page = Page::Chat;
+        state.snapshot.pending_approvals = vec![json!({
+            "approval_id": "mail1",
+            "tool": "send_email",
+            "args": {"to":["priya@northwind.com"], "body":"Hi Priya, Friday works."},
+            "preview": {
+                "kind": "email",
+                "source": "gmail",
+                "subject": "Northwind check-in",
+                "messages": [{"to": ["priya@northwind.com"]}],
+                "proposed_body_text": "Hi Priya, Friday works."
+            }
+        })];
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((900.0, 680.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail1").is_some());
+        assert!(rt.find("email-revise-mail1").is_none());
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Send email"))
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.help.as_deref() == Some("Send email"))
+        );
+
+        rt.click("draft-mail1-subject");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("!".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("email-revise-mail1").is_some());
+        assert!(rt.find("email-reset-mail1").is_some());
+        assert!(rt.find("email-send-mail1").is_none());
+
+        rt.click("email-reset-mail1");
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail1").is_some());
+        assert!(rt.find("email-revise-mail1").is_none());
+
+        rt.state.snapshot.pending_approvals[0]["tool"] = json!("GMAIL_CREATE_EMAIL_DRAFT");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Save draft") && !node.is_disabled() })
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|element| element.help.as_deref() == Some("Save draft"))
+        );
+    }
+
+    #[test]
+    fn home_linear_diff_cannot_enable_approval_without_exact_details() {
+        let mut state = State::default();
+        crate::home::preview(&mut state);
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((1440.0, 1024.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("review-missing-launch-decisions").is_some());
+        let tree = rt.accessibility_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Apply changes") && node.is_disabled() })
+        );
+        rt.click("approval-ok-launch-decisions");
+        assert!(!rt.state.busy);
+    }
+
+    #[test]
+    fn approval_path_requires_viewed_session_and_pending_id() {
+        use crate::actions::approval_path;
+        let mut state = State::default();
+        crate::home::preview(&mut state);
+        state.snapshot.pending_approvals =
+            vec![json!({"approval_id": "ok_1", "tool": "run_shell", "args": {}})];
+        assert_eq!(
+            approval_path(&state, "preview", "ok_1", "").as_deref(),
+            Some("sessions/preview/approvals/ok_1")
+        );
+        assert!(approval_path(&state, "other", "ok_1", "").is_none());
+        assert!(approval_path(&state, "preview", "../bad", "").is_none());
+        assert!(approval_path(&state, "preview", "missing", "").is_none());
+    }
+
+    #[test]
+    fn comment_icon_toggles_revise_drawer_and_always_allow() {
+        let mut state = State::default();
+        crate::home::preview(&mut state);
+        state.page = Page::Chat;
+        state.snapshot.pending_approvals = vec![json!({
+            "approval_id": "linear1",
+            "tool": "update_linear_issue",
+            "grantable": true,
+            "args": {
+                "owner": {"before": "Unassigned", "after": "Dana Kim"}
+            }
+        })];
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((900.0, 680.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("always-allow-linear1").is_none());
+
+        rt.click("approval-comment-linear1");
+        rt.frame(0.0);
+        assert!(rt.find("always-allow-linear1").is_some());
+        assert!(rt.find("revise-linear1").is_some());
+
+        rt.click("approval-comment-linear1");
+        rt.frame(0.0);
+        assert!(rt.find("always-allow-linear1").is_none());
+    }
+}

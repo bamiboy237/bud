@@ -1,168 +1,937 @@
 use chrono::{DateTime, Local};
-use rune::{El, TextEdit, col, row};
-use serde_json::json;
+use rune::tok::TextStyle;
+use rune::{El, Span, Tx, col, row};
+use serde_json::{Value, json};
 
 use crate::{
-    chat,
+    actions::{ComponentAction, dispatch},
+    cards, components,
     state::{Page, State, items, string},
     theme::{
-        BODY, HERO, LABEL, META, ROW_TITLE, Theme, button, card, content, dot, hairline, icon,
-        label,
+        BODY, CARD_HEAD, CHECK, HERO, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_COMMENT,
+        ICON_MAIL, ICON_VIDEO, LABEL, META, ROW_TITLE, TABULAR, Theme, action, button, card,
+        ghost_icon, icon, label,
     },
 };
 
-const CALENDAR: &str = "M4 5h12v11H4z M4 8h12 M7 3v4 M13 3v4";
-const ARROW: &str = "M4 10h12 M11 5l5 5-5 5";
+const MONTH: TextStyle = TextStyle::new(10.0, 600.0).tracking(0.6).lh(12.0);
+const DAY: TextStyle = TextStyle::new(19.0, 500.0).lh(22.0).features("tnum");
 
-pub fn view(s: &State, t: Theme) -> El {
-    let home = s.doc("home");
-    let greeting = home["greeting"].as_str().unwrap_or("Welcome to Bud.");
-    let next = &home["next_event"];
-    let mut body = content(592.0).pt(62.0).gap(16.0);
-    let date = home["now_iso"]
-        .as_str()
-        .and_then(|iso| DateTime::parse_from_rfc3339(iso).ok())
-        .map_or_else(
-            || Local::now().format("%A, %B %-d").to_string(),
-            |time| time.format("%A, %B %-d").to_string(),
-        );
-    body = body.child(
-        col()
-            .gap(6.0)
-            .pb(7.0)
-            .child(label(date, META, t.muted))
-            .child(label(greeting, HERO, t.ink).w_full().wrap()),
-    );
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueKind {
+    Mail,
+    Calendar,
+    Decision,
+    Routine,
+    Surface,
+    Setup,
+}
 
-    let mut schedule =
-        card(t)
-            .padding(14.0)
-            .gap(10.0)
-            .child(label("Next on your calendar", LABEL, t.secondary));
-    if next.is_null() {
-        schedule = schedule.child(label("Nothing else scheduled today.", BODY, t.prose));
-    } else {
-        let time = DateTime::parse_from_rfc3339(string(next, "start_iso"))
-            .ok()
-            .map(|time| time.with_timezone(&Local).format("%-I:%M %p").to_string());
-        let mut detail = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(label(string(next, "title"), ROW_TITLE, t.row_ink).wrap());
-        let location = string(next, "location");
-        if !location.is_empty() {
-            detail = detail.child(label(location, META, t.muted).wrap());
+struct QueueItem<'a> {
+    data: &'a Value,
+    id: String,
+    card_key: String,
+    kind: QueueKind,
+    text: String,
+}
+
+fn is_email_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "GMAIL_SEND_EMAIL"
+            | "gmail_send_email"
+            | "send_email"
+            | "GMAIL_REPLY_TO_THREAD"
+            | "GMAIL_CREATE_EMAIL_DRAFT"
+            | "draft_reply"
+    )
+}
+
+fn greeting_el(greeting: &str, t: Theme) -> El {
+    let trimmed = greeting.trim();
+    if let Some((prefix, name)) = trimmed.rsplit_once(' ')
+        && !prefix.is_empty()
+        && !name.is_empty()
+    {
+        let start = prefix.len() + 1;
+        return label(trimmed, HERO, t.ink)
+            .w_full()
+            .wrap_anywhere()
+            .spans(vec![Span::new(start, trimmed.len()).color(t.secondary)]);
+    }
+    label(trimmed, HERO, t.ink).w_full().wrap_anywhere()
+}
+
+fn queue_icon(kind: QueueKind, t: Theme) -> El {
+    match kind {
+        QueueKind::Mail => icon(ICON_MAIL, t.rose),
+        QueueKind::Calendar => icon(ICON_CALENDAR, t.good),
+        QueueKind::Decision | QueueKind::Surface | QueueKind::Setup => {
+            icon(ICON_CHECK_CIRCLE, t.secondary)
         }
-        schedule = schedule.child(
-            row()
+        QueueKind::Routine => icon(ICON_CLOCK, t.secondary),
+    }
+}
+
+fn event_key(event: &Value) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    let id = field(event, "event_id")
+        .or_else(|| field(event, "id"))
+        .unwrap_or_else(|| string(event, "title"));
+    (id, string(event, "start_iso")).hash(&mut hash);
+    format!("event:{:016x}", hash.finish())
+}
+
+pub fn snooze_menu(t: Theme) -> El {
+    let mut menu = crate::theme::floating(t)
+        .w(280.0)
+        .padding(16.0)
+        .gap(8.0)
+        .role("dialog")
+        .label("Snooze")
+        .modal(true, |s: &mut State| s.snooze_target = None)
+        .child(label("Snooze", CARD_HEAD, t.ink));
+    for (title, seconds) in [
+        ("15 minutes", 900),
+        ("1 hour", 3600),
+        ("1 day", 86400),
+        ("Until restored", 0),
+    ] {
+        menu = menu.child(
+            button(title, t, false)
                 .w_full()
-                .items_center()
-                .gap(11.0)
-                .child(icon(CALENDAR, t.rail_icon))
-                .child(detail)
-                .child(label(time.unwrap_or_default(), META, t.muted)),
+                .on_press(move |s: &mut State| {
+                    if let Some(key) = s.snooze_target.take() {
+                        if seconds > 0 {
+                            s.snooze_until
+                                .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
+                        }
+                        s.snoozed.insert(key);
+                        s.save_ui_state();
+                    }
+                }),
         );
     }
-    body = body.child(schedule);
+    col()
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .center()
+        .fill(rune::Color::BLACK.alpha(0.28))
+        .child(
+            menu.child(button("Cancel", t, false).on_press(|s: &mut State| s.snooze_target = None)),
+        )
+}
+pub fn surface_key(session: &str, surface: &Value) -> String {
+    format!(
+        "surface:{}:{}:{}",
+        field(surface, "session_id").unwrap_or(session),
+        string(surface, "surface_id"),
+        surface["revision"].as_u64().unwrap_or(1)
+    )
+}
 
-    let mut attention = card(t)
-        .clip_rounded(10.0)
-        .child(label("Needs you", LABEL, t.secondary).px(14.0).pt(14.0));
+fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
     let needs = items(&home["needs_you"]);
-    if needs.is_empty() {
-        attention = attention.child(
-            label("You’re all caught up.", BODY, t.prose)
-                .px(14.0)
-                .pt(10.0)
-                .pb(14.0),
+    let mut queue = Vec::new();
+
+    for approval in &s.snapshot.pending_approvals {
+        let aid = string(approval, "approval_id");
+        if aid.is_empty() {
+            continue;
+        }
+        let id = format!("approval:{aid}");
+        let kind = if is_email_tool(string(approval, "tool")) {
+            QueueKind::Mail
+        } else {
+            QueueKind::Decision
+        };
+        let fallback = approval["preview"]["subject"]
+            .as_str()
+            .or_else(|| approval["title"].as_str())
+            .and_then(crate::cards::source_name)
+            .unwrap_or("Action ready for review");
+        let text = field(approval, "queue_label")
+            .or_else(|| {
+                needs
+                    .iter()
+                    .find(|n| string(n, "id") == id)
+                    .and_then(|n| field(n, "queue_label").or_else(|| field(n, "title")))
+            })
+            .and_then(crate::cards::source_name)
+            .unwrap_or(fallback)
+            .to_owned();
+        queue.push(QueueItem {
+            data: approval,
+            id,
+            card_key: format!("approval-{aid}"),
+            kind,
+            text,
+        });
+    }
+
+    if let Some(event) = home.get("next_event").filter(|v| v.is_object()) {
+        let title = field(event, "title").unwrap_or("Upcoming meeting");
+        let text = field(event, "queue_label").map_or_else(
+            || {
+                DateTime::parse_from_rfc3339(string(event, "start_iso"))
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Local))
+                    .map_or_else(
+                        || title.to_owned(),
+                        |dt| format!("{title} starts at {}", dt.format("%-I:%M %p")),
+                    )
+            },
+            str::to_owned,
         );
+        queue.push(QueueItem {
+            data: event,
+            id: event_key(event),
+            card_key: "home-event".to_owned(),
+            kind: QueueKind::Calendar,
+            text,
+        });
+    }
+
+    for item in &s.snapshot.pending_setup {
+        let id = format!("setup:{}", string(item, "capability"));
+        queue.push(QueueItem {
+            data: item,
+            card_key: format!("review-{id}"),
+            id,
+            kind: QueueKind::Setup,
+            text: field(item, "label").unwrap_or("Finish setup").to_owned(),
+        });
+    }
+    for item in items(&s.doc("routines")["routines"]).iter().chain(needs) {
+        if !needs.contains(item) && !crate::routines::needs_review(item) {
+            continue;
+        }
+        let id = field(item, "id")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("routine:{}", string(item, "routine_id")));
+        if !id.starts_with("routine:") || queue.iter().any(|q| q.id == id) {
+            continue;
+        }
+        queue.push(QueueItem {
+            data: item,
+            card_key: format!("review-{id}"),
+            id,
+            kind: QueueKind::Routine,
+            text: field(item, "title").unwrap_or("Review routine").to_owned(),
+        });
+    }
+    for (session, surface) in items(&home["surfaces"])
+        .iter()
+        .filter(|surface| {
+            s.session != s.primary_session
+                || !s
+                    .snapshot
+                    .surfaces
+                    .iter()
+                    .any(|active| active["surface_id"] == surface["surface_id"])
+        })
+        .map(|surface| (&s.primary_session, surface))
+        .chain(
+            s.snapshot
+                .surfaces
+                .iter()
+                .map(|surface| (&s.session, surface)),
+        )
+    {
+        let sid = string(surface, "surface_id");
+        if sid.is_empty() || !matches!(string(surface, "surface"), "home" | "both") {
+            continue;
+        }
+        let id = surface_key(session, surface);
+        let next = QueueItem {
+            data: surface,
+            card_key: format!("review-{id}"),
+            id,
+            kind: QueueKind::Surface,
+            text: field(surface, "title")
+                .unwrap_or("Work in progress")
+                .to_owned(),
+        };
+        if let Some(previous) = queue.iter_mut().find(|q| q.id == next.id) {
+            if previous.data["seq"].as_u64() <= surface["seq"].as_u64() {
+                *previous = next;
+            }
+        } else {
+            queue.push(next);
+        }
+    }
+    queue.sort_by_key(|item| match item.kind {
+        QueueKind::Mail => 0,
+        QueueKind::Calendar => 1,
+        _ => 2,
+    });
+    queue
+}
+
+pub fn view(s: &State, t: Theme, compact: bool) -> El {
+    let home = s.doc("home");
+    let salutation = match chrono::Timelike::hour(&Local::now()) {
+        5..12 => "Good morning",
+        12..18 => "Good afternoon",
+        _ => "Good evening",
+    };
+    let owner = string(s.doc("settings"), "owner_name")
+        .split_whitespace()
+        .next();
+    let greeting = field(home, "greeting")
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            owner.map_or_else(
+                || salutation.to_owned(),
+                |name| format!("{salutation}, {name}"),
+            )
+        });
+    let queue = collect_queue(s, home);
+    let active_queue: Vec<&QueueItem<'_>> = queue
+        .iter()
+        .filter(|q| !s.snoozed.contains(&q.id) && !s.dismissed.contains(&q.id))
+        .collect();
+    let snoozed_queue: Vec<&QueueItem<'_>> = queue
+        .iter()
+        .filter(|q| s.snoozed.contains(&q.id) && !s.dismissed.contains(&q.id))
+        .collect();
+
+    let selected_id = s
+        .home_selected
+        .as_deref()
+        .filter(|sel| {
+            active_queue
+                .iter()
+                .any(|q| q.id == *sel && q.kind != QueueKind::Routine)
+        })
+        .or_else(|| {
+            active_queue
+                .iter()
+                .find(|q| q.kind != QueueKind::Routine)
+                .map(|q| q.id.as_str())
+        });
+
+    let mut left_col = col()
+        .key("home-left")
+        .min_w(0.0)
+        .gap(26.0)
+        .child(greeting_el(&greeting, t));
+
+    if active_queue.is_empty() {
+        left_col = left_col.child(label(
+            if home.is_null() {
+                "Loading…"
+            } else {
+                "Nothing to review."
+            },
+            BODY,
+            t.secondary,
+        ));
     } else {
-        for (index, item) in needs.iter().enumerate() {
-            if index > 0 {
-                attention = attention.child(col().px(14.0).child(hairline(t)));
-            }
-            let title = string(item, "title");
-            let mut detail = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(label(title, ROW_TITLE, t.row_ink).wrap());
-            let subtitle = string(item, "subtitle");
-            if !subtitle.is_empty() {
-                detail = detail.child(label(subtitle, META, t.muted).wrap());
-            }
-            attention = attention.child(
-                row()
-                    .key(string(item, "id"))
+        let mut list = col().key("home-queue").w_full().gap(4.0);
+        for item in &active_queue {
+            let active = Some(item.id.as_str()) == selected_id;
+            let item_id = item.id.clone();
+            let target_key = item.card_key.clone();
+            let kind = item.kind;
+            list = list.child(
+                action(&item.text, t)
+                    .key(format!("queue-{}", item.id))
                     .w_full()
-                    .px(14.0)
-                    .pt(10.0)
-                    .pb(14.0)
-                    .gap(11.0)
-                    .items_center()
-                    .role("button")
-                    .label(title)
-                    .focusable(true)
-                    .focus_ring(1.0, -1.0, t.accent)
-                    .cursor(rune::Cursor::Pointer)
-                    .hover_fill(t.hover)
-                    .press_fill(t.strong_rule)
-                    .motion(rune::tok::motion::SNAPPY)
-                    .child(dot(t.accent, 6.0).mx(5.0))
-                    .child(detail)
-                    .child(icon(ARROW, t.secondary))
-                    .on_press(|s: &mut State| s.open_chat(Some(s.primary_session.clone()))),
+                    .min_h(38.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(12.0)
+                    .radius(8.0)
+                    .fill(if active {
+                        t.selected.alpha(0.75)
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(t.selected.alpha(if active { 0.75 } else { 0.45 }))
+                    .a11y_selected(active)
+                    .child(queue_icon(item.kind, t))
+                    .child(
+                        label(
+                            &item.text,
+                            if active { ROW_TITLE } else { BODY },
+                            if active { t.ink } else { t.secondary },
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                    )
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        if kind == QueueKind::Routine {
+                            crate::routines::open(st, item_id.trim_start_matches("routine:"));
+                            tx.focus("routine-back", true);
+                            return;
+                        }
+                        st.home_selected = Some(item_id.clone());
+                        st.save_ui_state();
+                        if !compact {
+                            tx.scroll_key_to(&target_key, 20.0);
+                        }
+                        tx.animated();
+                    }),
             );
         }
+        left_col = left_col.child(list);
     }
-    body = body.child(attention);
 
-    let suggestions = items(&home["suggested"]);
-    let mut layout = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_center()
-        .child(crate::scroll(body));
-    if !suggestions.is_empty() {
-        layout = layout.child(
-            content(592.0)
-                .pb(10.0)
-                .child(
+    if !snoozed_queue.is_empty() {
+        let count = snoozed_queue.len();
+        let mut later = col().w_full().gap(6.0).px(12.0).child(
+            action("Later", t)
+                .key("home-later-toggle")
+                .h(26.0)
+                .px(6.0)
+                .gap(7.0)
+                .radius(6.0)
+                .fill(rune::Color::TRANSPARENT)
+                .child(icon(ICON_CLOCK, t.secondary).size(14.0, 14.0))
+                .child(label(format!("Later · {count}"), LABEL, t.secondary))
+                .on_press(|st: &mut State, tx: &mut Tx| {
+                    st.show_snoozed = !st.show_snoozed;
+                    tx.animated();
+                }),
+        );
+        if s.show_snoozed {
+            for item in &snoozed_queue {
+                let item_id = item.id.clone();
+                later = later.child(
+                    row()
+                        .key(format!("snoozed-{}", item.id))
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(7.0)
+                        .fill(t.fill.alpha(0.55))
+                        .items_center()
+                        .child(
+                            label(&item.text, META, t.secondary)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate_fade(),
+                        )
+                        .child(
+                            button("Restore", t, false)
+                                .key(format!("restore-{}", item.id))
+                                .h(24.0)
+                                .px(9.0)
+                                .on_press(move |st: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        st,
+                                        tx,
+                                        ComponentAction::RestoreItem {
+                                            item_id: item_id.clone(),
+                                        },
+                                    );
+                                }),
+                        ),
+                );
+            }
+        }
+        left_col = left_col.child(later);
+    }
+    if let Some(last) = s.last_dismissed.clone() {
+        left_col = left_col.child(
+            row().px(12.0).child(
+                action("Undo mark done", t)
+                    .key("home-undo-dismiss")
+                    .h(26.0)
+                    .px(8.0)
+                    .radius(t.radius.sm)
+                    .fill(t.well)
+                    .child(label("Undo last completed", META, t.secondary))
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::UndoDismiss {
+                                item_id: last.clone(),
+                            },
+                        );
+                    }),
+            ),
+        );
+    }
+
+    let mut stack = col().key("home-right").min_w(0.0).max_w(520.0).gap(16.0);
+    let detail = compact
+        && s.home_selected
+            .as_deref()
+            .is_some_and(|id| Some(id) == selected_id);
+    if detail {
+        stack = stack.child(
+            button("Back to review", t, false)
+                .key("review-back")
+                .on_press(|s: &mut State| {
+                    s.home_selected = None;
+                    s.save_ui_state();
+                }),
+        );
+    }
+    for item in &active_queue {
+        if compact && (!detail || selected_id != Some(&item.id)) {
+            continue;
+        }
+        let panel = match item.kind {
+            QueueKind::Calendar => calendar_card(item.data, t),
+            QueueKind::Surface => {
+                let key = item.id.clone();
+                let restore = key.clone();
+                let panel = if key != surface_key(&s.session, item.data) {
+                    let session = s.primary_session.clone();
+                    let selected = key.clone();
+                    card(t)
+                        .padding(16.0)
+                        .gap(8.0)
+                        .child(label(&item.text, CARD_HEAD, t.ink).wrap_anywhere())
+                        .child(
+                            button("Review in Home", t, false)
+                                .disabled(s.busy || s.sending)
+                                .on_press(move |s: &mut State| {
+                                    s.open_session(Some(session.clone()), Some(selected.clone()))
+                                }),
+                        )
+                } else {
+                    components::render_surface(s, item.data, t)
+                };
+                col().w_full().gap(4.0).child(panel).child(
                     row()
                         .w_full()
-                        .gap(7.0)
-                        .flex_wrap()
-                        .children(suggestions.iter().map(|suggestion| {
-                            let prompt = string(suggestion, "prompt").to_owned();
-                            button(string(suggestion, "title"), t, false).on_press(
-                                move |s: &mut State, tx: &mut rune::Tx| {
-                                    s.draft = TextEdit::new(&prompt);
-                                    tx.focus("draft", false);
+                        .justify_end()
+                        .gap(4.0)
+                        .child(
+                            ghost_icon(format!("snooze-{key}"), "Snooze", ICON_CLOCK, t).on_press(
+                                move |s: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        ComponentAction::SnoozeItem {
+                                            item_id: key.clone(),
+                                        },
+                                    )
                                 },
-                            )
-                        })),
+                            ),
+                        )
+                        .child(
+                            ghost_icon(format!("done-{restore}"), "Mark done", CHECK, t).on_press(
+                                move |s: &mut State, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        ComponentAction::DismissItem {
+                                            item_id: restore.clone(),
+                                        },
+                                    )
+                                },
+                            ),
+                        ),
+                )
+            }
+            QueueKind::Setup => components::permission_card(s, item.data, t),
+            QueueKind::Routine => continue,
+            _ => cards::approval(s, item.data, t),
+        };
+        stack = stack.child(panel.key(item.card_key.clone()));
+    }
+    let pane = |body: El| {
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .scroll(rune::ScrollSpec::default())
+            .child(body.w_full().pt(32.0).pb(32.0))
+    };
+    let content = if compact || active_queue.is_empty() {
+        pane(if detail { stack } else { left_col })
+            .w_full()
+            .max_w(720.0)
+            .items_center()
+    } else {
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(48.0)
+            .child(pane(left_col).w(0.0).grow(5.0))
+            .child(pane(stack).w(0.0).grow(7.0).max_w(520.0))
+    };
+    col().w_full().grow(1.0).min_h(0.0).items_center().child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .max_w(1060.0)
+            .px(28.0)
+            .child(content),
+    )
+}
+
+fn calendar_card(event: &Value, t: Theme) -> El {
+    let snooze = event_key(event);
+    let dismiss = snooze.clone();
+    let start = DateTime::parse_from_rfc3339(string(event, "start_iso"))
+        .ok()
+        .map(|dt| dt.with_timezone(&Local));
+    let mut stamp = col()
+        .size(48.0, 48.0)
+        .shrink_by(0.0)
+        .center()
+        .radius(10.0)
+        .fill(t.well);
+    if let Some(dt) = start {
+        stamp = stamp
+            .child(label(
+                dt.format("%b").to_string().to_uppercase(),
+                MONTH,
+                t.rose,
+            ))
+            .child(label(dt.format("%-d").to_string(), DAY, t.ink));
+    } else {
+        stamp = stamp.child(icon(ICON_CALENDAR, t.rose));
+    }
+    let title = field(event, "title").unwrap_or("Untitled event");
+    let when = field(event, "when_label").map_or_else(
+        || {
+            start.map_or_else(String::new, |dt| {
+                dt.format("%a, %b %-d · %-I:%M %p").to_string()
+            })
+        },
+        str::to_owned,
+    );
+
+    let mut meta = row().w_full().gap(12.0).flex_wrap().items_center();
+    if !when.is_empty() {
+        meta = meta.child(label(when, TABULAR, t.secondary));
+    }
+    if let Some(location) = field(event, "location") {
+        meta = meta.child(
+            row()
+                .gap(5.0)
+                .items_center()
+                .child(icon(ICON_VIDEO, t.secondary))
+                .child(
+                    label(location, META, t.secondary)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
                 ),
         );
     }
-    layout.child(chat::composer(s, t))
+
+    let mut out = card(t)
+        .key("home-event")
+        .w_full()
+        .px(20.0)
+        .py(16.0)
+        .gap(12.0)
+        .child(
+            row().w_full().items_start().gap(14.0).child(stamp).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(
+                        label(title, CARD_HEAD, t.ink)
+                            .w_full()
+                            .wrap_anywhere()
+                            .max_lines(2),
+                    )
+                    .child(meta),
+            ),
+        );
+
+    if let Some(summary) = field(event, "summary") {
+        out = out.child(label(summary, BODY, t.ink).w_full().wrap_anywhere());
+    }
+
+    let prep_prompt = format!("Prepare a brief for {title}.");
+    let comment_prompt = format!("About {title}: ");
+    out.child(
+        row()
+            .w_full()
+            .pt(2.0)
+            .gap(4.0)
+            .items_center()
+            .child(
+                button("Prep brief", t, false)
+                    .key("event-prep")
+                    .h(28.0)
+                    .px(12.0)
+                    .mr(4.0)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::AddToDraft {
+                                prompt: prep_prompt.clone(),
+                            },
+                        );
+                    }),
+            )
+            .child(
+                ghost_icon("event-comment", "Comment", ICON_COMMENT, t).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::AddToDraft {
+                                prompt: comment_prompt.clone(),
+                            },
+                        );
+                    },
+                ),
+            )
+            .child(
+                ghost_icon("event-snooze", "Snooze", ICON_CLOCK, t).on_press(
+                    move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: snooze.clone(),
+                            },
+                        );
+                    },
+                ),
+            )
+            .child(ghost_icon("event-done", "Mark done", CHECK, t).on_press(
+                move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::DismissItem {
+                            item_id: dismiss.clone(),
+                        },
+                    );
+                },
+            )),
+    )
+}
+
+fn field<'a>(object: &'a Value, name: &str) -> Option<&'a str> {
+    object[name]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn init_home_preview(s: &mut State, mode: &str) {
+    s.session = "preview".into();
+    s.primary_session = s.session.clone();
+    s.docs.insert(
+        "settings",
+        json!({
+            "owner_name": "Alex",
+            "appearance": {"theme": "studio", "mode": mode}
+        }),
+    );
+    s.docs.insert(
+        "sessions",
+        json!({
+            "conversations": [
+                {"session_id": "handoff-1", "title": "Northwind handoff"},
+                {"session_id": "draft-2", "title": "Jordan Lee draft"},
+                {"session_id": "brief-3", "title": "Weekly project brief"}
+            ]
+        }),
+    );
+    s.page = Page::Home;
+    s.docs.insert(
+        "home",
+        json!({
+            "greeting": "Good afternoon, Alex",
+            "now_iso": "2026-12-10T13:18:00-06:00",
+            "routines_badge": 1,
+            "next_event": {
+                "title": "Northwind project sync",
+                "queue_label": "Your Northwind sync starts today at 2:00 PM",
+                "start_iso": "2026-12-10T14:00:00-06:00",
+                "when_label": "Thu, Dec 10 · 2:00 – 2:30 PM",
+                "location": "Google Meet",
+                "summary": "Jordan asked to review the 4-milestone checklist and confirm Friday’s handoff timeline."
+            },
+            "needs_you": [
+                {"id": "routine:weekly-brief", "kind": "routine", "title": "Weekly project brief finished running"},
+                {"id": "routine:daily-digest", "kind": "routine", "title": "Daily inbox digest ready"}
+            ]
+        }),
+    );
+    s.snoozed.insert("routine:daily-digest".to_owned());
+    s.snapshot.pending_approvals = vec![
+        json!({
+            "approval_id": "email-jordan",
+            "tool": "send_email",
+            "queue_label": "Jordan asked for the Northwind handoff date",
+            "args": {"to":"jordan.lee@northwind.com","cc":["team@northwind.com"],"subject":"Re: Northwind milestone check-in","body":"Hi Jordan,\n\nThe Northwind handoff is confirmed for Friday, December 11. I’ll share the updated 4-milestone checklist ahead of our 2:00 PM sync today.\n\nBest,\nAlex"},
+            "preview": {
+                "kind": "email",
+                "source": "gmail",
+                "sender_name": "Jordan Lee",
+                "cc_label": "Cc, Bcc (1)",
+                "subject": "Re: Northwind milestone check-in",
+                "messages": [{"sender":"Jordan Lee","body_text":"Can you confirm the handoff date before our sync?"}],
+                "proposed_body_text": "Hi Jordan,\n\nThe Northwind handoff is confirmed for Friday, December 11. I’ll share the updated 4-milestone checklist ahead of our 2:00 PM sync today.\n\nBest,\nAlex"
+            }
+        }),
+        json!({
+            "approval_id": "launch-decisions",
+            "tool": "update_linear_issue",
+            "title": "Two launch decisions",
+            "queue_label": "Two launch decisions are blocking Thursday’s review",
+            "grantable": true,
+            "preview": {
+                "rows": [
+                    {"label": "Owner", "before": "Unassigned", "after": "Dana Kim"},
+                    {"label": "Handoff date", "before": "TBD", "after": "Dec 11 · 4 milestones"},
+                    {"label": "Status", "before": "Triage", "after": "Ready for review"}
+                ]
+            },
+            "args": {
+                "owner": {"before": "Unassigned", "after": "Dana Kim"},
+                "handoff_date": {"before": "TBD", "after": "Dec 11 · 4 milestones"},
+                "status": {"before": "Triage", "after": "Ready for review"}
+            }
+        }),
+    ];
 }
 
 pub fn preview(s: &mut State) {
-    s.session = "preview".into();
-    s.primary_session = s.session.clone();
-    s.docs
-        .insert("settings", json!({"default_model": "gpt-6-luna"}));
-    s.page = Page::Home;
-    s.docs.insert("home", json!({
-        "greeting": "Good afternoon, King.",
-        "now_iso": "2026-12-10T13:18:00-06:00",
-        "next_event": {"title": "Northwind project sync", "start_iso": "2026-12-10T14:00:00-06:00", "location": "Google Meet"},
-        "needs_you": [{"id":"approval:preview", "title":"Review an email to Priya Nair", "subtitle":"Northwind milestone check-in"}],
-        "suggested": [
-            {"title":"Read a project file","prompt":"Summarize the key files in my workspace."},
-            {"title":"Set a timer","prompt":"Remind me in 15 minutes to check back in."}
-        ]
-    }));
+    init_home_preview(s, "light");
+}
+
+pub fn preview_dark(s: &mut State) {
+    init_home_preview(s, "dark");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, TextEdit};
+
+    #[test]
+    fn short_wide_home_scrolls_to_the_entire_last_card() {
+        let mut state = State::default();
+        preview(&mut state);
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((1120.0, 510.0), Env::default());
+        rt.frame(0.0);
+        let last = "approval-launch-decisions";
+        let ([_, y, _, h], _) = rt.presented(last).unwrap();
+        assert!(y + h > 502.0);
+        rt.click("queue-approval:launch-decisions");
+        rt.settle_all();
+        rt.frame(0.1);
+        let ([_, y, _, h], _) = rt.presented(last).unwrap();
+        assert!(y >= 8.0 && y + h <= 502.0, "last card spans {y}..{}", y + h);
+        assert!(rt.presented("home-left").unwrap().0[1] >= 8.0);
+        assert!(rt.find("Review routine").is_none());
+        rt.click("queue-routine:weekly-brief");
+        assert!(rt.state.page == Page::Routines);
+        assert_eq!(rt.state.doc("routine-detail")["id"], "weekly-brief");
+    }
+
+    #[test]
+    fn calendar_and_approval_followups_open_chat_without_sending() {
+        let mut state = State::default();
+        preview(&mut state);
+        state.draft = TextEdit::new("Keep my draft");
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((1440.0, 1024.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("draft").is_none());
+        rt.click("event-comment");
+        assert!(rt.state.page == Page::Chat);
+        assert!(
+            rt.state
+                .draft
+                .text
+                .starts_with("Keep my draft\nAbout Northwind project sync")
+        );
+        rt.click("Home");
+        rt.click("email-comment-email-jordan");
+        assert!(rt.state.page == Page::Chat);
+        assert!(rt.find("revise-email-jordan").is_some());
+        rt.click("Home");
+        rt.click("approval-comment-launch-decisions");
+        assert!(rt.state.page == Page::Chat);
+        assert!(rt.find("revise-launch-decisions").is_some());
+        assert_eq!(rt.state.snapshot.pending_approvals.len(), 2);
+        assert!(!rt.state.sending);
+    }
+
+    #[test]
+    fn server_surface_actions_follow_the_revision_and_preserve_drafts() {
+        let mut state = State::default();
+        preview(&mut state);
+        state.snapshot.pending_approvals.clear();
+        state.draft = TextEdit::new("Notes");
+        let event = json!({"surface_id":"sync","surface":"both","schema_version":2,"revision":1,"status":"completed","title":"Meeting","root":{"kind":"event_list","items":[{"date_month":"Dec","date_day":"17","time_range":"10:00","title":"Team review"}]}});
+        state.docs.insert("home", json!({"surfaces":[event]}));
+        state.snapshot.surfaces.push(event);
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        rt.click("snooze-surface:preview:sync:1");
+        rt.click("Until restored");
+        assert!(rt.find("Prep brief").is_none());
+        rt.update(|s, _| s.snapshot.surfaces[0]["revision"] = json!(2));
+        rt.frame(0.1);
+        rt.click("Prep brief");
+        assert!(rt.state.page == Page::Chat);
+        assert!(
+            rt.state
+                .draft
+                .text
+                .starts_with("Notes\nPrepare a brief for Team review")
+        );
+    }
+    #[test]
+    fn queue_selection_and_snooze_later_restore_work() {
+        let mut state = State::default();
+        preview(&mut state);
+        let mut rt = crate::app()
+            .init(move || state)
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("home-later-toggle").is_some());
+        assert!(rt.find("home-event").is_some());
+
+        let id = event_key(&rt.state.doc("home")["next_event"]);
+        rt.click(&format!("queue-{id}"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.home_selected.as_deref(), Some(id.as_str()));
+
+        rt.click("event-snooze");
+        rt.click("1 hour");
+        assert!(rt.state.snooze_until.contains_key(&id));
+        rt.frame(0.0);
+        assert!(rt.state.snoozed.contains(&id));
+        assert!(rt.find("home-event").is_none());
+
+        rt.click("home-later-toggle");
+        rt.frame(0.0);
+        assert!(rt.find(&format!("restore-{id}")).is_some());
+
+        rt.click(&format!("restore-{id}"));
+        rt.frame(0.0);
+        assert!(!rt.state.snoozed.contains(&id));
+        assert!(!rt.state.snooze_until.contains_key(&id));
+        rt.click("event-done");
+        assert!(rt.find("home-event").is_none());
+        rt.state.docs.get_mut("home").unwrap()["next_event"]["start_iso"] =
+            json!("2027-01-10T14:00:00-06:00");
+        rt.invalidate();
+        rt.frame(0.2);
+        assert!(rt.find("home-event").is_some());
+    }
 }

@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -12,7 +13,81 @@ use uuid::Uuid;
 
 use crate::api::{Api, Event, Result, Sse};
 
-type SessionDraft = (TextEdit, Option<(String, String)>);
+fn nullable_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<Value>, D::Error> {
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+const MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+#[derive(Clone, serde::Serialize)]
+pub struct Attachment {
+    pub id: String,
+    pub name: String,
+    #[serde(skip)]
+    path: PathBuf,
+    #[serde(skip)]
+    modified: std::time::SystemTime,
+}
+
+fn valid_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name.chars().count() <= 200
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+impl Attachment {
+    fn stage(path: &std::path::Path) -> Result<Self> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| valid_filename(n))
+            .ok_or("Choose a visible file with a name of up to 200 characters.")?;
+        let metadata = path
+            .symlink_metadata()
+            .map_err(|_| format!("Couldn’t read {name}."))?;
+        if !metadata.is_file() {
+            return Err("Choose files, not folders or links.".into());
+        }
+        if metadata.len() > MAX_BYTES {
+            return Err(format!("{name} exceeds 25 MiB."));
+        }
+        Ok(Self {
+            id: Uuid::new_v4().simple().to_string(),
+            name: name.to_owned(),
+            path: path.to_owned(),
+            modified: metadata
+                .modified()
+                .map_err(|_| format!("Couldn’t read {name}."))?,
+        })
+    }
+
+    fn read(&self) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let changed = || format!("{} changed. Remove it and attach it again.", self.name);
+        let file = std::fs::File::open(&self.path).map_err(|_| changed())?;
+        let metadata = file.metadata().map_err(|_| changed())?;
+        if !metadata.is_file()
+            || metadata.modified().ok() != Some(self.modified)
+            || metadata.len() > MAX_BYTES
+        {
+            return Err(changed());
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| changed())?;
+        if bytes.len() as u64 != metadata.len() {
+            return Err(changed());
+        }
+        Ok(bytes)
+    }
+}
+
+type SessionDraft = (TextEdit, Option<(String, String)>, Vec<Attachment>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
@@ -22,6 +97,7 @@ pub enum Page {
     Routines,
     Settings,
     Browser,
+    Gallery,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -29,21 +105,11 @@ pub enum Tab {
     #[default]
     General,
     Appearance,
+    Shortcuts,
     Integrations,
+    Permissions,
     Memory,
     Computers,
-}
-
-impl Tab {
-    pub fn resource(self) -> &'static str {
-        match self {
-            Self::General => "models",
-            Self::Appearance => "settings",
-            Self::Integrations => "connections",
-            Self::Memory => "memory",
-            Self::Computers => "computers",
-        }
-    }
 }
 
 #[derive(Default, Deserialize)]
@@ -51,33 +117,35 @@ pub struct Snapshot {
     pub last_seq: u64,
     pub run_active: bool,
     pub queue_paused: bool,
+    #[serde(default)]
+    pub status: String,
     pub transcript: Vec<Turn>,
     pub pending_approvals: Vec<Value>,
     #[serde(default)]
     pub pending_setup: Vec<Value>,
+    #[serde(default)]
+    pub surfaces: Vec<Value>,
+    #[serde(default)]
+    pub tasks: Vec<Value>,
+    #[serde(default)]
+    pub background_items: Vec<Value>,
     pub queued_messages: Vec<Value>,
 }
 
 #[derive(Deserialize)]
 pub struct Turn {
     pub role: String,
+    pub message_id: Option<String>,
     pub text: String,
     pub seq: Option<u64>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ModelMenu {
-    Settings,
-    Composer,
-}
-
-impl ModelMenu {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Settings => "default-model",
-            Self::Composer => "composer-model",
-        }
-    }
+    #[serde(default, deserialize_with = "nullable_list")]
+    pub approval_receipts: Vec<Value>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    pub memory_used: Vec<Value>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    pub browser_frames: Vec<Value>,
+    #[serde(default, deserialize_with = "nullable_list")]
+    pub attachments: Vec<Value>,
 }
 
 pub struct Activity {
@@ -90,13 +158,17 @@ pub struct Activity {
 
 #[derive(Default)]
 pub struct State {
+    pub artifacts: crate::artifacts::Browser,
+    pub computer: crate::computer_flow::ComputerFlow,
     pub page: Page,
     pub tab: Tab,
     pub session: String,
     pub primary_session: String,
     pub activities: Vec<Activity>,
+    pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
     pub copied_block: Option<String>,
+    pub filter: crate::palette::Filter,
     pub palette: Option<(TextEdit, usize)>,
     pub snapshot: Snapshot,
     pub stream: Vec<(String, String)>,
@@ -108,18 +180,28 @@ pub struct State {
     pub busy: bool,
     pub sending: bool,
     pub draft: TextEdit,
+    pub attachments: Vec<Attachment>,
     pub retry_message: Option<(String, String)>,
     pub fields: HashMap<String, TextEdit>,
     pub choices: HashMap<String, Vec<String>>,
+    pub flags: HashSet<String>,
+    pub receipt_grants: HashMap<(String, String), String>,
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
-    pub model_menu: Option<ModelMenu>,
-    session_models: HashMap<String, String>,
+    pub sidebar_collapsed: bool,
+    pub home_selected: Option<String>,
+    pub snooze_target: Option<String>,
+    pub snooze_until: HashMap<String, i64>,
+    pub snoozed: HashSet<String>,
+    pub show_snoozed: bool,
+    pub dismissed: HashSet<String>,
+    pub last_dismissed: Option<String>,
+    ui_state_path: Option<PathBuf>,
     drafts: HashMap<String, SessionDraft>,
     follower: Option<JoinHandle<()>>,
     pub docs: HashMap<&'static str, Value>,
-    api: Option<Api>,
-    handle: Option<AppHandle<State>>,
+    pub(crate) api: Option<Api>,
+    pub(crate) handle: Option<AppHandle<State>>,
 }
 
 impl State {
@@ -144,6 +226,124 @@ impl State {
         self.fields.get(key).map_or("", |edit| edit.text.trim())
     }
 
+    pub fn patch_preferences(&mut self, patch: Value) {
+        let settings = self.docs.entry("settings").or_insert_with(|| json!({}));
+        if let Some(name) = patch["owner_name"].as_str() {
+            settings["owner_name"] = json!(name.trim());
+        }
+        for key in ["theme", "mode"] {
+            if let Some(value) = patch["appearance"][key].as_str() {
+                settings["appearance"][key] = json!(value);
+            }
+        }
+        self.save_ui_state();
+    }
+
+    pub fn set_approval_mode(&mut self, strict: bool) {
+        if !matches!(
+            self.doc("runtime")["approval_mode"].as_str(),
+            Some("strict" | "auto")
+        ) {
+            return;
+        }
+        let mode = if strict { "strict" } else { "auto" };
+        self.mutate(
+            Method::POST,
+            "mode",
+            Some(json!({"mode":mode})),
+            None,
+            move |s, response, _| {
+                if response["mode"] == mode {
+                    if let Some(runtime) = s.docs.get_mut("runtime") {
+                        runtime["approval_mode"] = json!(mode);
+                    }
+                } else {
+                    s.error = Some("Bud didn’t confirm the approval mode.".into());
+                    s.load("runtime");
+                }
+            },
+        );
+    }
+    pub(crate) fn save_ui_state(&self) {
+        self.try_save_ui_state();
+    }
+
+    pub(crate) fn try_save_ui_state(&self) -> bool {
+        let Some(path) = &self.ui_state_path else {
+            return false;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = json!({
+            "bookmarks": self.artifacts.saved,
+            "snooze_until": self.snooze_until,
+            "snoozed": self.snoozed.iter().collect::<Vec<_>>(),
+            "dismissed": self.dismissed.iter().collect::<Vec<_>>(),
+            "home_selected": self.home_selected,
+            "settings": {"appearance":self.doc("settings")["appearance"],"owner_name":self.doc("settings")["owner_name"]},
+        });
+        serde_json::to_vec(&payload).is_ok_and(|bytes| std::fs::write(path, bytes).is_ok())
+    }
+
+    pub fn load_ui_state(&mut self, path: PathBuf) {
+        self.docs.insert(
+            "settings",
+            json!({"appearance":{"theme":"studio","mode":"system"}}),
+        );
+        self.ui_state_path = Some(path.clone());
+        let Ok(raw) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(doc) = serde_json::from_slice::<Value>(&raw) else {
+            return;
+        };
+        if doc["settings"].is_object() {
+            let prefs = self.docs.get_mut("settings").unwrap();
+            for key in ["owner_name", "appearance"] {
+                if !doc["settings"][key].is_null() {
+                    prefs[key] = doc["settings"][key].clone();
+                }
+            }
+        }
+        self.artifacts.saved.extend(
+            items(&doc["bookmarks"])
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+        for item in items(&doc["snoozed"]) {
+            if let Some(id) = item.as_str() {
+                self.snoozed.insert(id.to_owned());
+            }
+        }
+        self.snooze_until = serde_json::from_value(doc["snooze_until"].clone()).unwrap_or_default();
+        for item in items(&doc["dismissed"]) {
+            if let Some(id) = item.as_str() {
+                self.dismissed.insert(id.to_owned());
+            }
+        }
+        if let Some(sel) = doc["home_selected"].as_str() {
+            self.home_selected = Some(sel.to_owned());
+        }
+        self.expire_snoozes(chrono::Utc::now().timestamp());
+    }
+
+    fn expire_snoozes(&mut self, now: i64) -> bool {
+        let count = self.snooze_until.len();
+        self.snooze_until.retain(|key, until| {
+            if *until > now {
+                return true;
+            }
+            self.snoozed.remove(key);
+            false
+        });
+        if self.snooze_until.len() == count {
+            return false;
+        }
+        self.save_ui_state();
+        true
+    }
     pub fn connect(&mut self) {
         let Some(handle) = self.handle.clone() else {
             return;
@@ -164,22 +364,39 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        self.model_menu = None;
+        self.onboarding_open = false;
+        self.snooze_target = None;
+        self.docs.remove("task-detail");
+        self.artifacts.close();
         self.page = page;
+        crate::computer_flow::navigate(self);
         self.error = None;
         match page {
-            Page::Home => self.load("home"),
+            Page::Home => {
+                self.load("home");
+                self.load("sessions");
+                self.load("routines");
+            }
             Page::Routines => self.load("routines"),
-            Page::Settings => self.load(self.tab.resource()),
+            Page::Settings => self.select_tab(self.tab),
             _ => {}
         }
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
-        self.model_menu = None;
         self.tab = tab;
         self.error = None;
-        self.load(tab.resource());
+        match tab {
+            Tab::Permissions => {
+                self.load("runtime");
+                self.load("grants");
+            }
+            Tab::Integrations if self.doc("runtime")["mode"] != "simulate" => {
+                self.load("connections")
+            }
+            Tab::Computers => self.load("macs"),
+            _ => {}
+        }
     }
 
     pub fn load(&self, path: &'static str) {
@@ -187,7 +404,11 @@ impl State {
             return;
         };
         tokio::spawn(async move {
-            let result = api.get(path).await;
+            let result = if matches!(path, "home" | "sessions" | "routines") {
+                api.optional_doc(path).await
+            } else {
+                api.get(path).await
+            };
             handle.update(move |s, _| match result {
                 Ok(doc) => s.store(path, doc),
                 Err(error) => s.error = Some(error),
@@ -205,10 +426,85 @@ impl State {
             }
             self.needs_onboarding = needs;
         }
-        if path == "browser/view" && !browser_active(&doc) && self.page == Page::Browser {
-            self.page = Page::Home;
+        if path == "browser/view" && self.page == Page::Browser {
+            crate::computer_flow::refresh_if_changed(self, doc);
+            return;
         }
         self.docs.insert(path, doc);
+    }
+
+    pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        let session = self.session.clone();
+        tx.open_files(
+            rune::FileDialogOptions::default(),
+            move |s: &mut State, result, tx| {
+                if s.session != session {
+                    return;
+                }
+                match result {
+                    Ok(Some(paths)) => s.drop_attachments(&paths, tx),
+                    Ok(None) => {}
+                    Err(_) => s.error = Some("Couldn’t open the file picker.".into()),
+                }
+            },
+        );
+    }
+
+    pub fn drop_attachments(&mut self, paths: &[PathBuf], tx: &mut Tx) {
+        if self.sending || paths.is_empty() {
+            return;
+        }
+        if self.attachments.len() + paths.len() > 5 {
+            self.error = Some("Attach up to five files per message.".into());
+            return;
+        }
+        match paths
+            .iter()
+            .map(|p| Attachment::stage(p))
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(files) => {
+                self.attachments.extend(files);
+                self.retry_message = None;
+                self.error = None;
+                tx.focus("draft", false);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    pub fn remove_attachment(&mut self, id: &str) {
+        if !self.sending {
+            self.attachments.retain(|f| f.id != id);
+            self.retry_message = None;
+        }
+    }
+
+    pub fn open_attachment(&mut self, id: &str, name: &str) {
+        if !crate::schema::valid_id(&self.session, 128)
+            || id.len() != 32
+            || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !valid_filename(name)
+        {
+            return;
+        }
+        let path = format!("attachments/{}/{id}/{name}", self.session);
+        self.mutate(
+            Method::POST,
+            "workspace/open",
+            Some(json!({"path":path})),
+            None,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn can_send(&self) -> bool {
+        !self.sending
+            && !self.busy
+            && !self.session.is_empty()
+            && !self.needs_onboarding
+            && crate::questions::custom_answer_id(self).is_none()
+            && (!self.draft.text.trim().is_empty() || !self.attachments.is_empty())
     }
 
     pub fn send_message(&mut self) {
@@ -216,12 +512,7 @@ impl State {
             return;
         };
         let text = self.draft.text.trim().to_owned();
-        if self.sending
-            || self.busy
-            || self.session.is_empty()
-            || text.is_empty()
-            || self.needs_onboarding
-        {
+        if !self.can_send() {
             return;
         }
         let id = self
@@ -232,12 +523,21 @@ impl State {
         self.retry_message = Some((text.clone(), id.clone()));
         self.sending = true;
         self.error = None;
-        let path = format!("sessions/{}/messages", self.session);
+        let session = self.session.clone();
+        let attachments = self.attachments.clone();
         let original = self.draft.text.clone();
         tokio::spawn(async move {
-            let result = api.send::<Value>(Method::POST, &path, Some(json!({
-                "text": text, "message_id": id, "origin": {"channel": "desktop", "client_id": "bud-rune"}
-            }))).await;
+            let result = async {
+                for file in &attachments {
+                    let staged=file.clone();
+                    let bytes=tokio::task::spawn_blocking(move || staged.read()).await
+                        .map_err(|_|"Couldn’t read the attachment.")??;
+                    api.upload(&session,&file.id,&file.name,bytes).await?;
+                }
+                api.send::<Value>(Method::POST, &format!("sessions/{session}/messages"), Some(json!({
+                    "text": text, "message_id": id, "origin": crate::actions::origin_json(), "attachments":attachments
+                }))).await
+            }.await;
             handle.update(move |s, _| {
                 s.sending = false;
                 match result {
@@ -246,7 +546,9 @@ impl State {
                             s.draft = TextEdit::default();
                         }
                         s.retry_message = None;
-                        s.page = Page::Chat;
+                        s.attachments.clear();
+                        s.navigate(Page::Chat);
+                        s.load("sessions");
                     }
                     Err(error) => s.error = Some(error),
                 }
@@ -272,7 +574,7 @@ impl State {
         self.error = None;
         let path = path.into();
         tokio::spawn(async move {
-            let returns_resource = method == Method::PATCH || refresh == Some("onboarding");
+            let returns_resource = refresh == Some("onboarding");
             let result = api.send::<Value>(method, &path, body).await;
             let updated = if let (Ok(doc), Some(resource)) = (&result, refresh) {
                 if returns_resource {
@@ -301,22 +603,11 @@ impl State {
         });
     }
 
-    pub fn model(&self, menu: ModelMenu) -> &str {
-        if menu == ModelMenu::Composer
-            && let Some(model) = self.session_models.get(&self.session)
-        {
-            return model;
-        }
-        self.doc("settings")["default_model"]
-            .as_str()
-            .or_else(|| match menu {
-                ModelMenu::Settings => None,
-                ModelMenu::Composer => self.doc("onboarding")["active_model"].as_str(),
-            })
-            .unwrap_or("Auto")
+    pub fn open_chat(&mut self, target: Option<String>) {
+        self.open_session(target, None);
     }
 
-    pub fn open_chat(&mut self, target: Option<String>) {
+    pub fn open_session(&mut self, target: Option<String>, home_result: Option<String>) {
         if target.as_deref() == Some(&self.session) {
             self.navigate(Page::Chat);
             return;
@@ -350,8 +641,14 @@ impl State {
                 match result {
                     Ok((session, snapshot)) => {
                         s.select_session(session, snapshot, api, follower);
-                        s.navigate(Page::Chat);
-                        tx.focus("draft", false);
+                        if let Some(key) = home_result {
+                            s.navigate(Page::Home);
+                            tx.scroll_into_view(format!("review-{key}"));
+                            s.home_selected = Some(key);
+                        } else {
+                            s.navigate(Page::Chat);
+                            tx.focus("draft", false);
+                        }
                     }
                     Err(error) => s.error = Some(error),
                 }
@@ -366,17 +663,24 @@ impl State {
         api: Api,
         handle: AppHandle<State>,
     ) {
+        self.artifacts.close();
         if let Some(follower) = self.follower.take() {
             follower.abort();
         }
         if !self.session.is_empty() {
             self.drafts.insert(
                 self.session.clone(),
-                (std::mem::take(&mut self.draft), self.retry_message.take()),
+                (
+                    std::mem::take(&mut self.draft),
+                    self.retry_message.take(),
+                    std::mem::take(&mut self.attachments),
+                ),
             );
         }
-        (self.draft, self.retry_message) = self.drafts.remove(&session).unwrap_or_default();
+        (self.draft, self.retry_message, self.attachments) =
+            self.drafts.remove(&session).unwrap_or_default();
         self.session = session.clone();
+        self.previous_mail.clear();
         self.activities.clear();
         self.disclosed.clear();
         self.copied_block = None;
@@ -387,31 +691,11 @@ impl State {
         self.follower = Some(tokio::spawn(follow(api, session, floor, handle)));
     }
 
-    pub fn select_model(&mut self, menu: ModelMenu, model: String) {
-        self.model_menu = None;
-        if menu == ModelMenu::Settings {
-            let model = (!model.is_empty()).then_some(model);
-            self.mutate(
-                Method::PATCH,
-                "settings",
-                Some(json!({"default_model": model})),
-                Some("settings"),
-                |_, _, _| {},
-            );
-        } else {
-            self.mutate(
-                Method::POST,
-                format!("sessions/{}/model", self.session),
-                Some(json!({"model": model})),
-                None,
-                move |s, _, _| {
-                    s.session_models.insert(s.session.clone(), model);
-                },
-            );
-        }
-    }
-
     pub fn record_activity(&mut self, event: &Event) {
+        // Only the server projection knows which calls were rejected, hidden, or superseded.
+        if string(&event.data, "tool") == "present_ui" {
+            return;
+        }
         let id = string(&event.data, "call_id");
         if id.is_empty() {
             return;
@@ -464,55 +748,90 @@ impl State {
             }
             "user.message" | "run.completed" | "run.failed" | "run.waiting" | "run.cancelled" => {
                 self.stream.clear();
-                if matches!(event.kind.as_str(), "run.failed" | "run.cancelled")
-                    && let Some(reason) = event.data["reason"]
-                        .as_str()
-                        .or(event.data["error"].as_str())
-                {
-                    self.error = Some(reason.to_owned());
-                }
             }
             _ => {}
         }
         if let Some(snapshot) = snapshot {
             let pending = &snapshot.pending_approvals;
-            let keep_answer = |key: &str| match key
-                .strip_prefix("answer-")
-                .and_then(|key| key.rsplit_once('-'))
-            {
-                Some((id, _)) => pending.iter().any(|card| string(card, "approval_id") == id),
-                None => true,
+            let resolved = |id: &str| {
+                self.snapshot
+                    .pending_approvals
+                    .iter()
+                    .any(|item| string(item, "approval_id") == id)
+                    && !pending.iter().any(|item| string(item, "approval_id") == id)
             };
-            self.choices.retain(|key, _| keep_answer(key));
-            self.fields.retain(|key, _| keep_answer(key));
+            let keep_for_approval = |key: &str| {
+                let id = key
+                    .strip_prefix("answer-")
+                    .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+                    .or_else(|| {
+                        key.strip_prefix("draft-")
+                            .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+                    })
+                    .or_else(|| key.strip_prefix("revise-open-"))
+                    .or_else(|| key.strip_prefix("revise-"))
+                    .or_else(|| key.strip_prefix("remember-"));
+                match id {
+                    Some(id) => !resolved(id),
+                    None => true,
+                }
+            };
+            self.choices.retain(|key, _| keep_for_approval(key));
+            self.fields.retain(|key, _| keep_for_approval(key));
+            self.flags.retain(|key| keep_for_approval(key));
+            let keep_item =
+                |key: &str| key.strip_prefix("approval:").is_none_or(|id| !resolved(id));
+            self.snooze_until.retain(|key, _| keep_item(key));
+            self.snoozed.retain(|key| keep_item(key));
+            self.dismissed.retain(|key| keep_item(key));
             self.snapshot = snapshot;
         }
     }
 }
 
 async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
-    let (api, needs_onboarding, _server) = Api::connect().await?;
+    let (api, runtime, _server) = Api::connect().await?;
     let primary: Value = api.send(Method::POST, "sessions/primary", None).await?;
     let session = primary["session_id"]
         .as_str()
         .ok_or("Bud did not return a conversation ID.")?
         .to_owned();
     let path = format!("sessions/{session}");
-    let (snapshot, home, settings) = tokio::join!(
+    let (snapshot, home, onboarding, sessions, routines) = tokio::join!(
         api.get::<Snapshot>(&path),
-        api.get("home"),
-        api.get("settings")
+        api.optional_doc("home"),
+        api.get("onboarding"),
+        api.optional_doc("sessions"),
+        api.optional_doc("routines"),
     );
     let snapshot = snapshot?;
     let client = api.clone();
     let follower = handle.clone();
     handle.update(move |s, _| {
+        if let Some(path) = std::env::var_os("BUD_UI_STATE_PATH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".cache/bud-rune/ui-state.json"))
+            })
+        {
+            s.load_ui_state(path);
+        }
         s.api = Some(client.clone());
         s.primary_session = session.clone();
         s.select_session(session, snapshot, client, follower);
         s.starting = false;
-        s.needs_onboarding = needs_onboarding;
-        for (resource, result) in [("home", home), ("settings", settings)] {
+        s.needs_onboarding = runtime["needs_onboarding"].as_bool().unwrap_or(true);
+        s.store("runtime", runtime);
+        s.docs
+            .entry("settings")
+            .or_insert_with(|| json!({"appearance":{"theme":"studio","mode":"system"}}));
+        for (resource, result) in [
+            ("home", home),
+            ("onboarding", onboarding),
+            ("sessions", sessions),
+            ("routines", routines),
+        ] {
             match result {
                 Ok(doc) => s.store(resource, doc),
                 Err(error) => s.error = Some(error),
@@ -530,7 +849,7 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
         tick.tick().await;
         let (browser, onboarding) = tokio::join!(api.get("browser/view"), api.get("onboarding"));
         handle.update_if(move |s, _| {
-            let mut changed = false;
+            let mut changed = s.expire_snoozes(chrono::Utc::now().timestamp());
             for (path, result) in [
                 ("browser/view", Ok(browser.unwrap_or(Value::Null))),
                 ("onboarding", onboarding),
@@ -546,7 +865,7 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
             changed
         });
         if rounds % 5 == 0
-            && let Ok(home) = api.get("home").await
+            && let Ok(home) = api.optional_doc("home").await
         {
             handle.update_if(move |s, _| {
                 if s.doc("home") == &home {
@@ -562,6 +881,7 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
 
 async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>) {
     let mut cursor = 0;
+    let mut proposals = HashMap::new();
     let path = format!("sessions/{session}");
     loop {
         let result = async {
@@ -585,32 +905,66 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                     }
                     let history = !event.live && event.seq <= floor;
                     let activity = matches!(event.kind.as_str(), "tool.call" | "tool.result");
-                    let snapshot = if event.live || history || !event_changes_snapshot(&event.kind)
-                    {
-                        None
-                    } else {
+                    let snapshot = if needs_snapshot(&event, history) {
                         Some(api.get::<Snapshot>(&path).await?)
+                    } else {
+                        None
                     };
                     if !event.live {
                         cursor = event.seq;
                     }
-                    if !history || activity {
-                        let current = session.clone();
-                        handle.update(move |s, _| {
-                            if s.session != current {
-                                return;
+                    if !event.live {
+                        let id = string(&event.data, "approval_id");
+                        match event.kind.as_str() {
+                            "approval.requested"
+                                if !id.is_empty()
+                                    && crate::cards::is_mail(string(&event.data, "tool")) =>
+                            {
+                                proposals.insert(id.to_owned(), event.data.clone());
                             }
-                            if activity {
-                                s.record_activity(&event);
-                            } else {
-                                let routine_changed = event.kind.starts_with("routine.");
-                                s.apply_event(event, snapshot);
-                                if routine_changed && s.page == Page::Routines {
-                                    s.load("routines");
+                            "approval.denied" | "approval.granted" | "approval.expired" => {
+                                if let Some(proposal) = proposals.remove(id)
+                                    && event.kind == "approval.denied"
+                                    && let Some(revision) = event.data["revision_message_id"]
+                                        .as_str()
+                                        .filter(|v| !v.is_empty())
+                                {
+                                    let key = revision.to_owned();
+                                    let current = session.clone();
+                                    handle.update(move |s, _| {
+                                        if s.session == current {
+                                            s.previous_mail.entry(key).or_default().push(proposal);
+                                        }
+                                    });
                                 }
                             }
-                        });
+                            _ => {}
+                        }
                     }
+                    if history && !activity {
+                        continue;
+                    }
+                    let current = session.clone();
+                    handle.update(move |s, _| {
+                        if s.session != current {
+                            return;
+                        }
+                        if activity {
+                            s.record_activity(&event);
+                        }
+                        if !history {
+                            let routine_changed = event.kind.starts_with("routine.");
+                            let refresh_home =
+                                is_surface_result(&event) && s.session == s.primary_session;
+                            s.apply_event(event, snapshot);
+                            if routine_changed {
+                                s.load("routines");
+                            }
+                            if refresh_home {
+                                s.load("home");
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -627,6 +981,14 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
     }
 }
 
+fn is_surface_result(event: &Event) -> bool {
+    event.kind == "tool.result" && string(&event.data, "tool") == "present_ui"
+}
+
+fn needs_snapshot(event: &Event, history: bool) -> bool {
+    !history && (is_surface_result(event) || (!event.live && event_changes_snapshot(&event.kind)))
+}
+
 fn event_changes_snapshot(kind: &str) -> bool {
     kind == "user.message"
         || kind.starts_with("message.")
@@ -635,6 +997,9 @@ fn event_changes_snapshot(kind: &str) -> bool {
         || kind.starts_with("question.")
         || kind.starts_with("run.")
         || kind.starts_with("capability.")
+        || kind.starts_with("task.")
+        || kind.starts_with("background.")
+        || kind.starts_with("routine.")
 }
 
 pub fn string<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -653,6 +1018,64 @@ pub fn browser_active(value: &Value) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_attachment_metadata_is_sent_and_changes_are_rejected() {
+        let path = std::env::temp_dir().join(format!("bud-{}.txt", Uuid::new_v4()));
+        std::fs::write(&path, b"example").unwrap();
+        let file = Attachment::stage(&path).unwrap();
+        assert_eq!(file.read().unwrap(), b"example");
+        assert_eq!(
+            serde_json::to_value(&file).unwrap(),
+            json!({"id":file.id,"name":file.name})
+        );
+        assert_eq!(file.id.len(), 32);
+        let mut s = State {
+            session: "test".into(),
+            ..Default::default()
+        };
+        s.attachments.push(file.clone());
+        assert!(s.can_send());
+        s.remove_attachment(&file.id);
+        assert!(!s.can_send());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        assert!(Attachment::stage(&path).is_err());
+        assert!(file.read().is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(!valid_filename("../outside"));
+    }
+    #[test]
+    fn replay_cannot_restore_raw_ui_or_override_projected_state() {
+        let mut state = State::default();
+        let projected = json!({"surface_id":"brief","revision":3,"status":"failed"});
+        state.snapshot.surfaces.push(projected.clone());
+        for id in ["brief", "rejected"] {
+            let call = Event {
+                kind: "tool.call".into(),
+                data: json!({"tool":"present_ui","call_id":id,"args":{"payload":{"surface_id":id,"status":"working"}}}),
+                seq: 5,
+                live: false,
+            };
+            state.record_activity(&call);
+            assert_eq!(state.snapshot.surfaces, std::slice::from_ref(&projected));
+            assert!(state.activities.is_empty());
+            assert!(!needs_snapshot(&call, false));
+        }
+        for live in [true, false] {
+            let result = Event {
+                kind: "tool.result".into(),
+                data: json!({"tool":"present_ui","call_id":"brief","outcome":"denied"}),
+                seq: 6,
+                live,
+            };
+            assert!(!needs_snapshot(&result, true));
+            assert!(needs_snapshot(&result, false));
+            state.apply_event(result, Some(Snapshot::default()));
+            assert!(state.snapshot.surfaces.is_empty());
+        }
+    }
     #[test]
     fn stream_reset_replaces_only_its_request_and_terminal_event_clears_draft() {
         let mut state = State::default();
@@ -675,5 +1098,49 @@ mod tests {
             Some(Snapshot::default()),
         );
         assert!(state.stream.is_empty());
+    }
+
+    #[test]
+    fn nullable_turn_metadata_preserves_populated_values() {
+        for payload in [
+            json!({"role":"user","text":"Hello"}),
+            json!({"role":"assistant","text":"Hi","approval_receipts":null,"memory_used":null}),
+        ] {
+            let turn: Turn = serde_json::from_value(payload).unwrap();
+            assert!(turn.memory_used.is_empty() && turn.approval_receipts.is_empty());
+        }
+        let turn:Turn=serde_json::from_value(json!({"role":"assistant","text":"Hi","approval_receipts":[{"decision":"denied"}],"memory_used":[{"id":"m1","text":"Friday"}]})).unwrap();
+        assert_eq!(turn.memory_used[0]["id"], "m1");
+        assert_eq!(turn.approval_receipts[0]["decision"], "denied");
+    }
+
+    #[test]
+    fn ui_state_persists_snoozed_dismissed_and_selection_across_reload() {
+        let path = std::env::temp_dir().join(format!("bud-ui-state-{}.json", Uuid::new_v4()));
+        let mut s1 = State::default();
+        s1.load_ui_state(path.clone());
+        s1.snoozed.insert("event:abc".into());
+        let deadline = chrono::Utc::now().timestamp() + 3600;
+        s1.snooze_until.insert("event:abc".into(), deadline);
+        s1.dismissed.insert("routine:1".into());
+        s1.home_selected = Some("approval:email-1".into());
+        s1.patch_preferences(
+            json!({"owner_name":"Alex","appearance":{"theme":"paper"},"approval_mode":"auto"}),
+        );
+        s1.patch_preferences(json!({"appearance":{"mode":"dark"}}));
+
+        let mut s2 = State::default();
+        s2.load_ui_state(path.clone());
+        assert_eq!(
+            s2.doc("settings"),
+            &json!({"owner_name":"Alex","appearance":{"mode":"dark","theme":"paper"}})
+        );
+        assert!(s2.snoozed.contains("event:abc"));
+        assert!(!s2.expire_snoozes(deadline - 1));
+        assert!(s2.expire_snoozes(deadline));
+        assert!(!s2.snoozed.contains("event:abc"));
+        assert!(s2.dismissed.contains("routine:1"));
+        assert_eq!(s2.home_selected.as_deref(), Some("approval:email-1"));
+        let _ = std::fs::remove_file(path);
     }
 }

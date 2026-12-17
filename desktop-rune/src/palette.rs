@@ -2,26 +2,38 @@ use rune::{Color, El, Key, KeyEvent, Mods, TextEdit, Tx, col, text_input};
 use serde_json::json;
 
 use crate::{
-    state::{Page, State},
+    state::{Page, State, Tab, items, string},
     theme::{BODY, LABEL, META, Theme, action, floating, hairline, icon, label, space},
 };
 
-const SEARCH: &str = "M13.7 8.5a5.2 5.2 0 1 1-10.4 0 5.2 5.2 0 0 1 10.4 0Z M12.4 12.4l4.2 4.2";
-const PLUS: &str = "M10 4v12 M4 10h12";
+const SEARCH: &str = "M14.25 9a5.25 5.25 0 1 1-10.5 0 5.25 5.25 0 0 1 10.5 0Z M13 13l3.5 3.5";
+const DISPLAY: &str = "M3 4h14v10H3z M10 14v3 M7 17h6";
+const MOON: &str = "M16.5 12A7 7 0 0 1 8 3.5a7 7 0 1 0 8.5 8.5Z";
+const SWATCH: &str = "M3 4h5v10a2.5 2.5 0 1 1-5 0z M8 9l5-5 3 3-8 8 M11 12h6v5H6";
 const SUN: &str = "M10 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9Z M10 2v1 M10 17v1 M2 10h1 M17 10h1";
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Command {
     Open(Page),
+    Setting(Tab),
+    Routine(String),
+    Result(String),
+    Review(String),
     NewChat,
     PrimaryChat,
+    Conversation(String),
     Appearance(&'static str, &'static str),
 }
 
-type Entry = (&'static str, &'static str, &'static str, Command);
-
-const COMMANDS: [Entry; 12] = [
+type Entry = (String, &'static str, &'static str, Command);
+const COMMANDS: [(&str, &str, &str, Command); 13] = [
     ("Home", "⌘1", crate::HOME, Command::Open(Page::Home)),
+    (
+        "Browser",
+        "",
+        "M3 4h14v12H3z M3 8h14 M6 6h1",
+        Command::Open(Page::Browser),
+    ),
     ("Chat", "⌘2", crate::CHAT, Command::Open(Page::Chat)),
     (
         "Routines",
@@ -35,56 +47,214 @@ const COMMANDS: [Entry; 12] = [
         crate::SETTINGS,
         Command::Open(Page::Settings),
     ),
-    ("New chat", "", PLUS, Command::NewChat),
+    ("New chat", "", crate::theme::ICON_COMPOSE, Command::NewChat),
     ("Primary chat", "", crate::CHAT, Command::PrimaryChat),
     (
         "Theme: Stone",
         "",
-        SUN,
+        SWATCH,
         Command::Appearance("theme", "stone"),
     ),
     (
         "Theme: Studio",
         "",
-        SUN,
+        SWATCH,
         Command::Appearance("theme", "studio"),
     ),
     (
         "Theme: Paper",
         "",
-        SUN,
+        SWATCH,
         Command::Appearance("theme", "paper"),
     ),
     (
         "Mode: System",
         "",
-        SUN,
+        DISPLAY,
         Command::Appearance("mode", "system"),
     ),
     ("Mode: Light", "", SUN, Command::Appearance("mode", "light")),
-    ("Mode: Dark", "", SUN, Command::Appearance("mode", "dark")),
+    ("Mode: Dark", "", MOON, Command::Appearance("mode", "dark")),
 ];
 
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub enum Filter {
+    #[default]
+    All,
+    Chats,
+    Pages,
+    Actions,
+    People,
+    Routines,
+    Settings,
+    Results,
+}
+
+const FILTERS: [Filter; 8] = [
+    Filter::All,
+    Filter::Chats,
+    Filter::Actions,
+    Filter::Pages,
+    Filter::People,
+    Filter::Routines,
+    Filter::Settings,
+    Filter::Results,
+];
+
+impl Filter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Chats => "Threads",
+            Self::Actions => "Actions",
+            Self::Pages => "Pages",
+            Self::People => "People",
+            Self::Routines => "Routines",
+            Self::Settings => "Settings",
+            Self::Results => "Results",
+        }
+    }
+
+    fn cycle(self, reverse: bool) -> Self {
+        let index = FILTERS.iter().position(|f| *f == self).unwrap();
+        FILTERS[(index + if reverse { FILTERS.len() - 1 } else { 1 }) % FILTERS.len()]
+    }
+}
+
+impl Command {
+    fn filter(&self) -> Filter {
+        match self {
+            Self::Open(_) => Filter::Pages,
+            Self::NewChat | Self::PrimaryChat | Self::Appearance(_, _) => Filter::Actions,
+            Self::Conversation(_) => Filter::Chats,
+            Self::Setting(_) => Filter::Settings,
+            Self::Routine(_) => Filter::Routines,
+            Self::Review(_) => Filter::People,
+            Self::Result(_) => Filter::Results,
+        }
+    }
+}
+
+fn destinations(s: &State) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = [
+        ("General preferences", Tab::General),
+        ("Appearance", Tab::Appearance),
+        ("Shortcuts", Tab::Shortcuts),
+        ("Integrations", Tab::Integrations),
+        ("Permissions", Tab::Permissions),
+        ("Memory", Tab::Memory),
+        ("Computers", Tab::Computers),
+    ]
+    .into_iter()
+    .map(|(title, tab)| {
+        (
+            title.to_owned(),
+            "Settings",
+            crate::SETTINGS,
+            Command::Setting(tab),
+        )
+    })
+    .collect();
+    for record in items(&s.doc("routines")["routines"]) {
+        let id = string(record, "routine_id");
+        if !id.is_empty() {
+            entries.push((
+                string(record, "title").to_owned(),
+                "Routine",
+                crate::ROUTINES,
+                Command::Routine(id.to_owned()),
+            ));
+        }
+    }
+    for card in &s.snapshot.pending_approvals {
+        let id = string(card, "approval_id");
+        if id.is_empty() {
+            continue;
+        }
+        let to = &card["args"]["to"];
+        for person in to
+            .as_str()
+            .into_iter()
+            .chain(items(to).iter().filter_map(|v| v.as_str()))
+            .filter(|v| !v.is_empty())
+        {
+            entries.push((
+                person.to_owned(),
+                "Recipient",
+                crate::theme::ICON_MAIL,
+                Command::Review(id.to_owned()),
+            ));
+        }
+    }
+    for result in &s.snapshot.surfaces {
+        let id = string(result, "surface_id");
+        if !id.is_empty() && matches!(string(result, "surface"), "" | "chat" | "both") {
+            entries.push((
+                string(result, "title").to_owned(),
+                "Result",
+                crate::theme::ICON_FILE,
+                Command::Result(id.to_owned()),
+            ));
+        }
+    }
+    entries
+}
+
 fn matches(s: &State, query: &str) -> Vec<Entry> {
-    let query = query.to_ascii_lowercase();
-    let query: Vec<_> = query
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
+    let query = query.to_lowercase();
+    let query: Vec<_> = query.chars().filter(|ch| ch.is_alphanumeric()).collect();
     let mut entries: Vec<_> = COMMANDS
         .into_iter()
+        .map(|(name, hint, path, cmd)| (name.to_owned(), hint, path, cmd))
+        .chain(
+            crate::state::items(&s.doc("sessions")["conversations"])
+                .iter()
+                .filter_map(|conv| {
+                    let id = crate::state::string(conv, "session_id");
+                    let title = crate::state::string(conv, "title");
+                    (!id.is_empty()).then(|| {
+                        (
+                            if title.is_empty() {
+                                "Untitled chat"
+                            } else {
+                                title
+                            }
+                            .to_owned(),
+                            "Chat",
+                            crate::CHAT,
+                            Command::Conversation(id.to_owned()),
+                        )
+                    })
+                }),
+        )
+        .chain(destinations(s))
         .filter_map(|entry| {
+            if matches!(entry.3, Command::Open(Page::Browser))
+                && !crate::state::browser_active(s.doc("browser/view"))
+                && !s
+                    .snapshot
+                    .transcript
+                    .iter()
+                    .any(|turn| !turn.browser_frames.is_empty())
+                && !s
+                    .snapshot
+                    .pending_setup
+                    .iter()
+                    .any(|v| v["capability"] == "browser")
+            {
+                return None;
+            }
+            if s.filter != Filter::All && entry.3.filter() != s.filter {
+                return None;
+            }
             if matches!(entry.3, Command::PrimaryChat) && s.session == s.primary_session {
                 return None;
             }
             if query.is_empty() {
                 return Some((0, entry));
             }
-            let name = entry.0.to_ascii_lowercase();
-            let mut chars = name
-                .chars()
-                .filter(|ch| ch.is_ascii_alphanumeric())
-                .enumerate();
+            let name = entry.0.to_lowercase();
+            let mut chars = name.chars().filter(|ch| ch.is_alphanumeric()).enumerate();
             let start = chars.find(|(_, ch)| ch == &query[0])?.0;
             let mut end = start;
             for ch in &query[1..] {
@@ -97,13 +267,27 @@ fn matches(s: &State, query: &str) -> Vec<Entry> {
     entries.into_iter().map(|(_, entry)| entry).collect()
 }
 
-fn run(s: &mut State, command: Command) {
+fn run(s: &mut State, command: Command, tx: &mut Tx) {
     s.palette = None;
     match command {
         Command::Open(page) => {
             s.onboarding_open = false;
             s.navigate(page);
         }
+        Command::Setting(tab) => {
+            s.tab = tab;
+            s.navigate(Page::Settings);
+        }
+        Command::Routine(id) => crate::routines::open(s, &id),
+        Command::Review(id) => {
+            s.navigate(Page::Chat);
+            tx.scroll_into_view(format!("review-{id}"));
+        }
+        Command::Result(id) => {
+            s.navigate(Page::Chat);
+            tx.scroll_into_view(format!("result-{id}"));
+        }
+        Command::Conversation(id) => s.open_chat(Some(id)),
         Command::NewChat => s.open_chat(None),
         Command::PrimaryChat => s.open_chat(Some(s.primary_session.clone())),
         Command::Appearance(key, value) => {
@@ -119,21 +303,33 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         && !event.mods.shift
         && event.is_command('k')
     {
-        s.model_menu = None;
         if s.palette.take().is_none() {
+            s.filter = Filter::All;
             s.palette = Some((TextEdit::default(), 0));
             tx.focus("palette-query", false);
         }
         return true;
     }
+    false
+}
+
+fn query_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some((edit, selection)) = &s.palette else {
         return false;
     };
-    if event.mods != Mods::default() {
+    if event.mods != Mods::default()
+        && !(event.key == Key::Tab
+            && event.mods
+                == Mods {
+                    shift: true,
+                    ..Default::default()
+                })
+    {
         return false;
     }
     let choices = matches(s, &edit.text);
     match event.key {
+        Key::Tab => select_filter(s, tx, s.filter.cycle(event.mods.shift)),
         Key::Escape => s.palette = None,
         Key::Down | Key::Up if !choices.is_empty() => {
             let count = choices.len();
@@ -144,11 +340,7 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             };
             if let Some((_, index)) = &mut s.palette {
                 *index = next;
-            }
-        }
-        Key::Enter => {
-            if let Some(entry) = choices.get(*selection) {
-                run(s, entry.3);
+                tx.scroll_into_view(format!("command-{next}"));
             }
         }
         Key::Down | Key::Up => {}
@@ -157,91 +349,218 @@ pub fn key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn select_filter(s: &mut State, tx: &mut Tx, filter: Filter) {
+    s.filter = filter;
+    if let Some((_, index)) = &mut s.palette {
+        *index = 0;
+    }
+    tx.focus("palette-query", false);
+    tx.scroll_into_view("command-0");
+}
+
 pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
+    let light = |hex| rune::color::hex(hex).expect("Stitch color");
+    let rule = if t.dark {
+        t.rule
+    } else {
+        light("#BCB9AF").alpha(0.70)
+    };
+    let paper = if t.dark { t.card } else { Color::WHITE };
+    let selected = if t.dark { t.selected } else { light("#F7F3EB") };
+    let scrim = if t.dark {
+        Color::BLACK.alpha(0.35)
+    } else {
+        light("#393831").alpha(0.15)
+    };
     let choices = matches(s, &edit.text);
-    let mut list = col().padding(6.0).gap(1.0);
+    let show_recents = edit.text.is_empty() && s.filter == Filter::All && !choices.is_empty();
+    let result_height = 34.0;
+    let result_gap = 4.0;
+    let list_padding = 8.0;
+    let visible_rows = 7.0;
+    let list_height = 2.0 * list_padding
+        + visible_rows * result_height
+        + (visible_rows - 1.0) * result_gap
+        + if show_recents { 21.0 + result_gap } else { 0.0 };
+    let mut list = col().padding(list_padding).gap(result_gap);
+    if show_recents {
+        list = list.child(label("Recents", META, t.secondary).px(12.0).pt(4.0));
+    }
     if choices.is_empty() {
-        list = list.child(
-            label("No commands found", LABEL, t.secondary)
-                .px(10.0)
-                .py(8.0),
-        );
+        list = list.child(label("No results", LABEL, t.secondary).px(10.0).py(8.0));
     }
     list = list.children(choices.into_iter().enumerate().map(
         |(index, (name, shortcut, path, cmd))| {
             let active = index == selection;
-            action(name, t)
+            action(&name, t)
+                .key(format!("command-{index}"))
                 .w_full()
-                .h(23.0)
-                .px(9.0)
-                .gap(9.0)
+                .h(result_height)
+                .px(12.0)
+                .gap(12.0)
                 .a11y_selected(active)
-                .fill(if active { t.hover } else { Color::TRANSPARENT })
-                .child(icon(path, t.rail_icon).size(14.0, 14.0))
-                .child(label(name, LABEL, if active { t.ink } else { t.row_ink }))
+                .fill(if active { selected } else { Color::TRANSPARENT })
+                .child(icon(path, if active { t.primary } else { t.secondary }).size(16.0, 16.0))
+                .child(
+                    label(name, LABEL, if active { t.ink } else { t.row_ink })
+                        .min_w(0.0)
+                        .truncate_fade(),
+                )
                 .child(space())
-                .child(label(shortcut, META, t.muted))
-                .on_press(move |s: &mut State| run(s, cmd))
+                .child(label(shortcut, META, t.secondary))
+                .on_press(move |s: &mut State, tx: &mut Tx| run(s, cmd.clone(), tx))
         },
     ));
-    let height = if s.session == s.primary_session {
-        320.0
-    } else {
-        344.0
-    };
-    col()
+    let line = || hairline(Theme { rule, ..t });
+    let filters = rune::row()
+        .w_full()
+        .scroll_x()
+        .items_center()
+        .gap(4.0)
+        .px(16.0)
+        .py(8.0)
+        .label("Filter results")
+        .role("tablist")
+        .children(FILTERS.map(|filter| {
+            let name = filter.label();
+            let active = filter == s.filter;
+            action(name, t)
+                .role("tab")
+                .a11y_selected(active)
+                .focusable(false)
+                .shrink_by(0.0)
+                .px(8.0)
+                .h(24.0)
+                .fill(if active { t.ink } else { Color::TRANSPARENT })
+                .child(label(name, META, if active { paper } else { t.secondary }))
+                .on_press(move |s: &mut State, tx: &mut Tx| select_filter(s, tx, filter))
+        }));
+    let overlay = col()
         .key("palette-layer")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .center()
-        .fill(Color::BLACK.alpha(0.42))
-        .transition(rune::Transition::opacity())
-        .child(
-            col().h(height).child(
-                floating(t)
-                    .key("command-palette")
-                    .w(422.0)
-                    .role("dialog")
-                    .label("Command palette")
-                    .modal(true, |s: &mut State| s.palette = None)
+        .items_center()
+        .pt(96.0)
+        .px(16.0)
+        .pb(16.0)
+        .fill(scrim);
+    let overlay = if t.solid {
+        overlay
+    } else {
+        overlay.backdrop_blur(4.0)
+    };
+    overlay.child(
+        floating(t)
+            .key("command-palette")
+            .w_full()
+            .max_w(672.0)
+            .min_h(0.0)
+            .shrink()
+            .radius(12.0)
+            .fill(paper.alpha(if t.solid { 1.0 } else { 0.95 }))
+            .border(1.0, rule)
+            .role("dialog")
+            .label("Command palette")
+            .modal(true, |s: &mut State| s.palette = None)
+            .focus_return("Commands")
+            .child(
+                rune::row()
+                    .w_full()
+                    .items_center()
+                    .gap(12.0)
+                    .px(16.0)
+                    .h(44.0)
+                    .shrink_by(0.0)
+                    .child(icon(SEARCH, t.primary))
                     .child(
-                        rune::row()
-                            .w_full()
-                            .items_center()
-                            .gap(9.0)
-                            .px(14.0)
-                            .h(44.0)
-                            .child(icon(SEARCH, t.muted))
-                            .child(
-                                text_input(edit, BODY)
-                                    .key("palette-query")
-                                    .autofocus()
-                                    .label("Search commands")
-                                    .single_line()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .color(t.ink)
-                                    .placeholder("Search commands…", t.muted)
-                                    .caret(t.ink, t.accent.alpha(0.24))
-                                    .on_edit_opt(|s: &mut State| {
-                                        s.palette.as_mut().map(|(edit, _)| edit)
-                                    })
-                                    .on_input_change(|s: &mut State, _| {
-                                        if let Some((_, selection)) = &mut s.palette {
-                                            *selection = 0;
-                                        }
-                                    }),
-                            )
-                            .child(label("esc", META, t.muted)),
-                    )
-                    .child(hairline(t))
+                        text_input(edit, BODY)
+                            .key("palette-query")
+                            .autofocus()
+                            .label("Find anything")
+                            .single_line()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .color(t.ink)
+                            .placeholder("Find anything...", t.secondary)
+                            .caret(t.ink, t.accent.alpha(0.24))
+                            .on_edit_opt(|s: &mut State| s.palette.as_mut().map(|(edit, _)| edit))
+                            .on_input_key(query_key)
+                            .on_submit(|s: &mut State, tx| {
+                                if let Some((edit, selection)) = &s.palette
+                                    && let Some(entry) = matches(s, &edit.text).get(*selection)
+                                {
+                                    run(s, entry.3.clone(), tx);
+                                }
+                            })
+                            .on_input_change(|s: &mut State, tx| {
+                                tx.scroll_into_view("command-0");
+                                if let Some((_, selection)) = &mut s.palette {
+                                    *selection = 0;
+                                }
+                            }),
+                    ),
+            )
+            .child(line())
+            .child(filters.shrink_by(0.0))
+            .child(line())
+            .child(
+                col()
+                    .w_full()
+                    .min_h(0.0)
+                    .max_h(list_height)
+                    .shrink()
+                    .scroll(rune::ScrollSpec::default())
                     .child(list),
+            )
+            .child(line())
+            .child(
+                rune::row()
+                    .w_full()
+                    .justify_end()
+                    .shrink_by(0.0)
+                    .px(16.0)
+                    .py(8.0)
+                    .fill(selected.alpha(0.65))
+                    .child(
+                        label(
+                            "Tab Switch tabs   ·   ↑↓ Navigate   ·   ↵ Open   ·   Esc Close",
+                            META,
+                            t.secondary,
+                        )
+                        .min_w(0.0)
+                        .truncate_fade(),
+                    ),
             ),
-        )
+    )
 }
 
 pub fn preview(s: &mut State) {
     crate::home::preview(s);
     s.palette = Some((TextEdit::default(), 0));
+}
+
+#[test]
+fn typed_search_targets_real_records_and_filters() {
+    let mut state = State::default();
+    crate::routines::preview(&mut state);
+    state
+        .snapshot
+        .surfaces
+        .push(json!({"surface_id":"guide","title":"Travel notes","surface":"chat"}));
+    for (kind, query, name) in [
+        (Filter::Routines, "weekly", "Weekly project brief"),
+        (Filter::Settings, "perm", "Permissions"),
+        (Filter::People, "jord", "jordan.lee@northwind.com"),
+        (Filter::Results, "trav", "Travel notes"),
+        (Filter::Pages, "hom", "Home"),
+        (Filter::Actions, "new", "New chat"),
+        (Filter::Chats, "hand", "Northwind handoff"),
+    ] {
+        state.filter = kind;
+        let found = matches(&state, query);
+        assert_eq!(found[0].0, name);
+        assert!(found.iter().all(|entry| entry.3.filter() == kind));
+    }
+    assert_eq!(Filter::All.cycle(true), Filter::Results);
 }
