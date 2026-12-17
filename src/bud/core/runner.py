@@ -523,18 +523,25 @@ class Runner(DBOSConfiguredInstance):
         with self._routing_lock:
             tools = self.harness.policy.tools if policy_tools is None else policy_tools
             fingerprint = self._compute_fingerprint(gateway, tools)
+            verifier = self.verifier
+            verifier_key = None
+            output_type = self.job_output
+            if settings is not None and self._jobs:
+                if verifier is None:
+                    verifier = build_verifier(settings, model_provider=self.decision_model)
+                    output_type = job_output(verifier)
+                else:
+                    verifier_key = decisions_key(settings)
             self.gateway = gateway
             self.owner_model = owner_model
             self._budget_guard.ledger = gateway.ledger
             self.harness.registry = gateway.registry
             self.harness.set_reviewer(reviewer)
             self.harness.policy.tools = tools
-            if settings is not None and self._jobs:
-                if self.verifier is None:
-                    self.verifier = build_verifier(settings, model_provider=self.decision_model)
-                    self.job_output = job_output(self.verifier)
-                else:
-                    self.verifier.api_key = decisions_key(settings)
+            self.verifier = verifier
+            self.job_output = output_type
+            if verifier is not None and verifier_key is not None:
+                verifier.api_key = verifier_key
             self.agent.model = default_model
             self.runtime_model_ids = runtime_ids
             if self._durability is not None:

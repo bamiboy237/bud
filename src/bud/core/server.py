@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 from typing import Annotated, Any, Literal, TextIO
 from uuid import uuid4
 
@@ -54,6 +54,7 @@ from bud.core.composition import compose_runner, compose_world_harness
 from bud.core.events import Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
+from bud.core.key_validation import KeyCheckUnavailable, install_key_updates, validate_key_updates
 from bud.core.log import EventLog, QueueFull
 from bud.core.onboarding import (
     ChatGPTLoginManager,
@@ -62,7 +63,6 @@ from bud.core.onboarding import (
     onboarding_snapshot,
     reload_settings,
     resolve_config_env_path,
-    write_env_updates,
 )
 from bud.core.paired_apps import PairedApps
 from bud.core.profiles import Mode, ProfileStore, apply_mode, as_mode, mode_summary
@@ -496,10 +496,11 @@ def _create_app(
 
     # Set by the account branch: reloads the tool list after a new app connects.
     refresh_tools: Callable[[], None] = _noop
-    refresh_lock = Lock()
+    refresh_lock = RLock()
     loaded: dict[str, Any] = {}
     account_toolset: (
-        Callable[[AccountBinding | None, Path | None], CombinedToolset[None]] | None
+        Callable[[AccountBinding | None, Path | None, Settings | None], CombinedToolset[None]]
+        | None
     ) = None
     paired_apps: PairedApps
 
@@ -607,17 +608,25 @@ def _create_app(
             ]
 
         def _account_toolset(
-            binding: AccountBinding | None, browse: Path | None
+            binding: AccountBinding | None,
+            browse: Path | None,
+            current: Settings | None = None,
         ) -> CombinedToolset[None]:
+            current = current or settings
             return CombinedToolset(
                 [
-                    build_toolset(connections, binding, session_dir),
-                    build_web_tools(settings),
+                    build_toolset(
+                        connections,
+                        binding,
+                        session_dir,
+                        include_discovery=current.composio_api_key is not None,
+                    ),
+                    build_web_tools(current),
                     workspace_tools(
                         workspace,
                         session_dir,
                         lambda: harness.reviewer,
-                        private_folders(settings),
+                        private_folders(current),
                         background,
                         app_dispatch=remote_app_action if use_paired_mac else None,
                     ),
@@ -871,6 +880,8 @@ def _create_app(
         with refresh_lock:
             old_gateway = gateway
             new_gateway = None
+            old_pending_tools = harness.live.state.pending
+            choice_to_restore: tuple[str | None] | None = None
             try:
                 new_settings = reload_settings(settings, config_env_path, cleared_keys=cleared_keys)
                 new_gateway = build_runtime_gateway(new_settings)
@@ -883,9 +894,15 @@ def _create_app(
                     # Reuse the live store's credential lock while validating the candidate.
                     new_gateway.chatgpt = chatgpt
                     new_gateway.build_model = provider_model_factory(new_settings, chatgpt)
-                provider = (
-                    review_model if new_gateway.selectable_models(require_tools=True) else None
-                )
+                models = new_gateway.selectable_models(require_tools=True)
+                if (
+                    chatgpt_auth_changed
+                    and new_gateway.chatgpt is not None
+                    and new_gateway.chatgpt.connected
+                    and not any(model.startswith("openai-chatgpt:") for model in models)
+                ):
+                    raise OnboardingError("ChatGPT returned no usable models.")
+                provider = review_model if models else None
                 current_reviewer = harness.reviewer
                 if (
                     current_reviewer is not None
@@ -898,52 +915,61 @@ def _create_app(
                 new_config_env_path = resolve_config_env_path(new_settings)
                 policy = harness.policy.model_copy(update={"tools": harness.policy.tools.copy()})
                 apply_mode(policy, live_mode["mode"], reviewer=new_reviewer is not None)
+                owner_model = default_model_for(new_gateway)
+                if chatgpt_auth_changed:
+                    choice = model_choice.read()
+                    selected = next(
+                        (model for model in models if model.startswith("openai-chatgpt:")), None
+                    )
+                    if choice and choice.startswith("openai-chatgpt:") and choice not in models:
+                        replacement = None if model_locked else selected
+                    elif choice is None and not model_locked:
+                        replacement = selected
+                    else:
+                        replacement = choice
+                    if replacement != choice:
+                        model_choice.write(replacement)
+                        choice_to_restore = (choice,)
+                        owner_model = replacement
+                if (
+                    connections is not None
+                    and account_toolset is not None
+                    and (
+                        new_settings.composio_api_key != settings.composio_api_key
+                        or new_settings.exa_api_key != settings.exa_api_key
+                    )
+                ):
+                    current_binding = connections.binding or connections.stored()
+                    harness.swap_tools(
+                        account_toolset(current_binding, loaded.get("browse"), new_settings)
+                    )
                 runner.reload_gateway(
                     new_gateway,
                     reviewer=new_reviewer,
-                    owner_model=default_model_for(new_gateway),
+                    owner_model=owner_model,
                     policy_tools=policy.tools,
                     settings=new_settings,
                 )
             except Exception:
+                harness.live.state.pending = old_pending_tools
                 if new_gateway is not None and new_gateway is not old_gateway:
                     new_gateway.close(preserve_chatgpt=old_gateway.chatgpt)
+                if choice_to_restore is not None:
+                    model_choice.write(choice_to_restore[0])
                 raise OnboardingError("Bud could not reload the model configuration.") from None
             settings = new_settings
             gateway = new_gateway
             has_reviewer = new_reviewer is not None
             config_env_path = new_config_env_path
-            if old_gateway is not new_gateway:
-                old_gateway.close(preserve_chatgpt=new_gateway.chatgpt)
-            if connections is not None and account_toolset is not None:
+            if connections is not None:
                 connections.settings = new_settings
-                current_binding = connections.binding or connections.stored()
-                harness.swap_tools(account_toolset(current_binding, loaded.get("browse")))
-            if chatgpt_auth_changed:
-                try:
-                    choice = model_choice.read()
-                    connected = new_gateway.chatgpt is not None and new_gateway.chatgpt.connected
-                    if not connected and choice and choice.startswith("openai-chatgpt:"):
-                        model_choice.write(None)
-                    elif connected and not model_locked and choice is None:
-                        selected = next(
-                            (
-                                model
-                                for model in new_gateway.selectable_models(require_tools=True)
-                                if model.startswith("openai-chatgpt:")
-                            ),
-                            None,
-                        )
-                        if selected is not None:
-                            model_choice.write(selected)
-                            runner.owner_model = selected
-                except OSError:
-                    raise OnboardingError("Bud could not save the default model.") from None
+            old_gateway.close(preserve_chatgpt=new_gateway.chatgpt)
 
     chatgpt_login = ChatGPTLoginManager(
         settings.data_dir,
         on_before_auth=lambda: gateway.close(),
         on_complete=lambda: reload_runtime_config(chatgpt_auth_changed=True),
+        activation_lock=refresh_lock,
     )
     if setup_journal is not None:
         # The setup toolset was built before the log, hub, and runner existed; one seam
@@ -1146,14 +1172,26 @@ def _create_app(
         return _onboarding_payload()
 
     @app.post("/onboarding/keys")
-    def update_onboarding_keys(body: OnboardingKeysRequest) -> JSONResponse:
+    async def update_onboarding_keys(body: OnboardingKeysRequest) -> JSONResponse:
         if not body.keys:
             return _onboarding_payload()
+        if simulate:
+            raise HTTPException(422, "API keys are disabled in simulation.")
         try:
-            cleared = write_env_updates(config_env_path, body.keys)
-            reload_runtime_config(cleared_keys=cleared)
+            updates = await validate_key_updates(body.keys)
+        except KeyCheckUnavailable as exc:
+            raise HTTPException(503, str(exc)) from None
         except OnboardingError as exc:
             raise HTTPException(422, str(exc)) from None
+        try:
+            with refresh_lock:
+                install_key_updates(
+                    config_env_path,
+                    updates,
+                    lambda cleared: reload_runtime_config(cleared_keys=cleared),
+                )
+        except (OnboardingError, OSError, ValueError):
+            raise HTTPException(503, "Bud couldn’t save and activate the configuration.") from None
         return _onboarding_payload()
 
     @app.post("/onboarding/chatgpt/start")
@@ -1163,6 +1201,12 @@ def _create_app(
             await manager.start()
         except (ChatGPTError, OnboardingError) as exc:
             raise HTTPException(503, str(exc)) from None
+        return _onboarding_payload()
+
+    @app.post("/onboarding/chatgpt/retry")
+    async def retry_chatgpt_onboarding() -> JSONResponse:
+        manager: ChatGPTLoginManager = app.state.chatgpt_login
+        await manager.retry()
         return _onboarding_payload()
 
     @app.post("/onboarding/chatgpt/cancel")

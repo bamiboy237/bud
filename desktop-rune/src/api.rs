@@ -109,10 +109,38 @@ impl Api {
         body: Option<Value>,
     ) -> Result<T> {
         let mut request = self.request(method, path).timeout(Duration::from_secs(30));
+        let removing = path == "onboarding/keys"
+            && body
+                .as_ref()
+                .and_then(|value| value.get("keys"))
+                .and_then(Value::as_object)
+                .is_some_and(|keys| !keys.is_empty() && keys.values().all(Value::is_null));
         if let Some(body) = body {
             request = request.json(&body);
         }
-        decode(request.send().await).await
+        let response = request.send().await;
+        if path == "onboarding/keys" {
+            match response.as_ref().map(Response::status) {
+                Ok(reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
+                    return Err(if removing {
+                        "Bud couldn’t remove this key. Try again."
+                    } else {
+                        "Bud couldn’t verify this key. Check it and try again."
+                    }
+                    .into());
+                }
+                Ok(reqwest::StatusCode::SERVICE_UNAVAILABLE) => {
+                    return Err(if removing {
+                        "Bud couldn’t remove this key right now. Try again shortly."
+                    } else {
+                        "Bud couldn’t check this key right now. Try again shortly."
+                    }
+                    .into());
+                }
+                _ => {}
+            }
+        }
+        decode(response).await
     }
 
     pub async fn upload(&self, session: &str, id: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
@@ -184,36 +212,48 @@ async fn local_server() -> Result<(String, String, Child)> {
         })
         .unwrap_or_else(|| "python3".into());
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let mut child = Command::new(python)
+    let mut command = Command::new(python);
+    command
         .arg("-c")
         .arg(include_str!("local_server.py"))
         .current_dir(env::temp_dir())
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .env(
+            "BUD_RUNE_DEV",
+            env::var_os("BUD_RUNE_DEV").unwrap_or_default(),
+        )
         .env("PYTHONPATH", root.join("src"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("OWNER_TOKEN", &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(false)
-        .spawn()
-        .map_err(|_| {
-            "Could not start local Bud. Set BUD_PYTHON to Bud’s Python environment.".to_owned()
-        })?;
+        .kill_on_drop(false);
+    if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+        command.env("HOME", home);
+    }
+    let mut child = command.spawn().map_err(|_| {
+        "Could not start local Bud. Set BUD_PYTHON to Bud’s Python environment.".to_owned()
+    })?;
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let port = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some(line) = lines.next_line().await.ok().flatten() {
-            if let Some(port) = line.strip_prefix("BUD_PORT=") {
-                return port.parse::<u16>().ok();
+            if let Some(port) = line.strip_prefix("BUD_PORT=")
+                && let Ok(port) = port.parse::<u16>()
+            {
+                return Ok(port);
+            }
+            if line == "BUD_ERROR=already_running" {
+                return Err("Local Bud is already running.".to_owned());
             }
         }
-        None
+        Err("Local Bud did not start. Check your Bud installation and try again.".to_owned())
     })
     .await
-    .ok()
-    .flatten()
-    .ok_or("Local Bud did not start. Check your Bud installation and try again.")?;
+    .unwrap_or_else(|_| {
+        Err("Local Bud did not start. Check your Bud installation and try again.".to_owned())
+    })?;
     Ok((format!("http://127.0.0.1:{port}"), token, child))
 }
 

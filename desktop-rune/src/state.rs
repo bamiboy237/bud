@@ -175,6 +175,8 @@ pub struct State {
     pub starting: bool,
     pub needs_onboarding: bool,
     pub onboarding_open: bool,
+    pub setup_step: crate::onboarding::SetupStep,
+    onboarding_updated: Option<std::time::Instant>,
     pub error: Option<String>,
     pub stream_error: Option<String>,
     pub busy: bool,
@@ -364,6 +366,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        crate::onboarding::reset_step(self);
         self.onboarding_open = false;
         self.snooze_target = None;
         self.docs.remove("task-detail");
@@ -384,6 +387,7 @@ impl State {
     }
 
     pub fn select_tab(&mut self, tab: Tab) {
+        crate::onboarding::reset_step(self);
         self.tab = tab;
         self.error = None;
         match tab {
@@ -403,26 +407,42 @@ impl State {
         let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
             return;
         };
+        let started = std::time::Instant::now();
         tokio::spawn(async move {
             let result = if matches!(path, "home" | "sessions" | "routines") {
                 api.optional_doc(path).await
             } else {
                 api.get(path).await
             };
-            handle.update(move |s, _| match result {
-                Ok(doc) => s.store(path, doc),
-                Err(error) => s.error = Some(error),
+            handle.update(move |s, _| {
+                if path == "onboarding" && s.has_newer_onboarding(started) {
+                    return;
+                }
+                match result {
+                    Ok(doc) => s.store(path, doc),
+                    Err(error) => s.error = Some(error),
+                }
             });
         });
     }
 
+    fn has_newer_onboarding(&self, started: std::time::Instant) -> bool {
+        self.busy
+            || self
+                .onboarding_updated
+                .is_some_and(|updated| updated > started)
+    }
+
     fn store(&mut self, path: &'static str, doc: Value) {
         if path == "onboarding" {
+            self.onboarding_updated = Some(std::time::Instant::now());
             let needs = doc["needs_onboarding"]
                 .as_bool()
                 .unwrap_or(self.needs_onboarding);
             if self.needs_onboarding && !needs {
+                self.page = Page::Chat;
                 self.onboarding_open = false;
+                crate::onboarding::reset_step(self);
             }
             self.needs_onboarding = needs;
         }
@@ -838,7 +858,10 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
             }
         }
     });
-    refresh(api, handle).await;
+    tokio::join!(
+        refresh(api.clone(), handle.clone()),
+        refresh_onboarding(api, handle)
+    );
     Ok(())
 }
 
@@ -847,20 +870,13 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
     let mut rounds = 0;
     loop {
         tick.tick().await;
-        let (browser, onboarding) = tokio::join!(api.get("browser/view"), api.get("onboarding"));
+        let browser = api.get("browser/view").await;
         handle.update_if(move |s, _| {
             let mut changed = s.expire_snoozes(chrono::Utc::now().timestamp());
-            for (path, result) in [
-                ("browser/view", Ok(browser.unwrap_or(Value::Null))),
-                ("onboarding", onboarding),
-            ] {
-                if let Ok(doc) = result
-                    && !(path == "onboarding" && s.busy)
-                    && s.doc(path) != &doc
-                {
-                    s.store(path, doc);
-                    changed = true;
-                }
+            let browser = browser.unwrap_or(Value::Null);
+            if s.doc("browser/view") != &browser {
+                s.store("browser/view", browser);
+                changed = true;
             }
             changed
         });
@@ -876,6 +892,28 @@ async fn refresh(api: Api, handle: AppHandle<State>) {
             });
         }
         rounds += 1;
+    }
+}
+
+async fn refresh_onboarding(api: Api, handle: AppHandle<State>) {
+    loop {
+        let started = std::time::Instant::now();
+        if let Ok(doc) = api.get::<Value>("onboarding").await {
+            let active = matches!(
+                doc["chatgpt"]["status"].as_str(),
+                Some("waiting" | "connecting")
+            );
+            handle.update_if(move |s, _| {
+                if s.has_newer_onboarding(started) || s.doc("onboarding") == &doc {
+                    return false;
+                }
+                s.store("onboarding", doc);
+                true
+            });
+            tokio::time::sleep(Duration::from_millis(if active { 700 } else { 2000 })).await;
+        } else {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
     }
 }
 
@@ -1142,5 +1180,47 @@ mod tests {
         assert!(s2.dismissed.contains("routine:1"));
         assert_eq!(s2.home_selected.as_deref(), Some("approval:email-1"));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod onboarding_lifecycle {
+    use super::*;
+
+    #[test]
+    fn gateway_readiness_enters_chat_and_discards_secret_input() {
+        let mut s = State {
+            needs_onboarding: true,
+            onboarding_open: true,
+            setup_step: crate::onboarding::SetupStep::Key("OPENAI_API_KEY".into()),
+            ..State::default()
+        };
+        s.store(
+            "onboarding",
+            json!({"needs_onboarding":true,"chatgpt":{"status":"connecting"}}),
+        );
+        assert!(s.needs_onboarding);
+        s.store(
+            "onboarding",
+            json!({"needs_onboarding":false,"chatgpt":{"status":"connected"}}),
+        );
+        assert!(!s.needs_onboarding);
+        assert!(!s.onboarding_open);
+        assert!(s.page == Page::Chat);
+        assert!(matches!(
+            s.setup_step,
+            crate::onboarding::SetupStep::Welcome
+        ));
+    }
+
+    #[test]
+    fn local_onboarding_response_supersedes_poll_snapshot() {
+        let mut s = State::default();
+        let earlier = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap();
+        s.store("onboarding", json!({"needs_onboarding":false}));
+        assert!(s.has_newer_onboarding(earlier));
+        assert!(!s.has_newer_onboarding(std::time::Instant::now()));
     }
 }

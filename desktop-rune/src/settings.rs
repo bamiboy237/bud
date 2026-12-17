@@ -699,6 +699,8 @@ mod tests {
         rt.click("General");
         assert!(rt.find("default-model").is_none());
         rt.click("manage-accounts");
+        assert!(rt.find("select-test-provider").is_some());
+        rt.click("select-test-provider");
         assert!(rt.find("test-provider").is_some());
         rt.click("account-access-done");
         assert!(rt.find("manage-accounts").is_some());

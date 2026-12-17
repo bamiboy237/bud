@@ -13,7 +13,7 @@ export CARGO_TARGET_DIR=/tmp/bud-cargo-target-rune
 cargo run --locked
 ```
 
-With no `BUD_URL`, the client starts Bud on a free loopback port. It creates a temporary workspace and removes it when the client closes. The launcher uses the checkout’s `.venv/bin/python` or `python3`. Set `BUD_PYTHON` to an absolute path to a Python environment with Bud’s dependencies if needed.
+With no `BUD_URL`, the client starts Bud on a free loopback port. It stores the desktop’s accounts and workspace in `~/Library/Application Support/Bud/Rune` (Linux: `~/.local/state/bud-rune`). This does not read or migrate `~/.bud`. For a fresh, temporary session, launch with `BUD_RUNE_DEV=1` or use `scripts/dev-stack` for an isolated external server. The launcher uses the checkout’s `.venv/bin/python` or `python3`. Set `BUD_PYTHON` to an absolute path to a Python environment with Bud’s dependencies if needed.
 
 For an existing isolated backend, set `BUD_URL` and `BUD_TOKEN` before launch. Use HTTPS for remote servers.
 
@@ -47,4 +47,4 @@ cargo run --locked -- --scene home --scale 2 --snap /tmp/rune_home.png
 cargo run --locked -- --snap-cpu home /tmp/rune_home.png
 ```
 
-Scenes use sample data. Try `home`, `home-dark`, `chat`, `chat-code`, `chat-active`, `question`, `guide`, `calendar`, `browser`, `routines`, `routine-review`, `routine-form`, `settings-appearance`, `onboarding` or `palette`. The software renderer saves 2240 × 1560 PNGs by default. Append `--wide` after the output path for a 1440 × 1024 reference-size render, or append `--compact` to check a 720 × 510 window at 2×.
+Scenes use sample data. Try `home`, `home-dark`, `chat`, `chat-code`, `chat-active`, `question`, `guide`, `calendar`, `browser`, `routines`, `routine-review`, `routine-form`, `settings-appearance`, `onboarding` or `palette`. For sign-in, use `onboarding`, `onboarding-providers`, `onboarding-key`, `onboarding-waiting`, `onboarding-connecting`, `onboarding-retry`, or `onboarding-accounts`. The software renderer saves 2240 × 1560 PNGs by default. Append `--wide` after the output path for a 1440 × 1024 reference-size render, or append `--compact` to check a 720 × 510 window at 2×.

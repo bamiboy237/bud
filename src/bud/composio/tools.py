@@ -693,12 +693,16 @@ class ComposioTools(WrapperToolset[None]):
 
 
 def build_toolset(
-    connections: Connections, binding: AccountBinding | None, session_dir: Path
+    connections: Connections,
+    binding: AccountBinding | None,
+    session_dir: Path,
+    *,
+    include_discovery: bool | None = None,
 ) -> CombinedToolset[None]:
     """Account tools for exactly `binding`: they dispatch only while it is current."""
-    discovery = (
-        [discovery_tool(connections)] if connections.settings.composio_api_key is not None else []
-    )
+    if include_discovery is None:
+        include_discovery = connections.settings.composio_api_key is not None
+    discovery = [discovery_tool(connections)] if include_discovery else []
     base: list[Tool[None]] = [Tool(current_time), Tool(ask_user), Tool(present_ui)]
     base.extend(Tool(find) for find in discovery)
     if binding is None or not binding.accounts:
