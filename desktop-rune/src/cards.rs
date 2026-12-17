@@ -1,3 +1,8 @@
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    time::Duration,
+};
+
 use rune::{
     El, TextEdit, Tx, auto_grow, col, row, text_input,
     tok::{TextStyle, motion},
@@ -11,7 +16,7 @@ use crate::{
     theme::{
         CARD_HEAD, CHEVRON, EMAIL_BODY, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_CLOSE, ICON_COMMENT,
         ICON_MAIL, LABEL, META, ROW_TITLE, Theme, action, button, card, ghost_icon, hairline, icon,
-        input, label, paragraph, toggle,
+        input, label, paragraph, space, toggle,
     },
 };
 
@@ -48,25 +53,110 @@ pub(crate) fn source_name(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-fn activity_source(call: &Activity) -> Option<(&'static str, String)> {
+struct Evidence {
+    kind: &'static str,
+    title: String,
+    excerpt: Option<String>,
+    path: Option<String>,
+    url: Option<String>,
+}
+
+fn evidence_excerpt(text: &str) -> Option<String> {
+    let mut text = text
+        .split_whitespace()
+        .take(26)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = text.chars();
+    let short: String = chars.by_ref().take(140).collect();
+    if chars.next().is_some() {
+        text = format!("{short}…");
+    }
+    source_name(&text).map(str::to_owned)
+}
+
+fn activity_source(call: &Activity) -> Option<Evidence> {
     let (outcome, result) = call.result.as_ref()?;
     if !matches!(outcome.as_str(), "success" | "ok") {
+        return None;
+    }
+    let data: Value = serde_json::from_str(result).unwrap_or_default();
+    if data["ok"] == false || data["successful"] == false || !data["error"].is_null() {
         return None;
     }
     match call.title.as_str() {
         "read_file" | "read_document" => {
             let path = call.args["path"].as_str()?;
             let name = source_name(path.rsplit('/').next()?)?;
-            Some(("file", name.to_owned()))
+            Some(Evidence {
+                kind: "file",
+                title: name.to_owned(),
+                excerpt: data["excerpt"]
+                    .as_str()
+                    .or_else(|| {
+                        data["markdown"].as_str().and_then(|text| {
+                            text.lines()
+                                .find(|line| line.len() >= 24 && source_name(line).is_some())
+                        })
+                    })
+                    .and_then(evidence_excerpt),
+                path: crate::schema::safe_rel_path(path).then(|| path.to_owned()),
+                url: None,
+            })
         }
         "read_thread" | "GMAIL_FETCH_MESSAGE_BY_THREAD_ID" | "GMAIL_FETCH_MESSAGE_BY_ID" => {
-            let result: Value = serde_json::from_str(result).unwrap_or_default();
-            let subject = call.args["subject"]
+            let result = data;
+            let title = call.args["subject"]
                 .as_str()
                 .or_else(|| result["subject"].as_str())
                 .and_then(source_name)
                 .unwrap_or("Email thread");
-            Some(("email", subject.to_owned()))
+            let url = result["web_url"]
+                .as_str()
+                .or_else(|| result["url"].as_str())
+                .filter(|url| {
+                    reqwest::Url::parse(url).is_ok_and(|parsed| {
+                        parsed.scheme() == "https"
+                            && parsed.host_str() == Some("mail.google.com")
+                            && parsed.username().is_empty()
+                            && parsed.password().is_none()
+                    })
+                })
+                .map(str::to_owned);
+            let excerpt = result["snippet"]
+                .as_str()
+                .or_else(|| result["excerpt"].as_str())
+                .and_then(evidence_excerpt);
+            Some(Evidence {
+                kind: "email",
+                title: title.to_owned(),
+                excerpt,
+                path: None,
+                url,
+            })
+        }
+        "list_events" | "GOOGLECALENDAR_EVENTS_LIST" => {
+            let instant = |keys: [&str; 2]| {
+                keys.iter().find_map(|key| {
+                    chrono::DateTime::parse_from_rfc3339(call.args[*key].as_str()?).ok()
+                })
+            };
+            let excerpt = instant(["start", "time_min"])
+                .zip(instant(["end", "time_max"]))
+                .map(|(start, end)| {
+                    format!(
+                        "Checked events from {} to {}.",
+                        start.format("%b %-d, %-I:%M %p"),
+                        end.format("%b %-d, %-I:%M %p %:z")
+                    )
+                });
+            Some(Evidence {
+                kind: "calendar",
+                title: "Calendar".to_owned(),
+                excerpt,
+                path: None,
+                url: None,
+            })
         }
         _ => None,
     }
@@ -99,9 +189,16 @@ fn file_search_summary(call: &Activity) -> Option<String> {
     Some(title)
 }
 
-fn source_title(sources: &[(&str, String)]) -> String {
-    let files = sources.iter().filter(|(kind, _)| *kind == "file").count();
-    let emails = sources.len() - files;
+fn source_title(sources: &[Evidence]) -> String {
+    let files = sources
+        .iter()
+        .filter(|source| source.kind == "file")
+        .count();
+    let emails = sources
+        .iter()
+        .filter(|source| source.kind == "email")
+        .count();
+    let calendar = sources.iter().any(|source| source.kind == "calendar");
     let mut groups = Vec::new();
     if files > 0 {
         groups.push(format!(
@@ -114,6 +211,9 @@ fn source_title(sources: &[(&str, String)]) -> String {
             "Read {emails} email{}",
             if emails == 1 { "" } else { "s" }
         ));
+    }
+    if calendar {
+        groups.push("Checked Calendar".into());
     }
     groups.join(" · ")
 }
@@ -145,18 +245,16 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
     let open = s.disclosed.contains(&seq);
     let heading = action(&title, t)
         .key("activity-trigger")
-        .h(24.0)
-        .gap(7.0)
+        .h(28.0)
+        .px(4.0)
+        .gap(6.0)
         .expanded(open)
+        .child(icon(ICON_CHECK_CIRCLE, t.good).size(13.0, 13.0))
         .child(label(title, META, t.secondary).min_w(0.0).truncate_fade())
         .child(
             icon(CHEVRON, t.secondary)
-                .size(12.0, 12.0)
-                .rotate(if open {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                })
+                .size(11.0, 11.0)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
                 .rotate_motion(motion::SNAPPY),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -166,7 +264,7 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
         .key(format!("activity-{seq}"))
         .w_full()
         .items_start()
-        .gap(6.0)
+        .gap(4.0)
         .child(heading);
     if open {
         out = out.child(
@@ -177,36 +275,105 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
                 .w_full()
                 .items_start()
                 .gap(2.0)
-                .children(sources.into_iter().enumerate().map(|(i, (kind, name))| {
-                    let (path, tone) = if kind == "email" {
-                        (ICON_MAIL, t.rose)
-                    } else if name.to_ascii_lowercase().ends_with(".xlsx") {
-                        (
-                            "M3.5 4.5h13v11h-13z M3.5 8.5h13 M8 8.5v7 M3.5 12h13",
-                            t.good,
-                        )
-                    } else {
-                        (crate::theme::ICON_FILE, t.warn)
-                    };
-                    row()
-                        .key(format!("activity-source-{seq}-{i}"))
-                        .role("listitem")
-                        .label(name.clone())
-                        .items_center()
-                        .min_h(28.0)
-                        .px(4.0)
-                        .gap(9.0)
-                        .child(icon(path, tone))
-                        .child(
-                            label(name, LABEL, t.ink)
-                                .min_w(0.0)
-                                .wrap_anywhere()
-                                .selectable(true),
-                        )
-                })),
+                .children(
+                    sources
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, source)| evidence_row(s, t, seq, i, source)),
+                ),
         );
     }
     Some(out)
+}
+
+fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El {
+    let Evidence {
+        kind,
+        title,
+        excerpt,
+        path,
+        url,
+    } = source;
+    let row_id = format!("activity-source-{seq}-{i}");
+    let flag = format!("source-details-{}-{seq}-{i}", s.session);
+    let open = s.flags.contains(&flag);
+    let has_details = excerpt.is_some() || path.is_some() || url.is_some();
+    let (glyph, tone) = match kind {
+        "email" => (ICON_MAIL, t.rose),
+        "calendar" => (crate::theme::ICON_CALENDAR, t.good),
+        _ => (crate::theme::ICON_FILE, t.warn),
+    };
+    let line = || {
+        row()
+            .items_center()
+            .gap(5.0)
+            .min_w(0.0)
+            .child(icon(glyph, tone).size(14.0, 14.0))
+            .child(
+                label(&title, META, t.ink)
+                    .min_w(0.0)
+                    .wrap_anywhere()
+                    .selectable(!has_details),
+            )
+    };
+    let chip = if has_details {
+        action(&title, t)
+            .key(format!("evidence-chip-{seq}-{i}"))
+            .expanded(open)
+            .px(7.0)
+            .min_h(26.0)
+            .gap(4.0)
+            .fill(t.well)
+            .child(line())
+            .child(icon(CHEVRON, t.secondary).size(10.0, 10.0))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
+            })
+    } else {
+        line().min_h(26.0).px(4.0)
+    };
+    let mut block = col()
+        .key(row_id)
+        .role("listitem")
+        .label(title)
+        .min_w(0.0)
+        .items_start()
+        .gap(4.0)
+        .child(chip);
+    if open {
+        if let Some(excerpt) = excerpt {
+            block = block.child(
+                label(excerpt, META, t.secondary)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+        if let Some(path) = path {
+            block = block.child(
+                crate::theme::inline("Open original", t)
+                    .key(format!("open-source-{seq}-{i}"))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            ComponentAction::OpenWorkspaceFile { path: path.clone() },
+                        )
+                    }),
+            );
+        }
+        if let Some(url) = url {
+            block = block.child(
+                crate::theme::inline("Open original", t)
+                    .key(format!("open-source-{seq}-{i}"))
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if tx.open_url_redacted(&url).is_err() {
+                            s.error = Some("Couldn’t open the original message.".into());
+                        }
+                    }),
+            );
+        }
+    }
+    block
 }
 
 pub fn approval(s: &State, item: &Value, t: Theme) -> El {
@@ -234,6 +401,149 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> El {
         };
     }
     generic_approval(s, item, t)
+}
+
+fn pending_review_context(item: &Value) -> Option<String> {
+    if !reviewable(item) {
+        return None;
+    }
+    let args = &item["args"];
+    let tool = string(item, "tool");
+    if is_mail(tool) {
+        return [
+            "to",
+            "recipient",
+            "recipient_email",
+            "recipient_email_address",
+        ]
+        .into_iter()
+        .map(|key| addresses(&args[key]))
+        .find_map(|recipient| source_name(&recipient).map(str::to_owned));
+    }
+    let (start, end) = match tool {
+        "create_event" | "move_event" => ("start", "end"),
+        "GOOGLECALENDAR_CREATE_EVENT" => ("start_datetime", "end_datetime"),
+        _ => return None,
+    };
+    let start = chrono::DateTime::parse_from_rfc3339(string(args, start)).ok()?;
+    let end = chrono::DateTime::parse_from_rfc3339(string(args, end)).ok()?;
+    if start >= end {
+        return None;
+    }
+    if start.date_naive() == end.date_naive() && start.offset() == end.offset() {
+        Some(format!(
+            "{}–{}",
+            start.format("%a, %b %-d · %-I:%M %p"),
+            end.format("%-I:%M %p")
+        ))
+    } else {
+        Some(format!(
+            "{}–{}",
+            start.format("%b %-d, %-I:%M %p %:z"),
+            end.format("%b %-d, %-I:%M %p %:z")
+        ))
+    }
+}
+
+/// A single visual shell, never a single permission: each row still reviews its own request.
+pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
+    let mut queue = card(t)
+        .key("approval-queue")
+        .w_full()
+        .max_w(400.0)
+        .padding(8.0)
+        .gap(4.0)
+        .child(label("Review actions", CARD_HEAD, t.ink).w_full());
+    for (index, item) in approvals.iter().enumerate() {
+        let id = string(item, "approval_id");
+        let tool = string(item, "tool");
+        let title = item["title"]
+            .as_str()
+            .and_then(source_name)
+            .filter(|_| reviewable(item))
+            .map_or_else(
+                || {
+                    if reviewable(item) {
+                        clean_tool_title(tool)
+                    } else {
+                        "Review request".into()
+                    }
+                },
+                str::to_owned,
+            );
+        let flag = format!("review-row:{}:{id}", s.session);
+        let revising = s.flags.contains(&format!("revise-open-{id}"));
+        let open = revising || ((index == 0) ^ s.flags.contains(&flag));
+        let context = if open {
+            None
+        } else {
+            pending_review_context(item)
+        };
+        let accessible = context
+            .as_ref()
+            .map_or_else(|| title.clone(), |context| format!("{title} · {context}"));
+        let toggle = action(&accessible, t)
+            .key(format!("review-row-{id}"))
+            .disabled(revising)
+            .w_full()
+            .min_h(28.0)
+            .px(4.0)
+            .gap(6.0)
+            .items_center()
+            .expanded(open)
+            .child(
+                icon(
+                    match tool {
+                        mail if is_mail(mail) => ICON_MAIL,
+                        "create_event"
+                        | "move_event"
+                        | "delete_event"
+                        | "GOOGLECALENDAR_CREATE_EVENT" => crate::theme::ICON_CALENDAR,
+                        "workspace_create" | "workspace_update" => crate::theme::ICON_FILE,
+                        _ => ICON_CLOCK,
+                    },
+                    t.secondary,
+                )
+                .size(14.0, 14.0),
+            )
+            .child(
+                label(title, LABEL, t.ink)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            )
+            .child(if let Some(context) = context {
+                label(context, META, t.secondary)
+                    .min_w(0.0)
+                    .max_w(185.0)
+                    .truncate_fade()
+            } else {
+                rune::el()
+            })
+            .child(icon(CHEVRON, t.secondary).size(11.0, 11.0))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
+            });
+        if index > 0 {
+            queue = queue.child(hairline(t));
+        }
+        queue = queue.child(toggle);
+        if open {
+            let details = if is_mail(tool) && s.snapshot.pending_approvals.contains(item) {
+                email_draft_inner(s, item, t, true)
+            } else {
+                approval(s, item, t)
+            };
+            queue = queue.child(
+                details
+                    .key(format!("review-{id}"))
+                    .border(0.0, t.rule)
+                    .radius(0.0)
+                    .fill(t.card),
+            );
+        }
+    }
+    queue
 }
 
 pub fn is_mail(tool: &str) -> bool {
@@ -731,19 +1041,90 @@ fn toggle_note(s: &mut State, tx: &mut Tx, flag: &str, input: &str) {
     }
 }
 
-fn mail_action(item: &Value, key: String, t: Theme) -> El {
-    let (title, glyph) = if matches!(
-        string(item, "tool"),
-        "draft_reply" | "GMAIL_CREATE_EMAIL_DRAFT"
-    ) {
-        ("Save draft", crate::theme::ICON_SAVE)
-    } else {
-        ("Send email", crate::theme::ICON_PLANE)
-    };
-    crate::theme::primary_icon(key, title, glyph, t)
+fn confirmed_action(
+    s: &State,
+    item: &Value,
+    key: String,
+    title: &str,
+    hold_title: &str,
+    remember: bool,
+    t: Theme,
+) -> El {
+    let session = s.session.clone();
+    let item = item.clone();
+    let enabled = can_approve(s, &item);
+    let mut revision = DefaultHasher::new();
+    item.to_string().hash(&mut revision);
+    let flag = format!(
+        "confirm:{}:{}:{:x}:{remember}",
+        s.session,
+        string(&item, "approval_id"),
+        revision.finish()
+    );
+    let cancel_key = format!("{key}-cancel");
+    if s.flags.contains(&flag) {
+        let cancel = flag.clone();
+        let finish = flag.clone();
+        let confirm = format!("{key}-confirm");
+        return row()
+            .items_center()
+            .gap(4.0)
+            .child(
+                button(title, t, true)
+                    .h(28.0)
+                    .key(confirm)
+                    .disabled(!enabled)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.flags.remove(&finish);
+                        approve_reviewed(s, tx, &session, &item, remember);
+                    }),
+            )
+            .child(button("Cancel", t, false).h(28.0).key(cancel_key).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.flags.remove(&cancel);
+                    tx.focus(&key, true);
+                },
+            ));
+    }
+    let arm = flag.clone();
+    let arm_with_key = flag.clone();
+    let cancel_with_key = cancel_key.clone();
+    button(hold_title, t, true)
+        .label(title)
+        .help(title)
+        .description("Hold the pointer to proceed, or press to show Confirm and Cancel.")
+        .key(key)
+        .h(28.0)
+        .disabled(!enabled)
+        .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
+            s.flags.remove(&flag);
+            approve_reviewed(s, tx, &session, &item, remember);
+        })
+        .long_press_delay(Duration::from_millis(600))
+        .on_key(move |s: &mut State, key, tx: &mut Tx| {
+            if key.key == rune::Key::Enter
+                || matches!(&key.key, rune::Key::Text(text) if text == " ")
+            {
+                if !s.busy && enabled && !tx.key_repeat() {
+                    s.flags.insert(arm_with_key.clone());
+                    tx.focus(&cancel_with_key, true);
+                }
+                true
+            } else {
+                false
+            }
+        })
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.flags.insert(arm.clone());
+            tx.focus(&cancel_key, true);
+        })
 }
 
 pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
+    email_draft_inner(s, item, t, false)
+}
+
+fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     let id = string(item, "approval_id");
     let (orig_to, orig_subject, orig_body, header_label, cc_label) = email_origin(item);
     let (k_to, k_sub, k_body) = (
@@ -772,7 +1153,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(label("To", META, t.secondary).w(56.0).shrink_by(0.0))
+        .child(label("To", META, t.secondary).w(48.0).shrink_by(0.0))
         .child(
             row().grow(1.0).min_w(0.0).items_center().child(
                 row()
@@ -819,7 +1200,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                     row()
                         .w_full()
                         .gap(8.0)
-                        .child(label(name, META, t.secondary).w(56.0))
+                        .child(label(name, META, t.secondary).w(48.0))
                         .child(
                             label(value, META, t.ink)
                                 .grow(1.0)
@@ -841,7 +1222,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(label("Subject", META, t.secondary).w(56.0).shrink_by(0.0))
+                .child(label("Subject", META, t.secondary).w(48.0).shrink_by(0.0))
                 .child(
                     inline_draft_field(
                         s,
@@ -858,16 +1239,20 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
 
     let mut body_col = col()
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(9.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
         .child(envelope)
         .child(inline_draft_field(
             s,
             k_body.clone(),
             &orig_body,
             "Write your message…",
-            EMAIL_BODY,
+            if embedded {
+                TextStyle::new(14.0, 400.0).lh(18.0)
+            } else {
+                EMAIL_BODY
+            },
             t,
             false,
         ));
@@ -982,14 +1367,46 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
         let menu_key = format!("email-options-{id}");
         let expanded = s.flags.contains(&menu_key);
         let chat = s.page == Page::Chat;
-        let mut controls = row().w_full().pt(2.0).gap(4.0).items_center().child(
-            mail_action(item, format!("email-send-{id}"), t)
-                .mr(4.0)
+        let send_key = format!("email-send-{id}");
+        let send = if matches!(
+            string(item, "tool"),
+            "draft_reply" | "GMAIL_CREATE_EMAIL_DRAFT"
+        ) {
+            button("Save draft", t, true)
+                .help("Save draft")
+                .key(send_key)
+                .h(28.0)
                 .disabled(!can_approve(s, item))
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     approve_reviewed(st, tx, &session_send, &reviewed, false);
-                }),
-        );
+                })
+        } else {
+            confirmed_action(s, item, send_key, "Send email", "Hold to send", false, t)
+        };
+        let defer_id = id.to_owned();
+        let mut controls = row()
+            .w_full()
+            .flex_wrap()
+            .pt(2.0)
+            .gap(4.0)
+            .items_center()
+            .child(space())
+            .child(
+                crate::theme::inline("Not now", t)
+                    .h(28.0)
+                    .key(format!("email-defer-{id}"))
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            ComponentAction::SnoozeItem {
+                                item_id: format!("approval:{defer_id}"),
+                            },
+                        );
+                    }),
+            )
+            .child(send);
         if chat {
             let key = k_body.clone();
             controls = controls
@@ -1067,18 +1484,23 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
     let expanded = s.flags.contains(&original_key);
     let mut header = row()
         .w_full()
-        .px(16.0)
-        .py(7.0)
+        .px(10.0)
+        .py(if embedded { 2.0 } else { 6.0 })
         .items_center()
-        .gap(8.0)
-        .fill(t.tint_header)
-        .child(icon(ICON_MAIL, t.rose))
-        .child(
-            label(header_label, LABEL, t.secondary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate_fade(),
-        );
+        .gap(6.0);
+    if embedded {
+        header = header.child(space());
+    } else {
+        header = header
+            .fill(t.tint_header)
+            .child(icon(ICON_MAIL, t.rose))
+            .child(
+                label(header_label, LABEL, t.secondary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate_fade(),
+            );
+    }
     let messages = items(&item["preview"]["messages"]);
     if !messages.is_empty() {
         header = header.child(
@@ -1107,15 +1529,17 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
     let mut panel = card(t)
         .key(format!("approval-{id}"))
         .w_full()
-        .clip_rounded(t.radius.card)
-        .child(header);
+        .clip_rounded(t.radius.card);
+    if !embedded || !messages.is_empty() {
+        panel = panel.child(header);
+    }
     if expanded {
         panel = panel.child(
             col()
                 .key(format!("thread-{id}"))
                 .w_full()
                 .px(20.0)
-                .py(12.0)
+                .py(8.0)
                 .gap(10.0)
                 .children(messages.iter().map(|msg| {
                     let sender = string(msg, "sender");
@@ -1165,7 +1589,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     let remember = grantable && s.flags.contains(&rem_key);
     let rev_open = s.flags.contains(&rev_open_key);
 
-    let mut body = col().w_full().px(20.0).py(16.0).gap(12.0).child(
+    let mut body = col().w_full().px(10.0).py(8.0).gap(6.0).child(
         row()
             .w_full()
             .gap(8.0)
@@ -1334,22 +1758,25 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     } else {
         "Approve"
     };
+    let key = format!("approval-ok-{id}");
+    let approve = if require_preview && !tool.starts_with("workspace_") {
+        confirmed_action(s, item, key, primary_lbl, "Hold to approve", remember, t)
+    } else {
+        button(primary_lbl, t, enabled)
+            .key(key)
+            .h(28.0)
+            .disabled(!enabled)
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                approve_reviewed(st, tx, &s_ok, &reviewed, remember);
+            })
+    };
     body = body.child(
         row()
             .w_full()
             .pt(2.0)
             .gap(4.0)
             .items_center()
-            .child(
-                button(primary_lbl, t, enabled)
-                    .key(format!("approval-ok-{id}"))
-                    .mr(4.0)
-                    .opacity(if enabled { 1.0 } else { 0.55 })
-                    .disabled(!enabled)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        approve_reviewed(st, tx, &s_ok, &reviewed, remember);
-                    }),
-            )
+            .child(approve)
             .child(
                 ghost_icon(format!("approval-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
                     move |st: &mut State, tx: &mut Tx| {
@@ -1389,7 +1816,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
         .key(format!("approval-{id}"))
         .w_full()
         .clip_rounded(t.radius.card)
-        .max_w(if has_diff { 520.0 } else { 432.0 })
+        .max_w(400.0)
         .child(body)
 }
 
@@ -1426,6 +1853,78 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key}");
         }
+    }
+
+    #[test]
+    fn approval_confirmation_is_bound_to_reviewed_content_and_can_be_cancelled() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        s.snapshot.pending_approvals = vec![json!({
+            "approval_id":"mail-proof", "tool":"send_email",
+            "args":{"to":["example@example.test"],"subject":"Draft","body":"Original draft."}
+        })];
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        let ([x, y, w, h], _) = rt.presented("email-send-mail-proof").unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        rt.frame(0.7);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail-proof-confirm").is_none());
+        rt.window_focus(true);
+        rt.update(|_, tx| tx.focus("email-send-mail-proof", true));
+        rt.frame(0.0);
+        assert_eq!(rt.presented_focus_key(), Some("email-send-mail-proof"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail-proof-confirm").is_some());
+        assert_eq!(rt.state.snapshot.pending_approvals.len(), 1);
+        rt.click("email-send-mail-proof-cancel");
+        assert!(rt.find("email-send-mail-proof-confirm").is_none());
+        rt.click("email-send-mail-proof");
+        assert!(rt.find("email-send-mail-proof-confirm").is_some());
+        rt.update(|s, _| {
+            s.snapshot.pending_approvals[0]["args"]["body"] = json!("Revised draft.");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail-proof").is_some());
+        assert!(rt.find("email-send-mail-proof-confirm").is_none());
+    }
+
+    #[test]
+    fn evidence_links_accept_only_safe_originals() {
+        let mut call = Activity {
+            seq: 1,
+            id: "read".into(),
+            title: "GMAIL_FETCH_MESSAGE_BY_ID".into(),
+            args: json!({}),
+            result: Some((
+                "ok".into(),
+                json!({
+                    "subject":"Status", "snippet":"The review is ready.",
+                    "web_url":"https://mail.google.com.evil.example/mail/status"
+                })
+                .to_string(),
+            )),
+        };
+        let source = activity_source(&call).unwrap();
+        assert_eq!(source.excerpt.as_deref(), Some("The review is ready."));
+        assert!(source.url.is_none());
+        call.result = Some((
+            "ok".into(),
+            json!({"web_url":"https://mail.google.com/mail/u/0/#inbox/status"}).to_string(),
+        ));
+        assert!(activity_source(&call).unwrap().url.is_some());
+        call.title = "read_file".into();
+        call.args = json!({"path":"../outside.txt"});
+        assert!(activity_source(&call).unwrap().path.is_none());
     }
 
     #[test]

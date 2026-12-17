@@ -27,8 +27,6 @@ pub const CHEVRON: &str = "M5 8l5 5 5-5";
 pub const ICON_UP: &str = "M10 16V4 M5.5 8.5L10 4l4.5 4.5";
 pub const ICON_DOWN: &str = "M10 4v12 M5.5 11.5L10 16l4.5-4.5";
 pub const ICON_FORWARD: &str = "M7.5 4.5l5.5 5.5-5.5 5.5";
-pub const ICON_PLANE: &str = "M17 3L3 8.5l5.75 2.75L11.5 17 17 3Z M8.75 11.25L17 3";
-pub const ICON_SAVE: &str = "M4 3.5h10l2.5 2.5v10.5H4z M7 3.5V8h6V3.5 M7 16.5V11h6v5.5";
 pub const ICON_EDIT: &str = "M4 16l1-4 8.5-8.5 3 3L8 15z M12 5l3 3";
 pub const ICON_MORE: &str = "M4 10h.2 M10 10h.2 M16 10h.2";
 pub const ICON_CLOSE: &str = "M5 5l10 10 M15 5L5 15";
@@ -130,6 +128,7 @@ const DEFAULT_ICONS: IconTokens = IconTokens {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub compact: bool,
     pub reduced_motion: bool,
     pub canvas: Color,
     pub canvas_border: Color,
@@ -204,6 +203,7 @@ impl Theme {
         let mut theme = match string(appearance, "theme") {
             "paper" => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF3F0EA, 0x0E0E0B),
                 canvas: pick(0xFDFDFC, 0x141412),
@@ -258,6 +258,7 @@ impl Theme {
             },
             "stone" => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF5F4F2, 0x0C0C0E),
                 canvas: pick(0xFFFFFF, 0x141416),
@@ -312,6 +313,7 @@ impl Theme {
             },
             _ => Self {
                 dark,
+                compact: false,
                 reduced_motion: false,
                 rail: pick(0xF5F4F2, 0x1A1A15),
                 canvas: pick(0xF7F7F5, 0x0F0E0C),
@@ -390,6 +392,29 @@ impl Theme {
             focus_ring: theme.accent,
         };
         theme
+    }
+
+    /// Approved Stitch density for the workspace; sign-in retains its existing treatment.
+    pub fn compact_workspace(mut self) -> Self {
+        self.compact = true;
+        self.space = SpaceTokens {
+            xs: 4.0,
+            sm: 6.0,
+            md: 8.0,
+            lg: 10.0,
+            xl: 12.0,
+            xxl: 20.0,
+        };
+        self.radius = RadiusTokens {
+            sm: 6.0,
+            md: 8.0,
+            lg: 10.0,
+            card: 10.0,
+            pill: DEFAULT_RADII.pill,
+        };
+        self.elevation.card_y = 1.0;
+        self.elevation.card_blur = 6.0;
+        self
     }
 
     pub fn aether_sheet(mut self) -> Self {
@@ -545,9 +570,9 @@ pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
     let border = if primary { t.primary } else { t.rule };
     action(&title, t)
         .center()
-        .h(32.0)
+        .h(if t.compact { 29.0 } else { 32.0 })
         .min_w(44.0)
-        .px(14.0)
+        .px(if t.compact { 10.0 } else { 14.0 })
         .radius(t.radius.md)
         .fill(fill)
         .border(1.0, border)

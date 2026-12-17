@@ -34,6 +34,7 @@ use theme::{
 
 const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
 const CHAT: &str = "M16.9 9.3a6.9 6.9 0 0 1-7 6.6c-.9 0-1.8-.2-2.6-.5L3 16.7l1.2-3.6A6.7 6.7 0 0 1 3 9.3a7 7 0 0 1 13.9 0Z";
+const BROWSER: &str = "M4 4.5h12v11H4z M4 8h12 M6.6 6.2h.1";
 const ROUTINES: &str = ICON_CLOCK;
 const SETTINGS: &str = ICON_SLIDERS;
 
@@ -41,8 +42,8 @@ fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Them
     let mut item = action(title, t)
         .w_full()
         .h(32.0)
-        .px(10.0)
-        .gap(10.0)
+        .px(8.0)
+        .gap(8.0)
         .radius(6.0)
         .fill(if active {
             t.selected
@@ -99,6 +100,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             tx.animated();
         },
     );
+    let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
     if s.sidebar_collapsed || compact {
         let nav = |title, glyph, page| {
             icon_button(title, glyph, t, s.page == page)
@@ -109,8 +111,8 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .w(52.0)
             .h_full()
             .shrink_by(0.0)
-            .py(12.0)
-            .gap(7.0)
+            .py(9.0)
+            .gap(4.0)
             .items_center()
             .fill(t.rail)
             .child(if compact { rune::el() } else { toggle })
@@ -128,6 +130,11 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .child(nav("Home", HOME, Page::Home))
             .child(nav("Chat", CHAT, Page::Chat))
             .child(nav("Routines", ROUTINES, Page::Routines))
+            .child(if show_browser {
+                nav("Browser", BROWSER, Page::Browser)
+            } else {
+                rune::el()
+            })
             .child(space());
         return rail.child(nav("Settings", SETTINGS, Page::Settings));
     }
@@ -186,11 +193,17 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
 
     let mut top = col()
         .w_full()
-        .pt(4.0)
-        .gap(16.0)
+        .pt(3.0)
+        .gap(t.space.lg)
         .child(row().w_full().px(4.0).child(space()).child(toggle))
         .child(quick)
         .child(primary);
+    if show_browser {
+        top = top.child(
+            nav_row("Browser", BROWSER, s.page == Page::Browser, None, t)
+                .on_press(|s: &mut State| s.navigate(Page::Browser)),
+        );
+    }
 
     let recents = items(&s.doc("sessions")["conversations"]);
     if !recents.is_empty() {
@@ -241,8 +254,8 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
         .w(240.0)
         .h_full()
         .shrink_by(0.0)
-        .px(12.0)
-        .py(14.0)
+        .px(10.0)
+        .py(10.0)
         .fill(t.rail)
         .child(
             col()
@@ -278,15 +291,15 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
     let theme = Theme::new(appearance, cx.system_dark());
-    let aether_sheet = (matches!(s.page, Page::Routines | Page::Settings)
-        || s.needs_onboarding
-        || s.onboarding_open)
-        && !theme.dark
-        && !matches!(string(appearance, "theme"), "paper" | "stone");
+    let account_setup = s.needs_onboarding || s.onboarding_open;
+    let aether_sheet =
+        account_setup && !theme.dark && !matches!(string(appearance, "theme"), "paper" | "stone");
     let theme = if aether_sheet {
         theme.aether_sheet()
-    } else {
+    } else if account_setup {
         theme
+    } else {
+        theme.compact_workspace()
     };
     let t = theme.accessibility(
         cx.system_reduced_motion(),
@@ -431,10 +444,12 @@ fn spec() -> AppSpec<State> {
     AppSpec {
         min_size: Some((720.0, 510.0)),
         fonts: &[
-            include_bytes!("../assets/fonts/InterVariable.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans.ttf"),
             include_bytes!("../assets/fonts/OpenMono-Regular.ttf"),
+            include_bytes!("../assets/fonts/InstrumentSans-Italic.ttf"),
+            include_bytes!("../assets/fonts/InterVariable.ttf"),
         ],
-        families: ("Inter", "OpenMono"),
+        families: ("Instrument Sans", "OpenMono"),
         scenes: &[
             ("home", home::preview),
             ("home_refined_v3", home::preview),
@@ -442,6 +457,13 @@ fn spec() -> AppSpec<State> {
             ("chat", chat::preview),
             ("chat_refined_v3", chat::preview),
             ("chat_activity_expanded_v2", chat::preview_activity_expanded),
+            ("review-working", |s| chat::preview_review(s, "working")),
+            ("review-evidence", |s| chat::preview_review(s, "evidence")),
+            ("review-awaiting-approval", |s| {
+                chat::preview_review(s, "awaiting-approval")
+            }),
+            ("review-executing", |s| chat::preview_review(s, "executing")),
+            ("review-receipt", |s| chat::preview_review(s, "receipt")),
             ("working_v2", file_flow::preview_working),
             ("work-activity", file_flow::preview_work_activity),
             ("completed_v2", file_flow::preview_completed),
@@ -790,6 +812,62 @@ mod tests {
         rt.click("activity-trigger");
         assert!(rt.find("activity-details").is_none());
         assert!(rt.find("composer-model").is_none());
+    }
+
+    #[test]
+    fn collapsed_pending_actions_show_their_actual_recipient_and_calendar_time() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                chat::preview_review(&mut s, "awaiting-approval");
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        rt.click("review-row-fixture-send");
+        let tree = rt.accessibility_tree();
+        let has = |value: &str| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().is_some_and(|label| label.contains(value)))
+        };
+        assert!(has("Email Alex · alex@example.com"));
+        assert!(has("Northwind follow-up · Fri, Dec 18"));
+        assert!(!has("Confirmed"));
+    }
+
+    #[test]
+    fn review_collapses_only_confirmed_receipts_and_keeps_browser_reachable() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                chat::preview_review(&mut s, "receipt");
+                s.docs.insert(
+                    "browser/view",
+                    serde_json::json!({
+                        "connected":true, "tabs":[{"id":"browser-1","title":"Drafts"}]
+                    }),
+                );
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("Browser").is_some());
+        assert!(rt.find("turn-8-receipt-toggle").is_some());
+        rt.click("turn-8-receipt-toggle");
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.contains("Sent the update to Alex"))
+        }));
+        rt.state.snapshot.transcript[1].approval_receipts[0]["status"] =
+            serde_json::json!("unconfirmed");
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("turn-8-receipt-toggle").is_none());
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.contains("unconfirmed"))
+        }));
     }
 
     #[test]

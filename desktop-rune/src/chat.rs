@@ -7,7 +7,7 @@ use crate::{
     actions::{ComponentAction, dispatch},
     cards,
     components::{permission_card, receipt_card, render_surface, task_bar},
-    state::{Activity, Page, State, items, string},
+    state::{Activity, Page, ReviewStep, State, items, string},
     theme::{
         EMAIL_BODY as BODY, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META,
         Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, space,
@@ -23,7 +23,8 @@ pub fn view(s: &State, t: Theme) -> El {
     if let Some(detail) = task_detail(s, t) {
         return detail;
     }
-    let mut timeline = content(720.0).pt(32.0).pb(20.0).gap(28.0);
+    let inline_capture = crate::computer_flow::chat_preview(s, t);
+    let mut timeline = content(690.0).pt(t.space.xxl + 4.0).pb(14.0).gap(14.0);
     let mut activities = s.activities.as_slice();
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
         let key = format!(
@@ -54,13 +55,13 @@ pub fn view(s: &State, t: Theme) -> El {
                     .max_w(540.0)
                     .wrap_anywhere()
                     .selectable(true)
-                    .px(16.0)
-                    .py(12.0)
-                    .radius(16.0)
+                    .px(11.0)
+                    .py(7.0)
+                    .radius(11.0)
                     .fill(t.user_bubble),
             )
         } else {
-            let mut block = col().key(key.clone()).w_full().gap(12.0);
+            let mut block = col().key(key.clone()).w_full().gap(8.0);
             if let Some(activity) = cards::activity(s, group, t) {
                 block = block.child(activity);
             }
@@ -75,10 +76,20 @@ pub fn view(s: &State, t: Theme) -> El {
             {
                 block = block.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
             }
-            for receipt in &turn.approval_receipts {
-                block = block.child(receipt_card(s, receipt, t));
+            if turn.approval_receipts.len() > 1
+                && turn.approval_receipts.iter().all(|receipt| {
+                    receipt["decision"] == "approved"
+                        && receipt["status"] == "confirmed"
+                        && crate::actions::receipt_grant(s, receipt).is_none()
+                })
+            {
+                block = block.child(receipt_group(s, &key, &turn.approval_receipts, t));
+            } else {
+                for receipt in &turn.approval_receipts {
+                    block = block.child(receipt_card(s, receipt, t));
+                }
             }
-            if !turn.browser_frames.is_empty() {
+            if inline_capture.is_none() && !turn.browser_frames.is_empty() {
                 block = block.child(
                     inline("Open browser", t)
                         .key(format!("browser-{key}"))
@@ -109,7 +120,33 @@ pub fn view(s: &State, t: Theme) -> El {
             )),
         );
     }
+    let grouped = |card: &Value| {
+        let tool = string(card, "tool");
+        !tool.is_empty()
+            && !matches!(tool, "ask_user" | "open_app")
+            && !s
+                .snoozed
+                .contains(&format!("approval:{}", string(card, "approval_id")))
+    };
+    let review = s
+        .snapshot
+        .pending_approvals
+        .iter()
+        .filter(|card| grouped(card))
+        .collect::<Vec<_>>();
+    if review.len() > 1 {
+        timeline = timeline.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(label("Waiting on you", META, t.secondary))
+                .child(cards::review_queue(s, &review, t)),
+        );
+    }
     for card in &s.snapshot.pending_approvals {
+        if review.len() > 1 && grouped(card) {
+            continue;
+        }
         let id = format!("approval:{}", string(card, "approval_id"));
         if s.snoozed.contains(&id) {
             timeline = timeline.child(
@@ -122,9 +159,12 @@ pub fn view(s: &State, t: Theme) -> El {
             col()
                 .w_full()
                 .key(format!("review-{}", string(card, "approval_id")))
-                .max_w(512.0)
+                .max_w(400.0)
                 .child(cards::approval(s, card, t)),
         );
+    }
+    if let Some(execution) = review_execution(s, t) {
+        timeline = timeline.child(execution);
     }
     for item in &s.snapshot.pending_setup {
         timeline = timeline.child(permission_card(s, item, t));
@@ -148,7 +188,11 @@ pub fn view(s: &State, t: Theme) -> El {
                 .child(result),
         );
     }
+    if let Some(frame) = inline_capture {
+        timeline = timeline.child(frame);
+    }
     if s.snapshot.run_active
+        && s.review_execution.is_empty()
         && !crate::file_flow::has_active_surface(s)
         && s.stream.is_empty()
         && s.snapshot.pending_approvals.is_empty()
@@ -216,7 +260,7 @@ pub fn view(s: &State, t: Theme) -> El {
     );
     if let Some(tasks) = task_bar(s, t) {
         root = root.child(
-            content(720.0)
+            content(690.0)
                 .pb(6.0)
                 .max_h(100.0)
                 .scroll(ScrollSpec::default())
@@ -288,7 +332,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let brief = &detail["brief"];
-    let mut body = content(720.0)
+    let mut body = content(690.0)
         .key("task-detail")
         .py(24.0)
         .gap(14.0)
@@ -498,6 +542,157 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
     )
 }
 
+fn receipt_group(s: &State, turn: &str, receipts: &[Value], t: Theme) -> El {
+    let flag = format!("receipt-group:{}:{turn}", s.session);
+    let open = s.flags.contains(&flag);
+    let when = receipts
+        .iter()
+        .filter_map(|receipt| {
+            chrono::DateTime::parse_from_rfc3339(string(receipt, "decided_at")).ok()
+        })
+        .max()
+        .map(|when| {
+            format!(
+                "Approved {}",
+                when.with_timezone(&chrono::Local)
+                    .format("%b %-d · %-I:%M %p")
+            )
+        });
+    let title = format!("{} actions confirmed", receipts.len());
+    let mut summary = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(label(&title, LABEL, t.ink));
+    if let Some(when) = when {
+        summary = summary.child(label(when, META, t.secondary));
+    }
+    let mut group = crate::theme::card(t)
+        .key("receipt-group")
+        .max_w(400.0)
+        .padding(6.0)
+        .gap(2.0)
+        .child(
+            action(&title, t)
+                .key(format!("{turn}-receipt-toggle"))
+                .w_full()
+                .min_h(30.0)
+                .px(4.0)
+                .gap(7.0)
+                .expanded(open)
+                .child(icon(crate::theme::ICON_CHECK_CIRCLE, t.good).size(14.0, 14.0))
+                .child(summary)
+                .child(icon(crate::theme::CHEVRON, t.secondary).size(12.0, 12.0))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
+                }),
+        );
+    if open {
+        for receipt in receipts {
+            group = group.child(hairline(t)).child(
+                receipt_card(s, receipt, t)
+                    .border(0.0, t.rule)
+                    .fill(rune::Color::TRANSPARENT),
+            );
+        }
+    }
+    group
+}
+
+fn execution_title(tool: &str) -> &'static str {
+    match tool {
+        "send_email" | "gmail_send_email" | "GMAIL_SEND_EMAIL" => "Send email",
+        "reply_to_thread" | "GMAIL_REPLY_TO_THREAD" => "Send reply",
+        "GOOGLECALENDAR_CREATE_EVENT" | "create_event" | "calendar_create_event" => {
+            "Add calendar event"
+        }
+        "workspace_create" => "Create workspace file",
+        "workspace_update" => "Update workspace file",
+        "SLACK_SEND_MESSAGE" => "Send Slack message",
+        _ => "Approved action",
+    }
+}
+
+fn review_execution(s: &State, t: Theme) -> Option<El> {
+    if s.review_execution.is_empty() {
+        return None;
+    }
+    let mut rows = col().w_full().gap(1.0);
+    let mut returned = 0;
+    for (index, step) in s.review_execution.iter().enumerate() {
+        let (message, tone, glyph) = match step.step {
+            ReviewStep::Pending => ("Waiting to run", t.secondary, crate::theme::ICON_CLOCK),
+            ReviewStep::Executing => ("Running", t.ink, crate::theme::ICON_CLOCK),
+            ReviewStep::Returned => {
+                returned += 1;
+                ("Step finished", t.good, crate::theme::ICON_CHECK_CIRCLE)
+            }
+            ReviewStep::Failed => ("Did not finish", t.error, crate::theme::ICON_ALERT),
+        };
+        rows = rows.child(
+            row()
+                .key(format!("execution-step-{index}"))
+                .w_full()
+                .min_h(28.0)
+                .items_center()
+                .gap(6.0)
+                .child(icon(glyph, tone).size(14.0, 14.0))
+                .child(
+                    label(execution_title(&step.tool), LABEL, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(label(message, META, tone).shrink_by(0.0)),
+        );
+    }
+    let count = s.review_execution.len();
+    let running = s.snapshot.run_active
+        && s.review_execution
+            .iter()
+            .any(|step| matches!(step.step, ReviewStep::Pending | ReviewStep::Executing));
+    let mut result = crate::theme::card(t)
+        .key("review-execution")
+        .max_w(400.0)
+        .padding(10.0)
+        .gap(4.0)
+        .child(label(
+            if count == 1 {
+                "Approved action"
+            } else {
+                "Approved actions"
+            },
+            crate::theme::CARD_HEAD,
+            t.ink,
+        ))
+        .child(rows);
+    if count > 1 || running {
+        result = result.child(hairline(t)).child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(label(
+                    format!("{returned} of {count} steps finished"),
+                    META,
+                    t.secondary,
+                ))
+                .child(space())
+                .child(if running {
+                    crate::theme::button("Stop", t, false)
+                        .help("Stop remaining work. Completed actions are not undone.")
+                        .disabled(s.busy)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            dispatch(s, tx, ComponentAction::StopSession)
+                        })
+                } else {
+                    rune::el()
+                }),
+        );
+    }
+    Some(result)
+}
+
 pub fn composer(s: &State, t: Theme) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
@@ -532,7 +727,7 @@ pub fn composer(s: &State, t: Theme) -> El {
         .press_fill(t.primary.alpha(0.76))
         .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
         .on_press(State::send_message);
-    let mut dock = content(720.0).key("composer-dock").pb(24.0).gap(8.0);
+    let mut dock = content(690.0).key("composer-dock").pb(13.0).gap(6.0);
     if !s.attachments.is_empty() {
         dock = dock.child(
             col()
@@ -616,7 +811,11 @@ pub fn composer(s: &State, t: Theme) -> El {
                 }),
         );
     }
-    if active {
+    let has_review_stop = s
+        .review_execution
+        .iter()
+        .any(|step| matches!(step.step, ReviewStep::Pending | ReviewStep::Executing));
+    if active && !has_review_stop {
         controls = controls.child(
             action("Stop", t)
                 .help("Stop")
@@ -633,16 +832,18 @@ pub fn composer(s: &State, t: Theme) -> El {
                 }),
         );
     }
-    let shell = crate::theme::glass_with_light_opacity(row(), t, 24.0, 0.76)
-        .shadow(5.0, 18.0, t.ink.alpha(if t.dark { 0.02 } else { 0.09 }))
+    let shell = row()
+        .radius(17.0)
+        .fill(t.card)
+        .border(1.0, t.card_border)
+        .shadow(2.0, 9.0, t.ink.alpha(if t.dark { 0.02 } else { 0.06 }))
         .key("composer")
         .w_full()
         .items_end()
-        .min_h(48.0)
-        .pl(14.0)
-        .pr(10.0)
-        .py(8.0)
-        .gap(10.0)
+        .min_h(41.0)
+        .px(7.0)
+        .py(4.0)
+        .gap(7.0)
         .focus_within_ring(1.0, 0.0, t.interaction.focus_ring);
     if let Some(id) = custom {
         return dock.child(custom_composer(s, t, id, shell, controls));
@@ -1036,6 +1237,69 @@ pub fn preview(s: &mut State) {
 pub fn preview_activity_expanded(s: &mut State) {
     preview(s);
     s.disclosed.insert(4);
+}
+
+/// Screenshot fixtures only. Production renders the same components from scoped server events.
+pub fn preview_review(s: &mut State, stage: &str) {
+    preview(s);
+    s.previous_mail.clear();
+    s.snapshot.pending_approvals.clear();
+    s.snapshot.transcript = serde_json::from_value(json!([
+        {"role":"user","seq":2,"text":"Find the Northwind handoff notes, send Alex the update, and add the follow-up to my calendar."},
+        {"role":"assistant","seq":8,"text":"I found the handoff notes and Alex’s email thread. Friday, December 18 at 2 PM is open for the follow-up."}
+    ])).expect("valid review preview");
+    s.activities[2].result = Some(("success".into(), r#"{"subject":"Re: Northwind Q4 handoff","snippet":"Please send the final milestones and next steps before Friday."}"#.into()));
+    s.activities.push(Activity {
+        seq: 7,
+        id: "fixture-availability".into(),
+        title: "list_events".into(),
+        args: json!({}),
+        result: Some((
+            "success".into(),
+            "Available December 18 from 2 to 2:30 PM".into(),
+        )),
+    });
+    match stage {
+        "working" => {
+            s.snapshot.transcript.truncate(1);
+            s.activities.truncate(1);
+            s.activities[0].result = None;
+            s.snapshot.run_active = true;
+        }
+        "evidence" => {
+            s.disclosed.insert(4);
+            s.flags.insert(format!("source-details-{}-4-2", s.session));
+        }
+        "awaiting-approval" => {
+            s.snapshot.pending_approvals = vec![
+                json!({"approval_id":"fixture-send","title":"Email Alex","tool":"send_email","args":{
+                    "to":"alex@example.com","subject":"Northwind handoff update",
+                    "body":"Hi Alex, the final milestones are ready. I’ll send a calendar invite for the follow-up."
+                }}),
+                json!({"approval_id":"fixture-calendar","title":"Northwind follow-up","tool":"create_event","args":{
+                    "title":"Northwind follow-up",
+                    "start":"2026-12-18T14:00:00-06:00","end":"2026-12-18T14:30:00-06:00",
+                    "timezone":"America/Chicago","attendees":[]
+                }}),
+            ];
+        }
+        "executing" => {
+            s.snapshot.run_active = true;
+            s.preview_review_execution("fixture-send", "send_email", ReviewStep::Returned);
+            s.preview_review_execution(
+                "fixture-calendar",
+                "GOOGLECALENDAR_CREATE_EVENT",
+                ReviewStep::Executing,
+            );
+        }
+        "receipt" => {
+            s.snapshot.transcript[1].approval_receipts = vec![
+                json!({"approval_id":"fixture-send","label":"Sent the update to Alex","decision":"approved","status":"confirmed","decided_at":"2026-12-18T20:00:00Z","detail":"Northwind handoff update"}),
+                json!({"approval_id":"fixture-calendar","label":"Added Northwind follow-up","decision":"approved","status":"confirmed","decided_at":"2026-12-18T20:00:01Z","detail":"December 18, 2–2:30 PM"}),
+            ]
+        }
+        _ => {}
+    }
 }
 
 #[test]

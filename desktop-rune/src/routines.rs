@@ -181,37 +181,28 @@ fn heading(routine: &Value, detail: bool, t: Theme) -> El {
     } else {
         format!("{schedule} · {status}")
     };
-    let mut meta = row().w_full().items_center().gap(6.0).flex_wrap();
+    let mut meta = row().items_center().gap(4.0).flex_wrap().min_w(0.0);
     if review && !detail {
         meta = meta
             .child(label(status, META, t.rose))
             .child(label("·", META, t.muted));
     }
-    let meta = meta.child(
-        label(
-            caption,
-            rune::tok::TextStyle::new(13.0, 400.0).lh(18.0),
-            t.secondary,
-        )
-        .wrap_anywhere(),
-    );
+    let meta = meta.child(label(caption, META, t.secondary).wrap_anywhere());
+    let title = label(
+        string(routine, "title"),
+        if detail {
+            crate::theme::TITLE
+        } else {
+            crate::theme::ROW_TITLE
+        },
+        t.ink,
+    )
+    .wrap_anywhere();
     col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(4.0)
-        .child(
-            label(
-                string(routine, "title"),
-                if detail {
-                    crate::theme::HERO
-                } else {
-                    rune::tok::TextStyle::new(15.0, 500.0).lh(20.0)
-                },
-                t.ink,
-            )
-            .w_full()
-            .wrap_anywhere(),
-        )
+        .gap(if detail { 4.0 } else { 2.0 })
+        .child(title.w_full())
         .child(meta)
 }
 fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
@@ -220,8 +211,8 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
         action("Review", t)
             .label(format!("Review {title}"))
             .help("Review run")
-            .h(32.0)
-            .gap(5.0)
+            .h(28.0)
+            .gap(4.0)
             .px(8.0)
             .child(label("Review", LABEL, t.ink))
             .child(icon("M7.5 5l5 5-5 5", t.secondary).size(14.0, 14.0))
@@ -308,10 +299,10 @@ pub fn view(s: &State, t: Theme) -> El {
             .find(|routine| string(routine, "routine_id") == selected);
         return detail(s, routine, t);
     }
-    let mut body = content(720.0).pt(44.0).gap(16.0);
+    let mut body = content(720.0).pt(25.0).pb(16.0).gap(8.0);
     if s.form_open {
         return crate::scroll(
-            body.child(label("New routine", crate::theme::HERO, t.ink))
+            body.child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
                     if event.key != Key::Escape || s.busy {
@@ -324,6 +315,7 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     body = body.child(
         row()
+            .key("routine-index-heading")
             .w_full()
             .items_center()
             .child(label("Routines", crate::theme::HERO, t.ink))
@@ -331,7 +323,7 @@ pub fn view(s: &State, t: Theme) -> El {
             .child(
                 action("New routine", t)
                     .help("New routine")
-                    .size(32.0, 32.0)
+                    .size(28.0, 28.0)
                     .radius(10.0)
                     .center()
                     .fill(t.primary)
@@ -352,7 +344,7 @@ pub fn view(s: &State, t: Theme) -> El {
         } else {
             "Loading routines…"
         };
-        body = body.child(label(message, BODY, t.secondary));
+        body = body.child(label(message, BODY, t.secondary).key("routines-empty"));
         if s.error.is_some() {
             body = body.child(
                 ghost_icon(
@@ -370,8 +362,8 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     body = body.child(
         col()
+            .key("routine-index-list")
             .w_full()
-            .pt(18.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
             .children(records.iter().enumerate().map(|(index, routine)| {
                 let id = string(routine, "routine_id");
@@ -387,8 +379,9 @@ pub fn view(s: &State, t: Theme) -> El {
                 row()
                     .w_full()
                     .key(id)
-                    .py(16.0)
-                    .gap(10.0)
+                    .py(10.0)
+                    .min_h(30.0)
+                    .gap(8.0)
                     .items_center()
                     .border_sides([if index == 0 { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0], t.rule)
                     .child(info)
@@ -412,18 +405,20 @@ fn back(s: &mut State, tx: &mut Tx) {
 }
 
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
-    let mut body = content(720.0)
-        .pt(40.0)
-        .gap(16.0)
-        .on_key_preview(|s: &mut State, event, tx| {
-            if !matches!(event.key, Key::Escape) {
-                return false;
-            }
-            back(s, tx);
-            true
-        });
+    let mut body =
+        content(650.0)
+            .pt(18.0)
+            .pb(16.0)
+            .gap(8.0)
+            .on_key_preview(|s: &mut State, event, tx| {
+                if !matches!(event.key, Key::Escape) {
+                    return false;
+                }
+                back(s, tx);
+                true
+            });
     let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
-        .size(32.0, 32.0)
+        .size(28.0, 28.0)
         .on_press(back);
     let Some(routine) = routine else {
         body = body.child(back_button);
@@ -460,8 +455,9 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     if review {
         body = body.child(
             card(t)
-                .padding(18.0)
-                .gap(12.0)
+                .max_w(400.0)
+                .padding(10.0)
+                .gap(8.0)
                 .children(
                     runs(routine)
                         .filter(|run| unresolved(run))
@@ -513,7 +509,7 @@ fn recovery(s: &State, routine: &Value, t: Theme) -> El {
             }),
         );
     }
-    let panel = col().w_full().gap(12.0).child(paragraph(
+    let panel = col().w_full().gap(6.0).child(paragraph(
         if pending {
             "Cancel unresolved runs and mark unconfirmed deliveries failed? Nothing will be retried."
         } else {
@@ -562,14 +558,17 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
     let mut panel = (if unresolved(run) {
         col().w_full()
     } else {
-        card(t).padding(t.space.xl)
+        col()
+            .w_full()
+            .py(6.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
     })
     .key(format!("run-{id}"))
-    .gap(10.0);
+    .gap(6.0);
     let mut header = row()
         .w_full()
         .items_center()
-        .gap(8.0)
+        .gap(4.0)
         .flex_wrap()
         .child(label(
             run_status(run),
@@ -723,7 +722,7 @@ fn form(s: &State, t: Theme) -> El {
                 input(s, key, hint, t)
                     .label(name)
                     .single_line()
-                    .min_h(36.0)
+                    .min_h(30.0)
                     .w_full(),
             )
     };
@@ -735,12 +734,12 @@ fn form(s: &State, t: Theme) -> El {
         && !s.field(FIELDS[4]).is_empty()
         && cron.is_some();
     let advanced = s.flags.contains(ADVANCED);
-    let mut options = col().w_full().gap(12.0).child(
+    let mut options = col().w_full().gap(8.0).child(
         row()
             .key("repeat-row")
             .items_center()
             .w_full()
-            .gap(12.0)
+            .gap(8.0)
             .child(label("Repeat", LABEL, t.ink))
             .child(space())
             .child(choices(
@@ -777,7 +776,7 @@ fn form(s: &State, t: Theme) -> El {
                 .key("time-row")
                 .items_center()
                 .w_full()
-                .gap(10.0)
+                .gap(6.0)
                 .child(label("Time", LABEL, t.ink))
                 .child(space())
                 .child(
@@ -824,15 +823,15 @@ fn form(s: &State, t: Theme) -> El {
             row()
                 .key("advanced-fields")
                 .w_full()
-                .gap(16.0)
+                .gap(8.0)
                 .child(field_row(FIELDS[3], "Time zone", "UTC"))
                 .child(field_row(FIELDS[4], "Skill", "research")),
         );
     }
-    card(t).padding(20.0).gap(16.0)
+    card(t).padding(10.0).gap(8.0)
         .child(field_row(FIELDS[0],"Name","Weekly research brief"))
         .child(col().gap(6.0).child(label("Instructions",LABEL,t.ink))
-            .child(input(s,FIELDS[1],"What should Bud do?",t).w_full().min_h(78.0)))
+            .child(input(s,FIELDS[1],"What should Bud do?",t).w_full().min_h(68.0)))
         .child(options)
         .child(row().w_full().justify_end().items_center().gap(8.0)
             .child(inline("Cancel",t).disabled(s.busy).on_press(cancel_form))

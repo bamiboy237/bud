@@ -18,7 +18,7 @@ pub fn view(s: &State, t: Theme) -> El {
     let header = row()
         .w_full()
         .items_center()
-        .gap(10.0)
+        .gap(8.0)
         .child(
             col()
                 .grow(1.0)
@@ -89,16 +89,16 @@ pub fn view(s: &State, t: Theme) -> El {
         col()
             .w_full()
             .max_w(1080.0)
-            .px(t.space.xxl)
-            .pt(t.space.xl)
-            .gap(t.space.lg)
+            .px(16.0)
+            .pt(14.0)
+            .gap(8.0)
             .child(header)
             .child(columns),
     )
 }
 
 fn showcase_columns(s: &State, t: Theme) -> El {
-    let mut left = col().grow(1.0).min_w(0.0).gap(14.0);
+    let mut left = col().grow(1.0).min_w(0.0).gap(8.0);
     for surface in s.snapshot.surfaces.iter().take(4) {
         left = left.child(render_surface(s, surface, t));
     }
@@ -108,18 +108,10 @@ fn showcase_columns(s: &State, t: Theme) -> El {
         .iter()
         .filter(|item| item["tool"] == "ask_user")
     {
-        left = left.child(
-            col()
-                .w_full()
-                .padding(t.space.xl)
-                .radius(t.radius.card)
-                .fill(t.card)
-                .border(1.0, t.card_border)
-                .child(questions::view(s, req, t)),
-        );
+        left = left.child(questions::view(s, req, t));
     }
 
-    let mut right = col().grow(1.0).min_w(0.0).gap(14.0);
+    let mut right = col().grow(1.0).min_w(0.0).gap(8.0);
     if let Some(tasks) = task_bar(s, t) {
         right = right.child(tasks);
     }
@@ -143,7 +135,7 @@ fn showcase_columns(s: &State, t: Theme) -> El {
 
     row()
         .w_full()
-        .gap(16.0)
+        .gap(12.0)
         .items_start()
         .child(left)
         .child(right)
@@ -151,8 +143,8 @@ fn showcase_columns(s: &State, t: Theme) -> El {
 }
 
 fn states_columns(s: &State, t: Theme) -> El {
-    let mut left = col().grow(1.0).min_w(0.0).gap(14.0);
-    let mut right = col().grow(1.0).min_w(0.0).gap(14.0);
+    let mut left = col().grow(1.0).min_w(0.0).gap(8.0);
+    let mut right = col().grow(1.0).min_w(0.0).gap(8.0);
     for (idx, surface) in s.snapshot.surfaces.iter().enumerate() {
         if idx % 2 == 0 {
             left = left.child(render_surface(s, surface, t));
@@ -162,7 +154,7 @@ fn states_columns(s: &State, t: Theme) -> El {
     }
     row()
         .w_full()
-        .gap(16.0)
+        .gap(12.0)
         .items_start()
         .child(left)
         .child(right)

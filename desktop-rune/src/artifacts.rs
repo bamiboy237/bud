@@ -31,10 +31,10 @@ const BOOKMARK: &str = "M5 3.44H15V16.56L10 13.13L5 16.56Z";
 const EXPAND: &str = "M11.875 4.375H15.625V8.125 M15.625 4.375L10.625 9.375 M8.125 15.625H4.375V11.875 M4.375 15.625L9.375 10.625";
 const EXTERNAL: &str = "M6.875 13.125L13.125 6.875 M8.75 6.875H13.125V11.25";
 const COMPARE: &str = "M3.5 5H16.5V15H3.5Z M10 5V15";
-const GUIDE_TITLE: TextStyle = TextStyle::new(34.0, 500.0).tracking(-0.68).lh(40.0);
-const GUIDE_BODY: TextStyle = TextStyle::new(15.0, 400.0).lh(22.0);
+const GUIDE_TITLE: TextStyle = TextStyle::new(28.0, 500.0).tracking(-0.45).lh(34.0);
+const GUIDE_BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 const PRODUCT_TITLE: TextStyle = TextStyle::new(15.5, 500.0).lh(21.0);
-const PRICE: TextStyle = TextStyle::new(18.0, 500.0).lh(24.0).features("tnum");
+const PRICE: TextStyle = TextStyle::new(16.0, 500.0).lh(21.0).features("tnum");
 
 #[derive(Default)]
 pub struct Browser {
@@ -43,6 +43,8 @@ pub struct Browser {
     origin: Page,
     guides: HashMap<String, Guide>,
     images: HashMap<String, Pixels>,
+    // Populated only by static screenshot scene builders, never a server response.
+    fixture_images: HashMap<String, Pixels>,
     loading: Option<JoinHandle<()>>,
     collage: HashMap<String, Collage>,
 }
@@ -499,7 +501,7 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     {
         return Some(shopping_preview(s, spec, &table, t));
     }
-    let mut body = col().min_w(0.0).grow(1.0).gap(5.0);
+    let mut body = col().min_w(0.0).grow(1.0).gap(4.0);
     let mut heading = row().w_full().gap(6.0).items_center().child(
         label(&spec.title, ROW_TITLE, t.ink)
             .min_w(0.0)
@@ -516,8 +518,9 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     body = body.child(heading);
     let mut out = card(t)
         .key(format!("surface-{}", spec.surface_id))
-        .padding(14.0)
-        .gap(10.0);
+        .padding(10.0)
+        .gap(6.0)
+        .max_w(400.0);
     let mut paths = Vec::new();
     if let UiNode::Artifact {
         title,
@@ -561,7 +564,7 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
                 .grow(1.0)
                 .min_w(0.0)
                 .radius(8.0)
-                .padding(10.0)
+                .padding(6.0)
                 .gap(4.0)
                 .fill(t.fill)
                 .child(
@@ -577,6 +580,17 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         body = body.child(samples);
         paths.extend((0..table.rows.len()).map(|i| table.image(i).to_owned()));
     }
+    if let UiNode::Artifact { path, .. } = &spec.root
+        && let Some(pixels) = product_pixels(s, path)
+    {
+        out = out.child(
+            el().w_full()
+                .aspect_ratio(16.0 / 9.0)
+                .radius(t.radius.sm)
+                .clip_rounded(t.radius.sm)
+                .pixels_fit(pixels, SurfaceFit::Fill),
+        );
+    }
     let id = spec.surface_id.clone();
     let revision = spec.revision;
     out = out.child(
@@ -584,7 +598,7 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             .key(format!("artifact-preview-{id}"))
             .help(format!("View {}", spec.title))
             .w_full()
-            .gap(12.0)
+            .gap(8.0)
             .child(icon(ICON_FILE, t.secondary))
             .child(body)
             .child(icon(crate::theme::ICON_FORWARD, t.accent))
@@ -603,44 +617,13 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
     let id = spec.surface_id.clone();
     let revision = spec.revision;
     let key = format!("{}:{id}:{revision}", s.session);
-    let reps = table.representatives();
-    let media = reps
+    let media: Vec<_> = table
+        .representatives()
         .iter()
-        .map(|&i| table.image(i).to_owned())
-        .collect::<Vec<_>>();
-    let pixels = |path: &str| {
-        s.artifacts
-            .collage
-            .get(&key)
-            .and_then(|item| item.images.get(path))
-    };
-    let mut mosaic = row()
-        .key(format!("artifact-mosaic-{key}"))
-        .w_full()
-        .padding(4.0)
-        .gap(4.0)
-        .fill(artifact_color(t, "#F4F2EC", t.well));
-    let lead = photo(pixels(&media[0]), t).radius(0.0).clip_rounded(0.0);
-    if media.len() > 1 {
-        let rest = col()
-            .w(0.0)
-            .min_w(0.0)
-            .grow(1.0)
-            .gap(4.0)
-            .children(media[1..].iter().map(|path| {
-                photo(pixels(path), t)
-                    .h(0.0)
-                    .grow(1.0)
-                    .aspect_ratio(0.0)
-                    .radius(0.0)
-                    .clip_rounded(0.0)
-            }));
-        mosaic = mosaic
-            .child(col().w(0.0).min_w(0.0).grow(1.35).child(lead))
-            .child(rest);
-    } else {
-        mosaic = mosaic.child(lead);
-    }
+        .map(|&i| table.image(i))
+        .filter(|path| image_path(path))
+        .map(str::to_owned)
+        .collect();
     let paths = (0..table.rows.len())
         .flat_map(|i| {
             [
@@ -651,59 +634,84 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
         })
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    let mut preview = col().w_full();
+    let show_file_icon = media.is_empty();
+    if let Some(lead) = media.first() {
+        let tile = |path: &str| {
+            let pixels = s
+                .artifacts
+                .collage
+                .get(&key)
+                .and_then(|item| item.images.get(path))
+                .or_else(|| {
+                    if s.api.is_none() {
+                        s.artifacts.fixture_images.get(path)
+                    } else {
+                        None
+                    }
+                });
+            photo(pixels, t)
+                .h(0.0)
+                .grow(1.0)
+                .aspect_ratio(0.0)
+                .radius(0.0)
+                .clip_rounded(0.0)
+        };
+        let mut band = row()
+            .key(format!("artifact-mosaic-{key}"))
+            .w_full()
+            .h(146.0)
+            .gap(2.0)
+            .child(col().w(0.0).min_w(0.0).grow(1.35).child(tile(lead)));
+        if media.len() > 1 {
+            band = band.child(
+                col()
+                    .w(0.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(2.0)
+                    .children(media[1..].iter().map(|path| tile(path))),
+            );
+        }
+        preview = preview.child(band.on_mount(move |s: &mut State, tx: &mut Tx| {
+            load_collage(s, &key, &media);
+            tx.live_only();
+        }));
+    }
+    let mut caption = row().w_full().px(10.0).py(8.0).items_center().gap(8.0);
+    if show_file_icon {
+        caption = caption.child(icon(ICON_FILE, t.secondary));
+    }
+    preview = preview.child(
+        caption
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(label(&spec.title, ROW_TITLE, t.ink).wrap_anywhere())
+                    .child(label(
+                        format!(
+                            "{} option{}",
+                            table.rows.len(),
+                            if table.rows.len() == 1 { "" } else { "s" }
+                        ),
+                        META,
+                        t.secondary,
+                    )),
+            )
+            .child(icon(EXPAND, t.secondary)),
+    );
     card(t)
         .key(format!("surface-{id}"))
-        .max_w(472.0)
-        .radius(14.0)
-        .clip_rounded(14.0)
+        .max_w(400.0)
+        .clip_rounded(t.radius.card)
         .child(
             action(&format!("View {}", spec.title), t)
                 .key(format!("artifact-preview-{id}"))
                 .w_full()
                 .on_press(move |s: &mut State| open(s, &id, revision, &paths))
-                .child(
-                    col()
-                        .w_full()
-                        .child(mosaic.on_mount(move |s: &mut State, tx: &mut Tx| {
-                            load_collage(s, &key, &media);
-                            tx.live_only();
-                        }))
-                        .child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .gap(12.0)
-                                .px(16.0)
-                                .py(14.0)
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            label(&spec.title, PRODUCT_TITLE, t.ink)
-                                                .truncate_fade(),
-                                        )
-                                        .child(label(
-                                            format!(
-                                                "{} option{}",
-                                                table.rows.len(),
-                                                if table.rows.len() == 1 { "" } else { "s" }
-                                            ),
-                                            LABEL,
-                                            t.secondary,
-                                        )),
-                                )
-                                .child(
-                                    el().size(32.0, 32.0)
-                                        .shrink_by(0.0)
-                                        .center()
-                                        .radius(16.0)
-                                        .fill(artifact_color(t, "#F5F3ED", t.well))
-                                        .child(icon(EXPAND, t.secondary)),
-                                ),
-                        ),
-                ),
+                .child(preview),
         )
 }
 
@@ -808,22 +816,14 @@ fn picture(s: &State, path: &str, height: f32) -> Option<El> {
     )
 }
 
-fn artifact_color(t: Theme, light: &str, dark: Color) -> Color {
-    if t.dark {
-        dark
-    } else {
-        rune::color::hex(light).expect("Stitch color token")
-    }
-}
-
 fn photo(pixels: Option<&Pixels>, t: Theme) -> El {
     let base = el()
         .w_full()
-        .aspect_ratio(4.0 / 3.0)
+        .aspect_ratio(16.0 / 10.0)
         .center()
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .fill(artifact_color(t, "#EFECE5", t.well));
+        .radius(t.radius.md)
+        .clip_rounded(t.radius.md)
+        .fill(t.well);
     if let Some(pixels) = pixels {
         base.pixels_fit(pixels, SurfaceFit::Fill)
     } else {
@@ -831,8 +831,23 @@ fn photo(pixels: Option<&Pixels>, t: Theme) -> El {
     }
 }
 
-fn product_photo(s: &State, table: &Table, i: usize, t: Theme) -> El {
-    photo(s.artifacts.images.get(table.image(i)), t).key(format!("product-image-{i}"))
+fn product_pixels<'a>(s: &'a State, path: &str) -> Option<&'a Pixels> {
+    s.artifacts.images.get(path).or_else(|| {
+        if s.api.is_none() {
+            s.artifacts.fixture_images.get(path)
+        } else {
+            None
+        }
+    })
+}
+
+fn product_photo(s: &State, table: &Table, i: usize, t: Theme) -> Option<El> {
+    let path = table.image(i);
+    image_path(path).then(|| {
+        photo(product_pixels(s, path), t)
+            .key(format!("product-image-{i}"))
+            .max_h(132.0)
+    })
 }
 
 fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
@@ -840,15 +855,16 @@ fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
         .flex_wrap()
         .items_center()
         .gap(4.0)
-        .padding(4.0)
-        .radius(20.0)
-        .fill(artifact_color(t, "#ECEAE3", t.well));
+        .padding(3.0)
+        .radius(t.radius.md)
+        .fill(t.well);
     let comparison = g.comparing && g.replacing.is_none() && g.detail.is_none();
     let segment = |title: &str, selected| {
         action(title, t)
-            .h(32.0)
-            .px(14.0)
-            .radius(16.0)
+            .h(28.0)
+            .px(10.0)
+            .radius(t.radius.sm)
+            .a11y_selected(selected)
             .center()
             .fill(if selected { t.card } else { Color::TRANSPARENT })
             .child(label(title, LABEL, if selected { t.ink } else { t.secondary }).truncate_fade())
@@ -907,7 +923,7 @@ fn product_heading(table: &Table, i: usize, t: Theme) -> El {
 }
 
 fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
-    let mut grid = col().w_full().gap(32.0);
+    let mut grid = col().w_full().gap(16.0);
     let mut tiles = Vec::new();
     let indices: Vec<_> = (0..table.rows.len())
         .filter(|&i| {
@@ -918,15 +934,11 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         .collect();
     let visible = PAGE_SIZE + g.extra;
     let pick = table.column(&["Pick", "Recommendation"]);
-    let has_pick = indices
-        .iter()
-        .take(visible)
-        .any(|&i| !table.field(i, pick).is_empty());
     for &i in indices.iter().take(visible) {
         let mut info = col().w_full().gap(4.0);
-        if has_pick {
-            let text = table.field(i, pick);
-            info = info.child(label(text, MICRO, t.primary).min_h(16.0).wrap_anywhere());
+        let recommendation = table.field(i, pick);
+        if !recommendation.is_empty() {
+            info = info.child(label(recommendation, MICRO, t.primary).wrap_anywhere());
         }
         info = info.child(product_heading(table, i, t));
         let details = if table
@@ -972,8 +984,8 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
                     detail_button(table, i, t).child(
                         col()
                             .w_full()
-                            .gap(12.0)
-                            .child(product_photo(s, table, i, t))
+                            .gap(6.0)
+                            .children(product_photo(s, table, i, t))
                             .child(info),
                     ),
                 )
@@ -982,7 +994,7 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
     }
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() {
-        let mut lane = row().w_full().gap(24.0).items_start();
+        let mut lane = row().w_full().gap(12.0).items_start();
         let mut count = 0;
         for tile in tiles.by_ref().take(3) {
             lane = lane.child(tile);
@@ -993,7 +1005,7 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         }
         grid = grid.child(lane);
     }
-    let mut out = col().w_full().gap(28.0);
+    let mut out = col().w_full().gap(14.0);
     if let Some(slot) = g.replacing {
         let i = g.selected[slot];
         out = out.child(
@@ -1030,10 +1042,10 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
                     t,
                 )
                 .key("show-more")
-                .h(36.0)
-                .px(16.0)
-                .radius(18.0)
-                .fill(artifact_color(t, "#ECEAE3", t.well))
+                .h(30.0)
+                .px(10.0)
+                .radius(t.radius.sm)
+                .fill(t.well)
                 .on_press(change(|g| g.extra += PAGE_SIZE)),
             ),
         );
@@ -1042,10 +1054,10 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
 }
 
 fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
-    let lanes = || row().w_full().gap(24.0).items_start();
+    let lanes = || row().w_full().gap(12.0).items_start();
     let lane = || col().w(0.0).min_w(0.0).grow(1.0);
-    let label_lane = || el().w(156.0).min_w(96.0).shrink();
-    let mut heads = lanes().items_end().pb(24.0).child(label_lane());
+    let label_lane = || el().w(126.0).min_w(94.0).shrink();
+    let mut heads = lanes().items_end().pb(12.0).child(label_lane());
     for (slot, &i) in g.selected.iter().enumerate() {
         let can_replace = g.selected.len() < table.rows.len();
         let control = ghost_icon(
@@ -1062,9 +1074,6 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             ICON_CLOSE,
             t,
         )
-        .pin(None, Some(10.0), Some(10.0), None)
-        .radius(14.0)
-        .fill(t.card.alpha(0.9))
         .on_press(change(move |g| {
             if can_replace {
                 g.category = None;
@@ -1074,25 +1083,21 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
                 g.toggle(i);
             }
         }));
+        let item = col()
+            .w_full()
+            .gap(4.0)
+            .children(product_photo(s, table, i, t))
+            .child(label(table.name(i), ROW_TITLE, t.ink).wrap_anywhere())
+            .child(label(table.field(i, table.price), PRICE, t.ink));
         heads = heads.child(
-            lane()
-                .gap(12.0)
-                .child(
-                    col()
-                        .w_full()
-                        .child(detail_button(table, i, t).child(product_photo(s, table, i, t)))
-                        .child(control),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .gap(2.0)
-                        .child(
-                            label(table.name(i), TextStyle::new(16.0, 500.0).lh(22.0), t.ink)
-                                .wrap_anywhere(),
-                        )
-                        .child(label(table.field(i, table.price), PRICE, t.ink)),
-                ),
+            lane().child(
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(3.0)
+                    .child(detail_button(table, i, t).grow(1.0).min_w(0.0).child(item))
+                    .child(control),
+            ),
         );
     }
     let mut out = col().w_full().child(heads);
@@ -1105,8 +1110,8 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         }
         out = out.child(
             lanes()
-                .py(14.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], artifact_color(t, "#ECECE8", t.rule))
+                .py(6.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
                 .child(
                     label_lane()
                         .child(label(&table.columns[c], LABEL, t.secondary).wrap_anywhere()),
@@ -1122,19 +1127,11 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
     }
     if let Some(caption) = table.caption {
         out = out.child(
-            col()
-                .w_full()
-                .max_w(720.0)
-                .mt(28.0)
-                .px(20.0)
-                .py(16.0)
-                .radius(12.0)
-                .fill(artifact_color(t, "#FAF8F4", t.well))
-                .child(
-                    label(caption, GUIDE_BODY, t.ink)
-                        .wrap_anywhere()
-                        .selectable(true),
-                ),
+            col().w_full().max_w(720.0).mt(10.0).child(
+                label(caption, GUIDE_BODY, t.ink)
+                    .wrap_anywhere()
+                    .selectable(true),
+            ),
         );
     }
     out
@@ -1150,10 +1147,10 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
     if !retailer.is_empty() {
         price = price.child(label(format!("· {retailer}"), META, t.secondary).wrap_anywhere());
     }
-    let info = col().w(320.0).min_w(0.0).grow(1.0).gap(20.0).child(
+    let info = col().w(300.0).min_w(0.0).grow(1.0).gap(8.0).child(
         row()
             .w_full()
-            .gap(12.0)
+            .gap(8.0)
             .items_start()
             .child(
                 col()
@@ -1175,14 +1172,13 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
             ),
     );
     let mut description = col().w_full().gap(8.0);
+    let short = table.field(i, table.column(&["Description"]));
     let long = table.field(i, table.column(&["Detail"]));
+    if !short.is_empty() && (long.is_empty() || !long.starts_with(short)) {
+        description = description.child(paragraph(short, t.secondary).selectable(true));
+    }
     if !long.is_empty() {
         description = description.child(paragraph(long, t.secondary).selectable(true));
-    } else {
-        let text = table.field(i, table.column(&["Description"]));
-        if !text.is_empty() {
-            description = description.child(paragraph(text, t.secondary).selectable(true));
-        }
     }
     for c in table.comparable_attributes() {
         let value = table.field(i, Some(c));
@@ -1196,56 +1192,62 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
     }
     tools = tools.child(
         save_button(s, table, i, t)
-            .size(36.0, 36.0)
-            .radius(9.0)
+            .size(30.0, 30.0)
+            .radius(t.radius.sm)
             .fill(t.well),
     );
     let tools = tools.child(follow_up(table.name(i), t));
-    let panel_photo = |path: &str| {
-        photo(s.artifacts.images.get(path), t)
-            .h(0.0)
-            .grow(1.0)
-            .aspect_ratio(0.0)
-            .radius(6.0)
-            .clip_rounded(6.0)
-    };
-    let media = row()
-        .w(0.0)
-        .min_w(0.0)
-        .grow(1.2)
-        .h(208.0)
-        .gap(5.0)
-        .child(
-            col()
-                .w(0.0)
-                .min_w(0.0)
-                .grow(1.4)
-                .child(panel_photo(table.image(i))),
-        )
-        .child(
-            col()
-                .w(0.0)
-                .min_w(0.0)
-                .grow(1.0)
-                .gap(5.0)
-                .child(panel_photo(table.field(i, table.column(&["Detail image"]))))
-                .child(panel_photo(
-                    table.field(i, table.column(&["Alternate image"])),
-                )),
-        );
-    let panel = row()
+    let lead = table.image(i);
+    let mut paths = [
+        lead,
+        table.field(i, table.column(&["Detail image"])),
+        table.field(i, table.column(&["Alternate image"])),
+    ];
+    if lead == "fixtures/earrings-2.jpg" && s.artifacts.fixture_images.contains_key(lead) {
+        paths[1..].copy_from_slice(&[
+            "fixtures/earrings-2-detail.jpg",
+            "fixtures/earrings-2-alt.jpg",
+        ]);
+    }
+    let media: Vec<_> = paths.into_iter().filter(|path| image_path(path)).collect();
+    let mut panel = row()
         .key("artifact-product-detail")
         .w_full()
-        .gap(24.0)
-        .items_center()
-        .padding(20.0)
-        .radius(16.0)
+        .gap(12.0)
+        .items_start()
+        .padding(10.0)
+        .radius(t.radius.md)
         .fill(t.card)
-        .shadow(8.0, 28.0, t.elevation.card_shadow)
-        .child(media)
-        .child(info.child(description).child(tools));
+        .border(1.0, t.rule);
+    if let Some((lead, alt)) = media.split_first() {
+        let tile = |path| {
+            photo(product_pixels(s, path), t)
+                .h(0.0)
+                .grow(1.0)
+                .aspect_ratio(0.0)
+        };
+        let mut media = row()
+            .w(0.0)
+            .min_w(0.0)
+            .grow(1.0)
+            .h(144.0)
+            .gap(4.0)
+            .child(col().w(0.0).min_w(0.0).grow(1.5).child(tile(lead)));
+        if !alt.is_empty() {
+            media = media.child(
+                col()
+                    .w(0.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(4.0)
+                    .children(alt.iter().map(|path| tile(path))),
+            );
+        }
+        panel = panel.child(media);
+    }
+    let panel = panel.child(info.child(description).child(tools));
 
-    let more = row().w_full().gap(28.0).items_start().children(
+    let more = row().w_full().gap(12.0).items_start().children(
         (0..table.rows.len())
             .filter(|&j| {
                 j != i
@@ -1260,17 +1262,17 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
                         col()
                             .w_full()
                             .gap(10.0)
-                            .child(product_photo(s, table, j, t))
+                            .children(product_photo(s, table, j, t))
                             .child(product_heading(table, j, t)),
                     ),
                 )
             }),
     );
-    col().w_full().gap(28.0).child(panel).child(more)
+    col().w_full().gap(14.0).child(panel).child(more)
 }
 
 fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
-    let mut out = card(t).padding(20.0).gap(12.0);
+    let mut out = card(t).padding(10.0).gap(8.0);
     if let Some(image) = picture(s, table.image(i), 240.0) {
         out = out.child(image);
     }
@@ -1331,25 +1333,22 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         .and_then(validate_surface);
     let top = row()
         .w_full()
-        .h(48.0)
-        .px(20.0)
+        .h(36.0)
+        .px(12.0)
         .gap(8.0)
         .items_center()
         .shrink_by(0.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], artifact_color(t, "#ECECE8", t.rule))
-        .child(ghost_icon("artifact-close", "Close artifact", ICON_CLOSE, t).on_press(leave))
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
         .child(
-            row().grow(1.0).min_w(0.0).justify_center().child(
-                label(
-                    spec.as_ref().map_or("", |spec| spec.title.as_str()),
-                    LABEL,
-                    t.secondary,
-                )
-                .min_w(0.0)
-                .truncate_fade(),
-            ),
-        )
-        .child(el().w(28.0));
+            action("Back to chat", t)
+                .key("artifact-close")
+                .h(28.0)
+                .px(5.0)
+                .gap(4.0)
+                .child(icon(crate::theme::ICON_BACK, t.secondary))
+                .child(label("Back to chat", META, t.secondary))
+                .on_press(leave),
+        );
     let shell = col()
         .w_full()
         .min_h(0.0)
@@ -1365,7 +1364,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
     let mut heading = col()
         .w_full()
         .max_w(640.0)
-        .gap(8.0)
+        .gap(4.0)
         .child(label(&spec.title, GUIDE_TITLE, t.ink).wrap_anywhere());
     if let Some(summary) = spec.summary.as_deref() {
         heading = heading.child(label(summary, GUIDE_BODY, t.secondary).wrap_anywhere());
@@ -1373,10 +1372,10 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
     let mut page = col()
         .w_full()
         .max_w(1060.0)
-        .px(32.0)
-        .pt(28.0)
-        .pb(48.0)
-        .gap(28.0);
+        .px(20.0)
+        .pt(16.0)
+        .pb(20.0)
+        .gap(12.0);
     let show_composer;
     if let UiNode::Artifact {
         title,
@@ -1387,8 +1386,8 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
     } = &spec.root
     {
         let mut file = card(t)
-            .padding(20.0)
-            .gap(12.0)
+            .padding(10.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
@@ -1463,7 +1462,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
                 t.secondary,
             ));
         }
-        let mut intro = col().w_full().gap(20.0).child(heading);
+        let mut intro = col().w_full().gap(8.0).child(heading);
         if shopping {
             intro = intro.child(filter_tabs(g, &table, t));
         }
@@ -1496,6 +1495,16 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         shell = shell.child(col().w_full().max_w(660.0).child(chat::composer(s, t)));
     }
     Some(shell)
+}
+
+pub(crate) fn fixture_image(s: &mut State, path: &str, bytes: &'static [u8]) {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let image = cache.load(bytes);
+    if image.wait().is_ok() {
+        s.artifacts
+            .fixture_images
+            .insert(path.to_owned(), image.pixels().clone());
+    }
 }
 
 pub fn preview_gallery(s: &mut State) {
@@ -1562,28 +1571,64 @@ fn stitch_guide(s: &mut State, comparing: bool) {
             {"session_id":"brief", "title":"Weekly project brief"}
         ]}),
     );
+    for (path, bytes) in [
+        (
+            "fixtures/earrings-0.jpg",
+            include_bytes!("../assets/fixtures/earrings-0.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-1.jpg",
+            include_bytes!("../assets/fixtures/earrings-1.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-2.jpg",
+            include_bytes!("../assets/fixtures/earrings-2.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-3.jpg",
+            include_bytes!("../assets/fixtures/earrings-3.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-4.jpg",
+            include_bytes!("../assets/fixtures/earrings-4.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-5.jpg",
+            include_bytes!("../assets/fixtures/earrings-5.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-2-detail.jpg",
+            include_bytes!("../assets/fixtures/earrings-2-detail.jpg").as_slice(),
+        ),
+        (
+            "fixtures/earrings-2-alt.jpg",
+            include_bytes!("../assets/fixtures/earrings-2-alt.jpg").as_slice(),
+        ),
+    ] {
+        fixture_image(s, path, bytes);
+    }
     let root = if comparing {
         json!({
             "kind":"table",
-            "columns":["Product","Price","Category","Attachment method","Material","Sold as","Fit","Best suited for"],
+            "columns":["Product","Price","Category","Attachment method","Material","Fit","Best suited for","Image"],
             "caption":"For everyday wear, I’d go with the magnetic studs. The hoops are a better option if magnets feel uncomfortable.",
             "rows":[
-                ["Matte black magnetic studs","$18","Magnetic studs","Neodymium magnetic backing","Matte black stainless steel","Pair","Flush to lobe · light magnetic hold","Understated daily wear"],
-                ["Silver clip-on hoops","$22","Clip-ons","Silicone-cushioned spring clasp","Brushed silver-plated brass","Pair","Close 10mm huggie · cushioned clasp","Classic small hoop look"],
-                ["Double-band ear cuff","$16","Ear cuffs","Slide-on tension","316L stainless steel","Single cuff","Mid-helix · zero lobe pressure","Mid-ear layering"]
+                ["Matte black magnetic studs","$18","Magnetic studs","Neodymium magnetic backing","Matte black stainless steel","Flush to lobe · light magnetic hold","Understated daily wear","fixtures/earrings-0.jpg"],
+                ["Silver clip-on hoops","$22","Clip-ons","Silicone-cushioned spring clasp","Brushed silver-plated brass","Close 10mm huggie · cushioned clasp","Classic small hoop look","fixtures/earrings-2-alt.jpg"],
+                ["Double-band ear cuff","$16","Ear cuffs","Slide-on tension","316L stainless steel","Mid-helix · zero lobe pressure","Mid-ear layering","fixtures/earrings-4.jpg"]
             ]
         })
     } else {
         json!({
             "kind":"table",
-            "columns":["Product","Price","Category","Description","Retailer","Pick","Detail","Fit"],
+            "columns":["Product","Price","Category","Description","Retailer","Pick","Fit","Image"],
             "rows":[
-                ["Matte black magnetic studs","$18","Magnetic studs","Light neodymium hold; disappears cleanly against dark hair.","Ana Luisa","Best everyday pick","",""],
-                ["Brushed silver magnetic studs","$19","Magnetic studs","Soft satin finish that catches daylight without harsh glare.","Pavoi","","",""],
-                ["Silver clip-on hoops","$22","Clip-ons","Silicone-cushioned spring clasp in a close 10mm huggie profile.","Madewell","","Brushed silver-plated brass in a 10mm huggie silhouette. Sits close to the earlobe like a standard pierced hoop.","Cushioned with a soft silicone pad behind the spring clasp to distribute pressure evenly."],
-                ["Small black clip-on hoops","$21","Clip-ons","10mm huggie silhouette with wide tension pad for thicker lobes.","COS","","",""],
-                ["Double-band ear cuff","$16","Ear cuffs","Slides onto mid-helix with no lobe pressure point.","Mejuri","","",""],
-                ["Understated gold ear cuff","$24","Ear cuffs","Warm brushed brass; sits low for solo wear or stacking.","Quince","","",""]
+                ["Matte black magnetic studs","$18","Magnetic studs","Light neodymium hold; disappears cleanly against dark hair.","Ana Luisa","Best everyday pick","","fixtures/earrings-0.jpg"],
+                ["Brushed silver magnetic studs","$19","Magnetic studs","Soft satin finish that catches daylight without harsh glare.","Pavoi","","","fixtures/earrings-1.jpg"],
+                ["Silver clip-on hoops","$22","Clip-ons","Brushed silver-plated brass in a 10mm huggie silhouette. Sits close to the earlobe like a standard pierced hoop.","Madewell","","Cushioned with a soft silicone pad behind the spring clasp to distribute pressure evenly.","fixtures/earrings-2.jpg"],
+                ["Small black clip-on hoops","$21","Clip-ons","10mm huggie silhouette with wide tension pad for thicker lobes.","COS","","","fixtures/earrings-3.jpg"],
+                ["Double-band ear cuff","$16","Ear cuffs","Slides onto mid-helix with no lobe pressure point.","Mejuri","","","fixtures/earrings-4.jpg"],
+                ["Understated gold ear cuff","$24","Ear cuffs","Warm brushed brass; sits low for solo wear or stacking.","Quince","","","fixtures/earrings-5.jpg"]
             ]
         })
     };
@@ -1593,7 +1638,7 @@ fn stitch_guide(s: &mut State, comparing: bool) {
         "summary": if comparing {
             "Three shortlisted options compared side by side on fit, materials, and attachment."
         } else {
-            "Twelve understated options under $25—grouped by how they stay on. Prices checked Dec 14."
+            "Six understated options under $25, grouped by how they stay on. Prices checked Dec 14."
         },
         "status":"completed", "surface":"chat", "root":root
     })];
@@ -1626,6 +1671,51 @@ mod tests {
                     ["Drop","$24","Clip","Gold",""],
                     ["Mini","$17","Magnetic","Silver",""]]}),
         )
+    }
+
+    #[test]
+    fn compact_guide_keeps_the_first_product_actions_above_the_fold() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_shopping_guide(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        for key in ["product-0", "save-0", "select-0", "compare-products"] {
+            let ([_, y, _, height], _) = rt.presented(key).expect(key);
+            assert!(y >= 0.0 && y + height < 510.0, "{key} is clipped");
+        }
+        rt.click("select-0");
+        rt.click("select-1");
+        rt.click("compare-products");
+        assert_eq!(rt.state.artifacts.current().unwrap().selected, [0, 1]);
+        assert!(rt.find("replace-0").is_some());
+    }
+
+    #[test]
+    fn product_detail_shows_full_text_from_the_compact_listing() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_shopping_guide(&mut s);
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        rt.click("product-2");
+        assert!(rt.find("artifact-product-detail").is_some());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|part| part
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text
+                        .contains("Sits close to the earlobe like a standard pierced hoop.")))
+        );
     }
 
     #[test]

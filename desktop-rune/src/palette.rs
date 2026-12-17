@@ -374,17 +374,17 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
     };
     let choices = matches(s, &edit.text);
     let show_recents = edit.text.is_empty() && s.filter == Filter::All && !choices.is_empty();
-    let result_height = 34.0;
-    let result_gap = 4.0;
-    let list_padding = 8.0;
-    let visible_rows = 7.0;
+    let result_height = 30.0;
+    let result_gap = 2.0;
+    let list_padding = 6.0;
+    let visible_rows = choices.len().clamp(1, 7) as f32;
     let list_height = 2.0 * list_padding
         + visible_rows * result_height
         + (visible_rows - 1.0) * result_gap
         + if show_recents { 21.0 + result_gap } else { 0.0 };
     let mut list = col().padding(list_padding).gap(result_gap);
     if show_recents {
-        list = list.child(label("Recents", META, t.secondary).px(12.0).pt(4.0));
+        list = list.child(label("Recents", META, t.secondary).px(8.0).pt(3.0));
     }
     if choices.is_empty() {
         list = list.child(label("No results", LABEL, t.secondary).px(10.0).py(8.0));
@@ -396,8 +396,8 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
                 .key(format!("command-{index}"))
                 .w_full()
                 .h(result_height)
-                .px(12.0)
-                .gap(12.0)
+                .px(8.0)
+                .gap(8.0)
                 .a11y_selected(active)
                 .fill(if active { selected } else { Color::TRANSPARENT })
                 .child(icon(path, if active { t.primary } else { t.secondary }).size(16.0, 16.0))
@@ -416,9 +416,9 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         .w_full()
         .scroll_x()
         .items_center()
-        .gap(4.0)
-        .px(16.0)
-        .py(8.0)
+        .gap(3.0)
+        .px(12.0)
+        .py(5.0)
         .label("Filter results")
         .role("tablist")
         .children(FILTERS.map(|filter| {
@@ -441,8 +441,8 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         .w_full()
         .h_full()
         .items_center()
-        .pt(96.0)
-        .px(16.0)
+        .pt(64.0)
+        .px(72.0)
         .pb(16.0)
         .fill(scrim);
     let overlay = if t.solid {
@@ -454,7 +454,7 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
         floating(t)
             .key("command-palette")
             .w_full()
-            .max_w(672.0)
+            .max_w(700.0)
             .min_h(0.0)
             .shrink()
             .radius(12.0)
@@ -468,9 +468,9 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
                 rune::row()
                     .w_full()
                     .items_center()
-                    .gap(12.0)
-                    .px(16.0)
-                    .h(44.0)
+                    .gap(8.0)
+                    .px(12.0)
+                    .h(40.0)
                     .shrink_by(0.0)
                     .child(icon(SEARCH, t.primary))
                     .child(
@@ -519,8 +519,8 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
                     .w_full()
                     .justify_end()
                     .shrink_by(0.0)
-                    .px(16.0)
-                    .py(8.0)
+                    .px(12.0)
+                    .py(5.0)
                     .fill(selected.alpha(0.65))
                     .child(
                         label(
@@ -538,6 +538,23 @@ pub fn view(s: &State, t: Theme, edit: &TextEdit, selection: usize) -> El {
 pub fn preview(s: &mut State) {
     crate::home::preview(s);
     s.palette = Some((TextEdit::default(), 0));
+}
+
+#[test]
+fn command_palette_keeps_seven_results_and_shortcuts_visible_on_the_compact_window() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([x, y, width, height], _) = rt.presented("command-palette").unwrap();
+    assert!(x >= 60.0 && width <= 576.0 && y + height <= 500.0);
+    let ([_, result_y, _, result_height], _) = rt.presented("command-6").unwrap();
+    assert!(result_y + result_height < y + height);
 }
 
 #[test]

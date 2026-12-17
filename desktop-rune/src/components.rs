@@ -58,7 +58,7 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
         let title = crate::cards::source_name(string(raw, "title")).unwrap_or("Unsupported view");
         return card(t)
             .key("surface-fallback")
-            .padding(t.space.xl)
+            .padding(10.0)
             .gap(6.0)
             .child(label(
                 if title.trim().is_empty() {
@@ -127,7 +127,7 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
 
     let mut shell = card(t)
         .key(format!("surface-{}", spec.surface_id))
-        .padding(t.space.xl)
+        .padding(10.0)
         .gap(12.0)
         .child(
             row()
@@ -250,7 +250,7 @@ impl RenderCtx<'_> {
             }
             inner = inner.child(top);
         }
-        shell.child(inner.children(items).padding(t.space.xl))
+        shell.child(inner.children(items).padding(10.0))
     }
 
     fn render(&mut self, node: &UiNode) -> El {
@@ -397,6 +397,7 @@ impl RenderCtx<'_> {
                         decided_at: decided_at.as_deref(),
                         detail: detail.as_deref(),
                     },
+                    self.state,
                     self.theme,
                 )
             }
@@ -1225,49 +1226,74 @@ fn receipt_status(decision: &str, status: &str) -> (&'static str, &'static str) 
     }
 }
 
-fn receipt_el(view: ReceiptView<'_>, t: Theme) -> El {
-    let badge_color = match (view.decision, view.status) {
+fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
+    let tone = match (view.decision, view.status) {
         ("approved", "confirmed") => t.good,
         ("denied", _) | (_, "denied") => t.error,
         _ => t.warn,
     };
     let (status_text, glyph) = receipt_status(view.decision, view.status);
-    let mut row_col = col()
+    let detail = view.detail.filter(|text| !text.trim().is_empty());
+    let timestamp = view
+        .decided_at
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok());
+    let flag = format!("receipt-details:{}:{}", s.session, view.key);
+    let open = s.flags.contains(&flag);
+    let summary = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(icon(glyph, tone).size(14.0, 14.0))
+        .child(
+            label(view.title, LABEL, t.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(label(status_text, META, tone).shrink_by(0.0));
+    let head = if detail.is_some() || timestamp.is_some() {
+        action(&format!("{} · {status_text}", view.title), t)
+            .key(format!("{}-details", view.key))
+            .w_full()
+            .min_h(28.0)
+            .expanded(open)
+            .items_center()
+            .gap(4.0)
+            .child(summary)
+            .child(icon(crate::theme::CHEVRON, t.secondary).size(11.0, 11.0))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() });
+            })
+    } else {
+        summary.min_h(28.0)
+    };
+    let mut receipt = col()
         .key(view.key)
         .w_full()
-        .padding(12.0)
-        .gap(6.0)
-        .radius(t.radius.lg)
-        .fill(t.well)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(icon(glyph, badge_color))
-                .child(
-                    label(view.title, LABEL, t.ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
+        .max_w(400.0)
+        .gap(4.0)
+        .px(8.0)
+        .py(2.0)
+        .radius(t.radius.md)
+        .child(head);
+    if open {
+        if let Some(at) = timestamp {
+            receipt = receipt.child(
+                label(
+                    format!("Decision · {}", at.format("%b %-d, %Y · %-I:%M %p %:z")),
+                    META,
+                    t.secondary,
                 )
-                .child(badge(status_text, badge_color, t)),
-        );
-    let mut sub_parts = Vec::new();
-    if let Some(ts) = view.decided_at {
-        sub_parts.push(ts.to_owned());
-    }
-    if let Some(det) = view.detail {
-        sub_parts.push(det.to_owned());
-    }
-    if !sub_parts.is_empty() {
-        row_col = row_col.child(
-            label(sub_parts.join(" · "), META, t.secondary)
                 .w_full()
                 .wrap_anywhere(),
-        );
+            );
+        }
+        if let Some(detail) = detail {
+            receipt = receipt.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
+        }
     }
-    row_col
+    receipt
 }
 
 pub fn receipt_card(s: &State, receipt: &Value, t: Theme) -> El {
@@ -1284,6 +1310,7 @@ pub fn receipt_card(s: &State, receipt: &Value, t: Theme) -> El {
             decided_at: receipt["decided_at"].as_str(),
             detail: None,
         },
+        s,
         t,
     );
     let Some(tool) = crate::actions::receipt_grant(s, receipt) else {
@@ -1345,7 +1372,7 @@ pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
     card(t)
         .key(format!("setup-{capability}"))
         .gap(10.0)
-        .padding(t.space.xl)
+        .padding(10.0)
         .child(
             row()
                 .w_full()
@@ -1397,9 +1424,9 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
         let mut bar = row()
             .key(format!("bg-task-{item_id}"))
             .w_full()
-            .px(12.0)
-            .py(8.0)
-            .gap(10.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(7.0)
             .radius(t.radius.md)
             .fill(t.well)
             .items_center()

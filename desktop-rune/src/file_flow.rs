@@ -228,7 +228,7 @@ impl List<'_> {
                 .a11y_selected(expanded)
                 .min_w(0.0)
                 .grow(1.0)
-                .py(6.0)
+                .py(4.0)
                 .gap(6.0)
                 .child(icon(
                     if folder { ICON_FOLDER } else { ICON_FILE },
@@ -506,24 +506,18 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         LifecycleState::Failed | LifecycleState::AwaitingInput
     );
     let organized = !children.is_empty() && children.iter().all(|f| f.entry_kind == "folder");
-    let max_width = if failed {
-        440.0
-    } else if organized {
-        420.0
-    } else {
-        348.0
-    };
+    let max_width = if failed || organized { 400.0 } else { 348.0 };
     let mut out = col()
         .key(format!("surface-{}", spec.surface_id))
         .w_full()
-        .gap(14.0);
+        .gap(6.0);
     let summary = if spec.error.is_some() {
         Some("Some files need review.")
     } else {
         spec.summary.as_deref()
     };
     if let Some(text) = summary {
-        let mut summary = row().w_full().items_center().gap(10.0);
+        let mut summary = row().w_full().items_center().gap(6.0);
         if working {
             summary = summary.child(
                 col()
@@ -559,28 +553,27 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     let mut header = row()
         .w_full()
         .items_center()
-        .gap(12.0)
-        .child(icon_sized(ICON_FOLDER, 32.0, 1.3, t.secondary))
+        .gap(8.0)
+        .child(icon_sized(ICON_FOLDER, 22.0, 1.3, t.secondary))
         .child(identity);
     if !organized {
-        let page = |tilt: f32, fill, stroke| {
-            el().size(22.0, 30.0)
+        let page = |tilt, fill, stroke| {
+            el().size(16.0, 21.0)
                 .shrink_by(0.0)
                 .center()
-                .radius(3.0)
+                .radius(2.0)
                 .fill(fill)
-                .shadow(1.0, 3.0, t.ink.alpha(0.12))
                 .rotate(tilt)
-                .child(icon_sized(ICON_FILE, 16.0, 1.0, stroke))
+                .child(icon_sized(ICON_FILE, 11.0, 1.0, stroke))
         };
         header = header.child(
             row()
-                .w(48.0)
-                .h(40.0)
+                .w(29.0)
+                .h(28.0)
                 .shrink_by(0.0)
                 .items_center()
                 .justify_end()
-                .gap(-8.0)
+                .gap(-10.0)
                 .child(page(-0.10, t.fill, t.muted))
                 .child(page(0.03, t.well, t.secondary))
                 .child(page(0.10, t.card, t.secondary)),
@@ -590,8 +583,8 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         .key(key.clone())
         .max_w(max_width)
         .radius(13.0)
-        .padding(if failed { 20.0 } else { 16.0 })
-        .gap(14.0)
+        .padding(10.0)
+        .gap(6.0)
         .child(header);
     let show = format!("{key}:entries");
     let disclosed = s.flags.contains(&show);
@@ -645,20 +638,17 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         }
         if !is_proposal {
             footer = footer.child(
-                crate::theme::ghost_icon(
-                    format!("{key}:finder"),
-                    "Show in Finder",
-                    crate::theme::ICON_FOLDER,
-                    t,
-                )
-                .disabled(s.busy)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    dispatch(
-                        st,
-                        tx,
-                        ComponentAction::RevealInFinder { path: path.clone() },
-                    );
-                }),
+                button("Show in Finder", t, !failed && !stopped)
+                    .key(format!("{key}:finder"))
+                    .h(28.0)
+                    .disabled(s.busy)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::RevealInFinder { path: path.clone() },
+                        );
+                    }),
             );
         }
         if !children.is_empty() && !organized {

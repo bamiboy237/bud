@@ -1,0 +1,1 @@
+Synthetic sample-scene imagery cropped from the approved Bud Stitch mockups (shopping and presentation frames). These fixtures are loaded only by screenshot previews; they are never substituted for actual product data, workspace attachments, or remote browser frames.

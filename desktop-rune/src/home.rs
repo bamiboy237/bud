@@ -8,14 +8,15 @@ use crate::{
     cards, components,
     state::{Page, State, items, string},
     theme::{
-        BODY, CARD_HEAD, CHECK, HERO, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_COMMENT,
+        BODY, CARD_HEAD, CHECK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_COMMENT,
         ICON_MAIL, ICON_VIDEO, LABEL, META, ROW_TITLE, TABULAR, Theme, action, button, card,
         ghost_icon, icon, label,
     },
 };
 
+const GREETING: TextStyle = TextStyle::new(28.0, 500.0).tracking(-0.6).lh(32.0);
 const MONTH: TextStyle = TextStyle::new(10.0, 600.0).tracking(0.6).lh(12.0);
-const DAY: TextStyle = TextStyle::new(19.0, 500.0).lh(22.0).features("tnum");
+const DAY: TextStyle = TextStyle::new(15.0, 500.0).lh(17.0).features("tnum");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueueKind {
@@ -54,12 +55,12 @@ fn greeting_el(greeting: &str, t: Theme) -> El {
         && !name.is_empty()
     {
         let start = prefix.len() + 1;
-        return label(trimmed, HERO, t.ink)
+        return label(trimmed, GREETING, t.ink)
             .w_full()
             .wrap_anywhere()
             .spans(vec![Span::new(start, trimmed.len()).color(t.secondary)]);
     }
-    label(trimmed, HERO, t.ink).w_full().wrap_anywhere()
+    label(trimmed, GREETING, t.ink).w_full().wrap_anywhere()
 }
 
 fn queue_icon(kind: QueueKind, t: Theme) -> El {
@@ -316,21 +317,24 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     let mut left_col = col()
         .key("home-left")
         .min_w(0.0)
-        .gap(26.0)
-        .child(greeting_el(&greeting, t));
+        .gap(10.0)
+        .child(greeting_el(&greeting, t).key("home-greeting"));
 
     if active_queue.is_empty() {
-        left_col = left_col.child(label(
-            if home.is_null() {
-                "Loading…"
-            } else {
-                "Nothing to review."
-            },
-            BODY,
-            t.secondary,
-        ));
+        left_col = left_col.child(
+            label(
+                if home.is_null() {
+                    "Loading…"
+                } else {
+                    "Nothing to review."
+                },
+                BODY,
+                t.secondary,
+            )
+            .key("home-empty"),
+        );
     } else {
-        let mut list = col().key("home-queue").w_full().gap(4.0);
+        let mut list = col().key("home-queue").w_full().gap(2.0);
         for item in &active_queue {
             let active = Some(item.id.as_str()) == selected_id;
             let item_id = item.id.clone();
@@ -340,10 +344,10 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 action(&item.text, t)
                     .key(format!("queue-{}", item.id))
                     .w_full()
-                    .min_h(38.0)
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(12.0)
+                    .min_h(30.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(8.0)
                     .radius(8.0)
                     .fill(if active {
                         t.selected.alpha(0.75)
@@ -371,8 +375,10 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         }
                         st.home_selected = Some(item_id.clone());
                         st.save_ui_state();
-                        if !compact {
-                            tx.scroll_key_to(&target_key, 20.0);
+                        if compact {
+                            tx.focus("review-back", true);
+                        } else {
+                            tx.scroll_key_to(&target_key, 12.0);
                         }
                         tx.animated();
                     }),
@@ -383,7 +389,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
 
     if !snoozed_queue.is_empty() {
         let count = snoozed_queue.len();
-        let mut later = col().w_full().gap(6.0).px(12.0).child(
+        let mut later = col().key("home-later").w_full().gap(4.0).px(4.0).child(
             action("Later", t)
                 .key("home-later-toggle")
                 .h(26.0)
@@ -439,7 +445,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     }
     if let Some(last) = s.last_dismissed.clone() {
         left_col = left_col.child(
-            row().px(12.0).child(
+            row().key("home-undo").px(6.0).child(
                 action("Undo mark done", t)
                     .key("home-undo-dismiss")
                     .h(26.0)
@@ -460,7 +466,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         );
     }
 
-    let mut stack = col().key("home-right").min_w(0.0).max_w(520.0).gap(16.0);
+    let mut stack = col().key("home-right").min_w(0.0).max_w(460.0).gap(8.0);
     let detail = compact
         && s.home_selected
             .as_deref()
@@ -469,8 +475,10 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         stack = stack.child(
             button("Back to review", t, false)
                 .key("review-back")
-                .on_press(|s: &mut State| {
-                    s.home_selected = None;
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    if let Some(selected) = s.home_selected.take() {
+                        tx.focus(format!("queue-{selected}"), true);
+                    }
                     s.save_ui_state();
                 }),
         );
@@ -488,8 +496,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     let session = s.primary_session.clone();
                     let selected = key.clone();
                     card(t)
-                        .padding(16.0)
-                        .gap(8.0)
+                        .padding(10.0)
+                        .gap(6.0)
                         .child(label(&item.text, CARD_HEAD, t.ink).wrap_anywhere())
                         .child(
                             button("Review in Home", t, false)
@@ -546,7 +554,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .scroll(rune::ScrollSpec::default())
-            .child(body.w_full().pt(32.0).pb(32.0))
+            .child(body.w_full().pt(18.0).pb(16.0))
     };
     let content = if compact || active_queue.is_empty() {
         pane(if detail { stack } else { left_col })
@@ -558,9 +566,10 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(48.0)
-            .child(pane(left_col).w(0.0).grow(5.0))
-            .child(pane(stack).w(0.0).grow(7.0).max_w(520.0))
+            .justify_between()
+            .gap(20.0)
+            .child(pane(left_col).w(0.0).grow(5.0).max_w(384.0))
+            .child(pane(stack).w(0.0).grow(7.0).max_w(460.0))
     };
     col().w_full().grow(1.0).min_h(0.0).items_center().child(
         col()
@@ -568,8 +577,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .grow(1.0)
             .min_h(0.0)
             .items_center()
-            .max_w(1060.0)
-            .px(28.0)
+            .px(if compact { 18.0 } else { 30.0 })
             .child(content),
     )
 }
@@ -581,10 +589,10 @@ fn calendar_card(event: &Value, t: Theme) -> El {
         .ok()
         .map(|dt| dt.with_timezone(&Local));
     let mut stamp = col()
-        .size(48.0, 48.0)
+        .size(34.0, 34.0)
         .shrink_by(0.0)
         .center()
-        .radius(10.0)
+        .radius(7.0)
         .fill(t.well);
     if let Some(dt) = start {
         stamp = stamp
@@ -607,7 +615,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
         str::to_owned,
     );
 
-    let mut meta = row().w_full().gap(12.0).flex_wrap().items_center();
+    let mut meta = row().w_full().gap(6.0).flex_wrap().items_center();
     if !when.is_empty() {
         meta = meta.child(label(when, TABULAR, t.secondary));
     }
@@ -628,11 +636,11 @@ fn calendar_card(event: &Value, t: Theme) -> El {
     let mut out = card(t)
         .key("home-event")
         .w_full()
-        .px(20.0)
-        .py(16.0)
-        .gap(12.0)
+        .px(10.0)
+        .py(10.0)
+        .gap(6.0)
         .child(
-            row().w_full().items_start().gap(14.0).child(stamp).child(
+            row().w_full().items_start().gap(8.0).child(stamp).child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
@@ -663,8 +671,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                 button("Prep brief", t, false)
                     .key("event-prep")
                     .h(28.0)
-                    .px(12.0)
-                    .mr(4.0)
+                    .px(9.0)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
@@ -814,6 +821,28 @@ pub fn preview_dark(s: &mut State) {
 mod tests {
     use super::*;
     use rune::{Env, TextEdit};
+
+    #[test]
+    fn compact_queue_opens_the_selected_review_and_back_restores_queue() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        assert!(rt.find("home-queue").is_some());
+        assert!(rt.find("approval-launch-decisions").is_none());
+        rt.click("queue-approval:launch-decisions");
+        assert!(rt.find("review-back").is_some());
+        assert!(rt.find("approval-launch-decisions").is_some());
+        assert!(rt.find("home-queue").is_none());
+        rt.click("review-back");
+        assert!(rt.find("queue-approval:launch-decisions").is_some());
+        assert!(rt.find("approval-launch-decisions").is_none());
+        assert!(!rt.state.sending);
+    }
 
     #[test]
     fn short_wide_home_scrolls_to_the_entire_last_card() {

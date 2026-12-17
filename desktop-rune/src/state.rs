@@ -148,6 +148,23 @@ pub struct Turn {
     pub attachments: Vec<Value>,
 }
 
+/// A live, exact approval-to-call projection. A grant is not evidence of execution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReviewStep {
+    Pending,
+    Executing,
+    Returned,
+    Failed,
+}
+
+pub struct ReviewExecution {
+    approval: String,
+    call_id: String,
+    grant_seq: u64,
+    pub tool: String,
+    pub step: ReviewStep,
+}
+
 pub struct Activity {
     pub seq: u64,
     pub id: String,
@@ -165,6 +182,7 @@ pub struct State {
     pub session: String,
     pub primary_session: String,
     pub activities: Vec<Activity>,
+    pub review_execution: Vec<ReviewExecution>,
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
     pub copied_block: Option<String>,
@@ -702,6 +720,7 @@ impl State {
         self.session = session.clone();
         self.previous_mail.clear();
         self.activities.clear();
+        self.review_execution.clear();
         self.disclosed.clear();
         self.copied_block = None;
         self.stream.clear();
@@ -740,6 +759,64 @@ impl State {
         }
     }
 
+    fn note_review_grant(&mut self, proposal: &Value, seq: u64) {
+        let approval = string(proposal, "approval_id");
+        let call_id = string(proposal, "call_id");
+        let tool = string(proposal, "tool");
+        if approval.is_empty()
+            || call_id.is_empty()
+            || tool.is_empty()
+            || tool == "ask_user"
+            || self
+                .review_execution
+                .iter()
+                .any(|step| step.approval == approval)
+        {
+            return;
+        }
+        self.review_execution.push(ReviewExecution {
+            approval: approval.to_owned(),
+            call_id: call_id.to_owned(),
+            grant_seq: seq,
+            tool: tool.to_owned(),
+            step: ReviewStep::Pending,
+        });
+    }
+
+    fn note_review_activity(&mut self, event: &Event) {
+        let call = string(&event.data, "call_id");
+        let tool = string(&event.data, "tool");
+        for step in &mut self.review_execution {
+            // Parked requests have a distinct late-call ID assigned by Runner._run_late_approval.
+            let matches =
+                call == step.call_id || call.strip_suffix("-approved") == Some(&step.call_id);
+            if !matches || step.tool != tool || event.seq <= step.grant_seq {
+                continue;
+            }
+            match (event.kind.as_str(), step.step) {
+                ("tool.call", ReviewStep::Pending) => step.step = ReviewStep::Executing,
+                ("tool.result", ReviewStep::Executing) => {
+                    step.step = if string(&event.data, "outcome") == "success" {
+                        ReviewStep::Returned
+                    } else {
+                        ReviewStep::Failed
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn preview_review_execution(&mut self, approval: &str, tool: &str, step: ReviewStep) {
+        self.review_execution.push(ReviewExecution {
+            approval: approval.into(),
+            call_id: approval.into(),
+            grant_seq: 0,
+            tool: tool.into(),
+            step,
+        });
+    }
+
     pub fn session_action(&mut self, suffix: &str, body: Option<Value>) {
         self.mutate(
             Method::POST,
@@ -766,9 +843,11 @@ impl State {
                         .push((block.to_owned(), field("text").to_owned()));
                 }
             }
-            "user.message" | "run.completed" | "run.failed" | "run.waiting" | "run.cancelled" => {
+            "run.completed" | "run.failed" | "run.cancelled" => {
                 self.stream.clear();
+                self.review_execution.clear();
             }
+            "user.message" | "run.waiting" => self.stream.clear(),
             _ => {}
         }
         if let Some(snapshot) = snapshot {
@@ -951,29 +1030,34 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                     if !event.live {
                         cursor = event.seq;
                     }
+                    let mut grant = None;
                     if !event.live {
                         let id = string(&event.data, "approval_id");
                         match event.kind.as_str() {
-                            "approval.requested"
-                                if !id.is_empty()
-                                    && crate::cards::is_mail(string(&event.data, "tool")) =>
-                            {
+                            "approval.requested" if !id.is_empty() => {
                                 proposals.insert(id.to_owned(), event.data.clone());
                             }
                             "approval.denied" | "approval.granted" | "approval.expired" => {
-                                if let Some(proposal) = proposals.remove(id)
-                                    && event.kind == "approval.denied"
-                                    && let Some(revision) = event.data["revision_message_id"]
-                                        .as_str()
-                                        .filter(|v| !v.is_empty())
-                                {
-                                    let key = revision.to_owned();
-                                    let current = session.clone();
-                                    handle.update(move |s, _| {
-                                        if s.session == current {
-                                            s.previous_mail.entry(key).or_default().push(proposal);
-                                        }
-                                    });
+                                if let Some(proposal) = proposals.remove(id) {
+                                    if event.kind == "approval.granted" && !history {
+                                        grant = Some(proposal);
+                                    } else if event.kind == "approval.denied"
+                                        && crate::cards::is_mail(string(&proposal, "tool"))
+                                        && let Some(revision) = event.data["revision_message_id"]
+                                            .as_str()
+                                            .filter(|v| !v.is_empty())
+                                    {
+                                        let key = revision.to_owned();
+                                        let current = session.clone();
+                                        handle.update(move |s, _| {
+                                            if s.session == current {
+                                                s.previous_mail
+                                                    .entry(key)
+                                                    .or_default()
+                                                    .push(proposal);
+                                            }
+                                        });
+                                    }
                                 }
                             }
                             _ => {}
@@ -991,6 +1075,12 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                             s.record_activity(&event);
                         }
                         if !history {
+                            if let Some(proposal) = grant {
+                                s.note_review_grant(&proposal, event.seq);
+                            }
+                            if activity {
+                                s.note_review_activity(&event);
+                            }
                             let routine_changed = event.kind.starts_with("routine.");
                             let refresh_home =
                                 is_surface_result(&event) && s.session == s.primary_session;
@@ -1180,6 +1270,41 @@ mod tests {
         assert!(s2.dismissed.contains("routine:1"));
         assert_eq!(s2.home_selected.as_deref(), Some("approval:email-1"));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod live_review {
+    use super::*;
+
+    fn tool(kind: &str, seq: u64, call_id: &str, outcome: &str) -> Event {
+        Event {
+            kind: kind.into(),
+            seq,
+            live: false,
+            data: json!({"tool":"send_email","call_id":call_id,"outcome":outcome}),
+        }
+    }
+
+    #[test]
+    fn real_approved_call_must_follow_grant_and_never_creates_a_receipt() {
+        let mut s = State::default();
+        s.note_review_grant(
+            &json!({"approval_id":"a","call_id":"mail","tool":"send_email"}),
+            17,
+        );
+        s.note_review_activity(&tool("tool.call", 16, "mail", ""));
+        s.note_review_activity(&tool("tool.call", 18, "unrelated", ""));
+        assert!(matches!(s.review_execution[0].step, ReviewStep::Pending));
+        s.note_review_activity(&tool("tool.result", 19, "mail", "success"));
+        assert!(matches!(s.review_execution[0].step, ReviewStep::Pending));
+        s.note_review_activity(&tool("tool.call", 20, "mail-approved", ""));
+        assert!(matches!(s.review_execution[0].step, ReviewStep::Executing));
+        s.note_review_activity(&tool("tool.result", 21, "mail-approved", "success"));
+        assert!(matches!(s.review_execution[0].step, ReviewStep::Returned));
+        assert!(s.snapshot.transcript.is_empty());
+        s.apply_event(tool("run.completed", 22, "", ""), None);
+        assert!(s.review_execution.is_empty());
     }
 }
 

@@ -31,9 +31,9 @@ fn heading(symbol: &str, title: &str, t: Theme) -> El {
 fn panel(id: &str, t: Theme) -> El {
     card(t)
         .key(format!("approval-{id}"))
-        .max_w(416.0)
+        .max_w(400.0)
         .radius(13.0)
-        .gap(10.0)
+        .gap(7.0)
 }
 
 fn warm(light: &str, dark: rune::Color, t: Theme) -> rune::Color {
@@ -108,11 +108,11 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> Option<El> {
             let date = DateTime::parse_from_rfc3339(string(args, start)).ok();
             let mut body = panel(string(item, "approval_id"), t)
                 .max_w(380.0)
-                .padding(16.0)
+                .padding(10.0)
                 .child(
                     row()
                         .w_full()
-                        .gap(10.0)
+                        .gap(7.0)
                         .items_center()
                         .child(calendar_tile(date, t))
                         .child(
@@ -225,7 +225,7 @@ fn contact(s: &State, item: &Value, t: Theme) -> Option<El> {
             .w_full()
             .min_h(44.0)
             .radius(8.0)
-            .gap(10.0)
+            .gap(7.0)
             .padding(6.0)
             .child(
                 row()
@@ -277,7 +277,7 @@ fn contact(s: &State, item: &Value, t: Theme) -> Option<El> {
                 .w_full()
                 .min_h(40.0)
                 .px(8.0)
-                .gap(10.0)
+                .gap(7.0)
                 .child(icon(ICON_USER, t.secondary))
                 .child(label("Someone else", LABEL, t.ink))
                 .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -314,7 +314,7 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
     let request = item.clone();
     let session = s.session.clone();
     let cancel = inline(no, t)
-        .h(32.0)
+        .h(28.0)
         .key(format!("decision-cancel-{id}"))
         .disabled(s.busy)
         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -333,6 +333,7 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
     let session = s.session.clone();
     let request = item.clone();
     let confirm = button(yes, t, true)
+        .h(28.0)
         .key(format!("decision-confirm-{id}"))
         .disabled(!can_approve(s, item))
         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -415,10 +416,10 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .collect::<Option<Vec<_>>>()?;
     let header = row()
         .w_full()
-        .px(16.0)
-        .py(12.0)
+        .px(10.0)
+        .py(6.0)
         .items_center()
-        .gap(10.0)
+        .gap(7.0)
         .fill(warm("#FAF8F4", t.well, t))
         .child(calendar_tile(
             DateTime::parse_from_rfc3339(string(args, start)).ok(),
@@ -442,10 +443,7 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         );
     let mut event_details = col()
         .w_full()
-        .radius(10.0)
-        .padding(12.0)
         .gap(4.0)
-        .fill(warm("#F7F6F2", t.well, t))
         .child(
             label(name, LABEL, t.ink)
                 .w_full()
@@ -507,8 +505,8 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
     let body = review_details(
         col()
             .w_full()
-            .padding(16.0)
-            .gap(12.0)
+            .padding(10.0)
+            .gap(6.0)
             .child(event_details)
             .child(hairline(t)),
         item,
@@ -621,8 +619,8 @@ pub fn receipt(s: &State, receipt: &Value, t: Theme) -> Option<El> {
     let id = string(receipt, "approval_id");
     let mut body = card(t)
         .key(format!("receipt-{id}"))
-        .padding(14.0)
-        .max_w(416.0)
+        .padding(8.0)
+        .max_w(400.0)
         .gap(8.0)
         .child(heading(
             if denied { ICON_LOCK } else { ICON_CHECK_CIRCLE },
@@ -701,7 +699,7 @@ pub fn photo_handoff(
         if s.flags.contains(&format!("{key}-cancelled")) {
             return card(t)
                 .max_w(432.0)
-                .padding(16.0)
+                .padding(10.0)
                 .gap(8.0)
                 .child(heading(ICON_IMAGE, "Nothing was sent", t))
                 .child(review);
@@ -716,8 +714,8 @@ pub fn photo_handoff(
         .w_full()
         .max_w(432.0)
         .radius(13.0)
-        .padding(16.0)
-        .gap(10.0)
+        .padding(10.0)
+        .gap(7.0)
         .child(heading(ICON_USER, &format!("Share {count} manually"), t))
         .child(
             input(s, recipient.clone(), "Recipient", t)
