@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -309,11 +310,12 @@ def test_api_authentication_and_validation(tmp_path):
         assert server.client.get("/runtime").headers["cache-control"] == "no-store"
         server.request("GET", "/sessions/missing", status=404)
         server.request("POST", "/sessions", status=422, json={"session_id": "../escape"})
-        session_id = "a" * 32
-        for _ in range(2):
+        session_id = server.request("POST", "/sessions/primary")["session_id"]
+        for legacy_request_id in ("a" * 32, "b" * 32):
             assert server.request(
-                "POST", "/sessions", status=201, json={"session_id": session_id}
+                "POST", "/sessions", status=201, json={"session_id": legacy_request_id}
             ) == {"session_id": session_id}
+            server.request("GET", f"/sessions/{legacy_request_id}", status=404)
         assert len(server.events("session.created")) == 1
         for body in (
             {"text": ""},
@@ -343,6 +345,55 @@ def test_api_authentication_and_validation(tmp_path):
         )
         assert any(turn["text"] == "Offline reply." for turn in state["transcript"])
         assert len(server.events("user.message")) == 1
+
+
+def test_primary_chat_does_not_change_or_rewrite_historical_conversations(tmp_path):
+    with running(tmp_path) as server:
+        log = EventLog(server.data / "bud.db")
+        legacy = "c" * 32
+        log.append(legacy, "session.created")
+        log.append(legacy, "user.message", {"text": "Keep this history.", "message_id": "old-1"})
+        before = log.read(legacy)
+        assert server.snapshot(legacy)["transcript"][0]["text"] == "Keep this history."
+
+        def open_chat(index):
+            if index % 2:
+                return server.request("POST", "/sessions/primary")["session_id"]
+            return server.request(
+                "POST", "/sessions", status=201, json={"session_id": f"{index:032x}"}
+            )["session_id"]
+
+        with ThreadPoolExecutor(max_workers=8) as clients:
+            opened_ids = set(clients.map(open_chat, range(8)))
+        assert len(opened_ids) == 1
+        primary = opened_ids.pop()
+        assert primary != legacy
+        assert server.request("POST", "/sessions", status=201, json={"session_id": legacy}) == {
+            "session_id": primary
+        }
+        server.request("POST", "/sessions/primary", status=409, json={"session_id": legacy})
+        server.request(
+            "POST",
+            f"/sessions/{legacy}/messages",
+            status=409,
+            json={"text": "Never enter history.", "message_id": "blocked-1"},
+        )
+        server.request(
+            "PUT",
+            f"/sessions/{legacy}/attachments/{'b' * 32}",
+            status=409,
+            params={"name": "test.txt"},
+            content=b"blocked",
+        )
+        assert log.read(legacy) == before
+        assert server.snapshot(primary)["transcript"] == []
+        assert len(server.events("session.created")) == 2
+
+    with running(tmp_path) as server:
+        assert server.request("POST", "/sessions/primary") == {"session_id": primary}
+        assert server.snapshot(legacy)["transcript"][0]["text"] == "Keep this history."
+        assert server.snapshot(primary)["transcript"] == []
+        assert len(server.events("session.created")) == 2
 
 
 def test_revised_workspace_approval_survives_process_restart(tmp_path):

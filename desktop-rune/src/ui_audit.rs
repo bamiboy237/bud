@@ -1,6 +1,6 @@
 //! Debug-only data switch for auditing the real Rune screens without a server.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::{State, TextEdit, state::Page};
 
@@ -51,19 +51,10 @@ pub fn apply(s: &mut State, profile: &str) -> Result<(), &'static str> {
             s.snapshot.surfaces.clear();
             s.snapshot.background_items.clear();
             s.snapshot.queued_messages.clear();
-            s.docs.insert("sessions", json!({"conversations":[]}));
             s.docs.insert("home", json!({"queue":[]}));
             s.docs.insert("routines", json!({"routines":[]}));
         }
-        "one" | "huge" => {
-            let count = if profile == "one" { 1 } else { 1_024 };
-            let conversations: Vec<Value> = (0..count)
-                .map(|i| json!({"session_id": format!("audit-{i}"), "title": if i == 0 { TITLE.to_owned() } else if i == 1 { "Jo".to_owned() } else { format!("Research conversation {i}") }}))
-                .collect();
-            s.docs
-                .insert("sessions", json!({"conversations":conversations}));
-        }
-        _ => return Err("Expected demo, worst, empty, one or huge."),
+        _ => return Err("Expected demo, worst or empty."),
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -30,11 +31,22 @@ def main():
             DBOS_DISABLE_OTLP="true",
         )
         sys.path.insert(0, str(repo))
+        from bud.core.log import EventLog
         from tests.test_server import TOKEN, running, strict_from_boot
 
         def run_case(name, test_root, checkpoint=None, seed=None):
             strict_from_boot(test_root)
             with running(test_root, checkpoint) as server:
+                primary = server.request("POST", "/sessions/primary")["session_id"]
+                legacy = "feedc0de12345678abcd001122334455"
+                log = EventLog(test_root / "data" / "bud.db")
+                log.append(legacy, "session.created")
+                log.append(
+                    legacy,
+                    "user.message",
+                    {"text": "Legacy message preserved.", "message_id": "offline-old-message"},
+                )
+                legacy_before = log.read(legacy)
                 try:
                     subprocess.run(
                         [binary, "--ignored", "--exact", f"offline::{name}"],
@@ -55,6 +67,19 @@ def main():
                             ),
                         },
                     )
+                    assert server.request("POST", "/sessions/primary")["session_id"] == primary
+                    assert log.read(legacy) == legacy_before
+                    # The application may create private task/routine sessions, never a new chat.
+                    with sqlite3.connect(test_root / "data" / "bud.db") as db:
+                        public = {
+                            row[0]
+                            for row in db.execute("""
+                                SELECT session_id FROM events WHERE type = 'session.created'
+                                EXCEPT SELECT session_id FROM tasks
+                                EXCEPT SELECT session_id FROM routine_occurrences
+                            """)
+                        }
+                    assert public == {primary, legacy}
                     if checkpoint:
                         assert len(server.events("approval.granted")) == 1, "approval posted twice"
                 finally:

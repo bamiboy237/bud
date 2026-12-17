@@ -36,9 +36,10 @@ fn offline_flow() {
     assert!(rt.find("home-page").is_some());
     assert!(rt.find("composer").is_none());
     let primary = rt.state.session.clone();
-    rt.click("New chat");
-    wait(&mut rt, "new chat", |s| s.session != primary);
-    let session = rt.state.session.clone();
+    rt.click("Chat");
+    wait(&mut rt, "primary chat", |s| s.page == Page::Chat);
+    assert_eq!(rt.state.session, primary);
+    assert!(rt.find("composer").is_some());
     rt.update(|s, _| s.session_action("queue/pause", None));
     wait(&mut rt, "queue paused", |s| {
         s.snapshot.queue_paused && !s.busy
@@ -80,14 +81,36 @@ fn offline_flow() {
     });
     rt.click("draft");
     type_text(&mut rt, "Unsaved note");
-    rt.click("New chat");
-    wait(&mut rt, "switch", |s| s.session != session);
-    assert!(rt.state.draft.text.is_empty());
-    rt.click(&format!("recent-{session}"));
-    wait(&mut rt, "restore", |s| s.session == session);
+    let legacy = "feedc0de12345678abcd001122334455".to_owned();
+    rt.update(move |s, _| s.open_activity(legacy));
+    wait(&mut rt, "legacy activity", |s| s.in_activity());
+    assert!(rt.find("activity-back-to-chat").is_some());
+    assert!(rt.find("composer").is_none());
+    assert!(
+        rt.state
+            .snapshot
+            .transcript
+            .iter()
+            .any(|turn| turn.text == "Legacy message preserved.")
+    );
+    rt.click("activity-back-to-chat");
+    wait(&mut rt, "return to primary", |s| {
+        s.session == primary && s.page == Page::Chat
+    });
     assert_eq!(rt.state.draft.text, "Unsaved note");
-    rt.click("New chat");
-    wait(&mut rt, "new workspace request", |s| s.session != session);
+    rt.update(|s, _| s.open_activity("feedc0de12345678abcd001122334455".to_owned()));
+    wait(&mut rt, "reopen legacy activity", State::in_activity);
+    rt.click("Home");
+    wait(&mut rt, "home returns to primary", |s| {
+        s.session == primary && s.page == Page::Home
+    });
+    assert_eq!(rt.state.draft.text, "Unsaved note");
+    rt.update(|s, _| s.draft = TextEdit::default());
+    for _ in 0..3 {
+        rt.click("Home");
+        rt.click("Chat");
+        assert_eq!(rt.state.session, primary);
+    }
     send(&mut rt, "Save report.md with the draft text.");
     wait(&mut rt, "approval", |s| {
         !s.snapshot.pending_approvals.is_empty()
@@ -95,12 +118,27 @@ fn offline_flow() {
     let id = string(&rt.state.snapshot.pending_approvals[0], "approval_id").to_owned();
     let file = root.join("data/workspace/report.md");
     assert!(!file.exists());
-    rt.click("Home");
-    wait(&mut rt, "home review", |s| s.page == Page::Home);
+    let tid = rt.state.snapshot.tasks[0]["task_id"].as_i64().unwrap();
+    rt.click(&format!("queued-task-{tid}"));
+    wait(&mut rt, "pending task detail", |s| {
+        s.doc("task-detail")["task"].is_object()
+    });
+    rt.click("task-conversation");
+    wait(&mut rt, "scoped task activity", |s| {
+        s.in_activity()
+            && s.snapshot
+                .pending_approvals
+                .iter()
+                .any(|item| item["approval_id"] == id)
+    });
+    assert!(rt.find("composer").is_none());
     rt.click(&format!("approval-ok-{id}"));
-    wait(&mut rt, "completed task", |s| {
+    wait(&mut rt, "approved in task activity", |s| {
         s.snapshot.pending_approvals.is_empty()
-            && s.snapshot.tasks.iter().any(|t| t["status"] == "completed")
+    });
+    rt.click("Chat");
+    wait(&mut rt, "completed task in primary", |s| {
+        s.session == primary && s.snapshot.tasks.iter().any(|t| t["status"] == "completed")
     });
     assert_eq!(
         std::fs::read_to_string(file).unwrap(),
@@ -161,12 +199,16 @@ fn offline_flow() {
         });
     }
 
-    let before_failure = rt.state.session.clone();
-    rt.click("New chat");
-    wait(&mut rt, "isolated failure chat", |s| {
-        s.session != before_failure
-    });
-    let failure_session = rt.state.session.clone();
+    rt.click("Chat");
+    wait(&mut rt, "back to primary chat", |s| s.page == Page::Chat);
+    assert_eq!(rt.state.session, primary);
+    let prior_user_count = rt
+        .state
+        .snapshot
+        .transcript
+        .iter()
+        .filter(|turn| turn.role == "user")
+        .count();
     rt.click("draft");
     type_text(&mut rt, "Test provider model not found.");
     rt.click("send");
@@ -197,7 +239,7 @@ fn offline_flow() {
             .iter()
             .filter(|turn| turn.role == "user")
             .count(),
-        1
+        prior_user_count + 1
     );
     rt.click("run-failure-recovery");
     assert!(rt.find("manage-accounts").is_some());
@@ -205,7 +247,7 @@ fn offline_flow() {
         rt.state.snapshot.last_seq, seq,
         "Model access must not retry automatically"
     );
-    rt.update(move |s, _| s.open_chat(Some(failure_session)));
+    rt.click("Chat");
     wait(&mut rt, "same failure survives reload", |s| {
         s.snapshot
             .recent_runs
@@ -275,14 +317,14 @@ fn offline_approval_feedback() {
         .headless_runtime_with_on_ready((1120.0, 780.0), Env::default());
     wait(&mut rt, "hold fixture home", |s| !s.session.is_empty());
     let primary = rt.state.session.clone();
-    rt.click("New chat");
-    wait(&mut rt, "hold fixture chat", |s| s.session != primary);
+    rt.click("Chat");
+    wait(&mut rt, "hold fixture chat", |s| s.page == Page::Chat);
+    assert_eq!(rt.state.session, primary);
     send(&mut rt, "Save report.md with the draft text.");
     wait(&mut rt, "held approval", |s| {
         !s.snapshot.pending_approvals.is_empty()
     });
     let id = string(&rt.state.snapshot.pending_approvals[0], "approval_id").to_owned();
-    let review_session = rt.state.session.clone();
     let original_seed =
         std::env::var("BUD_REPLAY_SEED").map_or(17, |value| value.parse::<u64>().unwrap());
     let mut seed = original_seed;
@@ -317,17 +359,13 @@ fn offline_approval_feedback() {
                 assert!(rt.state.page == crate::state::Page::Routines);
             }
             _ => {
-                // Opening the other real session closes the approval stream; returning attaches
-                // a new stream and fetches a fresh authoritative snapshot.
-                let from = primary.clone();
-                rt.update(move |s, _| s.open_chat(Some(from)));
-                wait(&mut rt, "replay alternate session", |s| {
-                    s.session == primary
-                });
-                let target = review_session.clone();
-                rt.update(move |s, _| s.open_chat(Some(target)));
+                // Switch to an existing read-only activity, then reattach the primary approval stream.
+                rt.update(|s, _| s.open_activity("feedc0de12345678abcd001122334455".to_owned()));
+                wait(&mut rt, "replay alternate activity", State::in_activity);
+                assert!(rt.find("composer").is_none());
+                rt.click("Chat");
                 wait(&mut rt, "replay reattach approval", |s| {
-                    s.session == review_session
+                    s.session == primary
                 });
             }
         }

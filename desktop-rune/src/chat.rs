@@ -229,7 +229,30 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
 
-    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center().child(
+    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center();
+    if s.in_activity() {
+        root = root.child(
+            row()
+                .w_full()
+                .items_center()
+                .px(24.0)
+                .pt(12.0)
+                .gap(8.0)
+                .child(
+                    ghost_icon(
+                        "activity-back-to-chat",
+                        "Back to Chat",
+                        crate::theme::ICON_BACK,
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(s.busy)
+                    .on_press(|s: &mut State| s.open_primary_chat()),
+                )
+                .child(label("Activity", LABEL, t.ink)),
+        );
+    }
+    root = root.child(
         col()
             .key("transcript")
             .w_full()
@@ -240,7 +263,9 @@ pub fn view(s: &State, t: Theme) -> El {
             .scroll(ScrollSpec::stick_bottom())
             .child(timeline),
     );
-    if let Some(tasks) = task_bar(s, t) {
+    if !s.in_activity()
+        && let Some(tasks) = task_bar(s, t)
+    {
         root = root.child(
             content(690.0)
                 .pb(6.0)
@@ -249,7 +274,32 @@ pub fn view(s: &State, t: Theme) -> El {
                 .child(tasks),
         );
     }
-    root.child(composer(s, t))
+    if s.in_activity() {
+        if let Some(id) = crate::questions::custom_answer_id(s) {
+            root = root.child(
+                content(690.0).pb(13.0).child(custom_composer(
+                    s,
+                    t,
+                    id,
+                    row()
+                        .key("activity-answer")
+                        .w_full()
+                        .items_end()
+                        .min_h(41.0)
+                        .px(7.0)
+                        .py(4.0)
+                        .gap(7.0)
+                        .radius(12.0)
+                        .fill(t.card)
+                        .border(1.0, t.card_border),
+                    row(),
+                )),
+            );
+        }
+        root
+    } else {
+        root.child(composer(s, t))
+    }
 }
 
 fn attachment(file: &Value, t: Theme) -> El {
@@ -372,12 +422,12 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
     let target = string(task, "session_id").to_owned();
     if !target.is_empty() && target != s.session {
         body = body.child(
-            inline("Open task conversation", t)
+            inline("Task activity", t)
                 .key("task-conversation")
                 .disabled(s.busy || s.sending)
                 .on_press(move |s: &mut State| {
                     s.docs.remove("task-detail");
-                    s.open_chat(Some(target.clone()));
+                    s.open_activity(target.clone());
                 }),
         );
     }
@@ -1607,12 +1657,34 @@ fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
     assert!(rt.find("email-send-preview").is_none());
     assert!(rt.find("email-revise-preview").is_some());
 }
+#[test]
+fn child_question_has_only_a_scoped_answer_and_does_not_touch_the_primary_draft() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            crate::questions::preview_custom_answer(&mut s);
+            s.primary_session = "other-primary".into();
+            s.draft = TextEdit::new("Use this primary draft later.");
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("activity-answer").is_some());
+    assert!(rt.find("activity-back-to-chat").is_some());
+    for key in ["composer", "draft", "attach-files", "send"] {
+        assert!(rt.find(key).is_none(), "unexpected primary input: {key}");
+    }
+    assert!(!rt.state.can_send());
+    assert_eq!(rt.state.draft.text, "Use this primary draft later.");
+}
+
 pub fn preview_code(s: &mut State) {
     crate::home::preview(s);
     s.snoozed.clear();
     s.dismissed.clear();
     s.page = Page::Chat;
     s.session = "handoff-1".into();
+    s.primary_session = s.session.clone();
     s.snapshot = serde_json::from_value(json!({
         "last_seq": 8, "run_active": false, "queue_paused": false, "queued_messages": [],
         "transcript": [

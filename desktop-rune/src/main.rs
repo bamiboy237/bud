@@ -35,8 +35,8 @@ use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 use state::{Page, State, items, string};
 use theme::{
-    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SIDEBAR, ICON_SLIDERS, META, MICRO, TITLE, Theme, action,
-    button, ghost_icon, icon_button, label, space,
+    BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, ghost_icon, icon_button, label,
+    space,
 };
 
 const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
@@ -46,9 +46,14 @@ const ROUTINES: &str = ICON_CLOCK;
 const SETTINGS: &str = ICON_SLIDERS;
 
 fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
-    let mut control = icon_button(title, glyph, t, s.page == page)
-        .press_on_return()
-        .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page));
+    let mut control = icon_button(
+        title,
+        glyph,
+        t,
+        s.page == page && (page != Page::Chat || !s.in_activity()),
+    )
+    .press_on_return()
+    .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page));
     if page == Page::Routines {
         let list = items(&s.doc("routines")["routines"]);
         let n = if list.is_empty() {
@@ -79,13 +84,11 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
     control
 }
 
-fn new_chat_icon(t: Theme) -> El {
-    icon_button("New chat", ICON_COMPOSE, t, false)
-        .press_on_return()
-        .on_press(new_chat_ui)
-}
-
 fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
+    if matches!(page, Page::Home | Page::Chat) && s.in_activity() {
+        s.open_primary_page(page);
+        return;
+    }
     let private_boundary = s.page == Page::Browser || page == Page::Browser;
     let moved = s.page != page || s.onboarding_open;
     s.navigate(page);
@@ -96,31 +99,10 @@ fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
-fn new_chat_ui(s: &mut State, tx: &mut Tx) {
-    if !tx.key_repeat() {
-        s.open_chat(None);
-    }
-}
-
-fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
-    let description = if s.sidebar_collapsed {
-        "Expand sidebar"
-    } else {
-        "Collapse sidebar"
-    };
-    let toggle = ghost_icon("toggle-sidebar", description, ICON_SIDEBAR, t)
-        .press_on_return()
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            if !tx.key_repeat() {
-                s.sidebar_collapsed = !s.sidebar_collapsed;
-                tx.focus("toggle-sidebar", tx.press_point().is_none());
-                tx.animated();
-            }
-        });
+fn sidebar(s: &State, t: Theme) -> El {
     let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
-    let nav = |title, glyph, page| nav_icon(s, t, title, glyph, page);
-    if s.sidebar_collapsed || compact {
-        let rail = col()
+    review_motion::surface(
+        col()
             .key("sidebar")
             .w(52.0)
             .h_full()
@@ -129,142 +111,16 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .gap(4.0)
             .items_center()
             .fill(t.rail)
-            .child(if compact {
-                rune::el().key("compact-sidebar-toggle-space")
-            } else {
-                toggle
-            })
-            .child(new_chat_icon(t))
-            .child(nav("Home", HOME, Page::Home))
-            .child(nav("Chat", CHAT, Page::Chat))
-            .child(nav("Routines", ROUTINES, Page::Routines))
+            .child(nav_icon(s, t, "Home", HOME, Page::Home))
+            .child(nav_icon(s, t, "Chat", CHAT, Page::Chat))
+            .child(nav_icon(s, t, "Routines", ROUTINES, Page::Routines))
             .child(if show_browser {
-                nav("Browser", BROWSER, Page::Browser)
+                nav_icon(s, t, "Browser", BROWSER, Page::Browser)
             } else {
-                rune::el().key("compact-browser-route-space")
+                rune::el().key("browser-route-space")
             })
-            .child(space().key("sidebar-spacer"));
-        return review_motion::surface(rail.child(nav("Settings", SETTINGS, Page::Settings)), t);
-    }
-
-    let owner = string(s.doc("settings"), "owner_name");
-    let host_line = if owner.is_empty() {
-        "Local Mac".to_owned()
-    } else {
-        format!("{owner} · Local Mac")
-    };
-    let toolbar = row()
-        .key("sidebar-tools")
-        .w_full()
-        .gap(4.0)
-        .items_center()
-        .child(new_chat_icon(t))
-        .child(nav("Home", HOME, Page::Home))
-        .child(nav("Routines", ROUTINES, Page::Routines));
-    let toolbar = if show_browser {
-        toolbar.child(nav("Browser", BROWSER, Page::Browser))
-    } else {
-        toolbar
-    };
-    let mut top = col()
-        .w_full()
-        .pt(3.0)
-        .gap(t.space.lg)
-        .child(
-            row()
-                .key("sidebar-toggle-row")
-                .w_full()
-                .px(4.0)
-                .child(space())
-                .child(toggle),
-        )
-        .child(toolbar);
-
-    let recents = items(&s.doc("sessions")["conversations"]);
-    if !recents.is_empty() {
-        let mut recent_col = col()
-            .w_full()
-            .gap(2.0)
-            .pt(2.0)
-            .child(label("Recents", MICRO, t.muted).px(10.0).pb(2.0));
-        for conv in recents.iter() {
-            let sid = string(conv, "session_id").to_owned();
-            let title = state::recent_title(string(conv, "title"));
-            let active = s.page == Page::Chat && s.session == sid;
-            recent_col = recent_col.child(
-                action(title, t)
-                    .key(format!("recent-{sid}"))
-                    .press_on_return()
-                    .a11y_selected(active)
-                    .w_full()
-                    .h(32.0)
-                    .px(10.0)
-                    .radius(6.0)
-                    .fill(if active {
-                        t.selected
-                    } else {
-                        rune::Color::TRANSPARENT
-                    })
-                    .hover_fill(if active {
-                        t.selected
-                    } else {
-                        t.fill.alpha(0.6)
-                    })
-                    .child(
-                        label(title, META, if active { t.ink } else { t.secondary })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate_fade(),
-                    )
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if s.session == sid {
-                            navigate_ui(s, tx, Page::Chat);
-                        } else {
-                            s.open_chat(Some(sid.clone()));
-                        }
-                    }),
-            );
-        }
-        top = top.child(recent_col);
-    }
-
-    review_motion::surface(
-        col()
-            .key("sidebar")
-            .w(240.0)
-            .h_full()
-            .shrink_by(0.0)
-            .px(10.0)
-            .py(10.0)
-            .fill(t.rail)
-            .child(
-                col()
-                    .key("sidebar-scroll")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .scroll(ScrollSpec::default())
-                    .child(top),
-            )
-            .child(
-                col()
-                    .key("sidebar-footer")
-                    .w_full()
-                    .gap(2.0)
-                    .border_sides(
-                        [if aether_sheet { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-                        t.strong_rule,
-                    )
-                    .child(nav("Settings", SETTINGS, Page::Settings))
-                    .child(
-                        row()
-                            .w_full()
-                            .h(28.0)
-                            .px(10.0)
-                            .items_center()
-                            .child(label(host_line, META, t.muted).truncate_fade()),
-                    ),
-            ),
+            .child(space().key("sidebar-spacer"))
+            .child(nav_icon(s, t, "Settings", SETTINGS, Page::Settings)),
         t,
     )
 }
@@ -288,7 +144,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         cx.system_increased_contrast(),
     );
     let width = cx.window_size().0;
-    let compact = width < 1020.0;
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -379,7 +234,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut app = row().w_full().h_full().fill(t.rail);
     app = if !s.session.is_empty() && !s.needs_onboarding && !artifacts::is_open(s) {
-        app.child(sidebar(s, t, compact, aether_sheet))
+        app.child(sidebar(s, t))
     } else {
         app.pl(8.0)
     };
@@ -1076,54 +931,28 @@ mod tests {
         }
     }
     #[test]
-    fn real_task_titles_do_not_leak_internal_prompt_lines_into_recents() {
-        assert_eq!(
-            state::recent_title(
-                "<surface>desktop</surface>\nGoal: Save report.md\nInputs:\nprivate prompt"
-            ),
-            "Save report.md"
-        );
-        assert_eq!(state::recent_title("  \n  "), "Untitled chat");
-        assert_eq!(
-            state::recent_title("Draft release notes\nSecond line"),
-            "Draft release notes"
-        );
-    }
-
-    #[test]
-    fn shell_keeps_navigation_reachable_under_large_recents_resize_and_key_repeat() {
+    fn primary_navigation_and_draft_survive_resize_and_keyboard_activation() {
         let mut rt = app()
             .init(|| {
                 let mut s = State::default();
                 home::preview(&mut s);
-                let conversations = (0..1_024).map(|i| serde_json::json!({
-                    "session_id": format!("conversation-{i}"),
-                    "title": if i == 0 { "Aleksandra’s 東京 launch review ".repeat(8) } else if i == 1 { String::new() } else { format!("Conversation {i}") },
-                })).collect::<Vec<_>>();
-                s.docs.insert("sessions", serde_json::json!({"conversations":conversations}));
                 s.draft = TextEdit::new("Keep this draft across resize.");
                 s
             })
             .headless_runtime((1120.0, 780.0), Env::default());
         rt.frame(0.0);
-        assert!(rt.find("recent-conversation-1023").is_some());
+        let primary = rt.state.primary_session.clone();
         let ([x, y, w, h], _) = rt.presented("Settings").unwrap();
-        assert!(x + w <= 240.0 && y + h <= 780.0);
+        assert!(x + w <= 52.0 && y + h <= 780.0);
         let enter = KeyEvent {
             key: Key::Enter,
             mods: Default::default(),
         };
-        rt.update(|_, tx| tx.focus("toggle-sidebar", true));
+        rt.update(|_, tx| tx.focus("Chat", true));
         rt.frame(0.0);
         rt.key(enter.clone());
         rt.frame(0.0);
-        assert!(rt.state.sidebar_collapsed);
-        rt.repeat_key(enter.clone());
-        rt.frame(0.0);
-        assert!(
-            rt.state.sidebar_collapsed,
-            "held key flipped the rail twice"
-        );
+        assert!(rt.state.page == Page::Chat);
         rt.set_system_reduced_motion(true);
         rt.set_viewport((720.0, 510.0), 1.0);
         rt.frame(0.0);
@@ -1134,7 +963,7 @@ mod tests {
         assert!(rt.state.page == Page::Settings);
         rt.set_viewport((1120.0, 780.0), 2.0);
         rt.frame(0.0);
-        assert!(rt.state.page == Page::Settings);
+        assert_eq!(rt.state.session, primary);
         assert_eq!(rt.state.draft.text, "Keep this draft across resize.");
         assert!(!rt.state.busy);
     }
@@ -1197,7 +1026,7 @@ mod tests {
                 })
                 .headless_runtime(size, Env::default());
             rt.frame(0.0);
-            for icon in ["New chat", "Home", "Routines", "Settings"] {
+            for icon in ["Home", "Chat", "Routines", "Settings"] {
                 assert!(rt.find(icon).is_some(), "missing {icon}");
             }
             assert!(rt.find("Commands").is_none());
@@ -1221,23 +1050,21 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_toggles_between_expanded_and_collapsed() {
-        let mut state = State::default();
-        home::preview(&mut state);
+    fn sidebar_has_one_stable_width_without_history_or_create_controls() {
         let mut rt = app()
-            .init(move || state)
+            .init(|| {
+                let mut s = State::default();
+                home::preview(&mut s);
+                s
+            })
             .headless_runtime((1120.0, 780.0), Env::default());
-        rt.frame(0.0);
-        assert!(!rt.state.sidebar_collapsed);
-        let (wide, _) = rt.presented("sidebar").unwrap();
-        assert!((wide[2] - 240.0).abs() < 1.0);
-
-        rt.click("toggle-sidebar");
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        assert!(rt.state.sidebar_collapsed);
-        let (slim, _) = rt.presented("sidebar").unwrap();
-        assert!((slim[2] - 52.0).abs() < 1.0, "slim={slim:?}");
+        for viewport in [(1120.0, 780.0), (720.0, 510.0)] {
+            rt.set_viewport(viewport, 1.0);
+            rt.frame(0.0);
+            assert_eq!(rt.presented("sidebar").unwrap().0[2], 52.0);
+            for removed in ["toggle-sidebar", "New chat", "recent-handoff-1", "Recents"] {
+                assert!(rt.find(removed).is_none(), "{removed} must not be visible");
+            }
+        }
     }
 }

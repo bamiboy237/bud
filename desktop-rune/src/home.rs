@@ -502,65 +502,64 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         if compact && (!detail || selected_id != Some(&item.id)) {
             continue;
         }
-        let panel = match item.kind {
-            QueueKind::Calendar => calendar_card(item.data, t),
-            QueueKind::Surface => {
-                let key = item.id.clone();
-                let restore = key.clone();
-                let panel = if key != surface_key(&s.session, item.data) {
-                    let session = s.primary_session.clone();
-                    let selected = key.clone();
-                    card(t)
-                        .padding(10.0)
-                        .gap(6.0)
-                        .child(label(&item.text, CARD_HEAD, t.ink).wrap_anywhere())
-                        .child(
-                            button("Review in Home", t, false)
-                                .disabled(s.busy || s.sending)
-                                .on_press(move |s: &mut State| {
-                                    s.open_session(Some(session.clone()), Some(selected.clone()))
-                                }),
-                        )
-                } else {
-                    components::render_surface(s, item.data, t)
-                };
-                col().w_full().gap(4.0).child(panel).child(
-                    row()
-                        .w_full()
-                        .justify_end()
-                        .gap(4.0)
-                        .child(
-                            ghost_icon(format!("snooze-{key}"), "Snooze", ICON_CLOCK, t).on_press(
-                                move |s: &mut State, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        ComponentAction::SnoozeItem {
-                                            item_id: key.clone(),
-                                        },
-                                    )
-                                },
+        let panel =
+            match item.kind {
+                QueueKind::Calendar => calendar_card(item.data, t),
+                QueueKind::Surface => {
+                    let key = item.id.clone();
+                    let restore = key.clone();
+                    let panel = if key != surface_key(&s.session, item.data) {
+                        let session = s.primary_session.clone();
+                        let selected = key.clone();
+                        card(t)
+                            .padding(10.0)
+                            .gap(6.0)
+                            .child(label(&item.text, CARD_HEAD, t.ink).wrap_anywhere())
+                            .child(
+                                button("Review in Home", t, false)
+                                    .disabled(s.busy || s.sending)
+                                    .on_press(move |s: &mut State| {
+                                        s.show_home_result(session.clone(), selected.clone())
+                                    }),
+                            )
+                    } else {
+                        components::render_surface(s, item.data, t)
+                    };
+                    col().w_full().gap(4.0).child(panel).child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .gap(4.0)
+                            .child(
+                                ghost_icon(format!("snooze-{key}"), "Snooze", ICON_CLOCK, t)
+                                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            ComponentAction::SnoozeItem {
+                                                item_id: key.clone(),
+                                            },
+                                        )
+                                    }),
+                            )
+                            .child(
+                                ghost_icon(format!("done-{restore}"), "Mark done", CHECK, t)
+                                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            ComponentAction::DismissItem {
+                                                item_id: restore.clone(),
+                                            },
+                                        )
+                                    }),
                             ),
-                        )
-                        .child(
-                            ghost_icon(format!("done-{restore}"), "Mark done", CHECK, t).on_press(
-                                move |s: &mut State, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        ComponentAction::DismissItem {
-                                            item_id: restore.clone(),
-                                        },
-                                    )
-                                },
-                            ),
-                        ),
-                )
-            }
-            QueueKind::Setup => components::permission_card(s, item.data, t),
-            QueueKind::Routine => continue,
-            _ => cards::approval(s, item.data, t),
-        };
+                    )
+                }
+                QueueKind::Setup => components::permission_card(s, item.data, t),
+                QueueKind::Routine => continue,
+                _ => cards::approval(s, item.data, t),
+            };
         stack = stack.child(panel.key(item.card_key.clone()));
     }
     let pane = |body: El| {
@@ -782,16 +781,6 @@ fn init_home_preview(s: &mut State, mode: &str) {
         json!({
             "owner_name": "Alex",
             "appearance": {"theme": "studio", "mode": mode}
-        }),
-    );
-    s.docs.insert(
-        "sessions",
-        json!({
-            "conversations": [
-                {"session_id": "handoff-1", "title": "Northwind handoff"},
-                {"session_id": "draft-2", "title": "Jordan Lee draft"},
-                {"session_id": "brief-3", "title": "Weekly project brief"}
-            ]
         }),
     );
     s.page = Page::Home;

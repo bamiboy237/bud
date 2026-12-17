@@ -404,19 +404,12 @@ fn fallback(args: &Value, t: Theme) -> El {
     ))
 }
 
-pub(crate) fn preview_chat(s: &mut State, title: &str, text: &str) {
+pub(crate) fn preview_chat(s: &mut State, _title: &str, text: &str) {
     crate::home::preview(s);
     s.page = Page::Chat;
     s.snapshot.pending_approvals.clear();
     s.snapshot.transcript.clear();
     preview_turn(s, "user", text, Vec::new());
-    if let Some(recents) = s
-        .docs
-        .get_mut("sessions")
-        .and_then(|value| value["conversations"].as_array_mut())
-    {
-        recents.insert(0, json!({"session_id":s.session,"title":title}));
-    }
 }
 
 pub(crate) fn preview_turn(s: &mut State, role: &str, text: &str, receipts: Vec<Value>) {

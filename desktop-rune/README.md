@@ -19,7 +19,6 @@ For an existing isolated backend, set `BUD_URL` and `BUD_TOKEN` before launch. U
 
 In the composer, Return sends the message and Shift–Return adds a line.
 
-In Commands, Tab and Shift–Tab cycle through result types. People lists recipients from pending reviews, not your address book. Results searches the current conversation’s shared cards.
 
 Review an unconfirmed routine delivery before resuming. **Confirm delivery** records that it arrived. **Skip and resume** cancels unresolved runs without retrying them. Ordinary paused routines have a separate **Resume** action.
 
@@ -64,10 +63,10 @@ In debug builds, switch the real screenshot entry point between demo and adversa
 ```sh
 cargo run --locked -- --audit-cpu review-awaiting-approval /tmp/review-worst.png worst --compact
 cargo run --locked -- --audit-cpu home /tmp/home-empty.png empty --compact
-cargo run --locked -- --audit-cpu home /tmp/home-huge.png huge
+cargo run --locked -- --audit-cpu routines /tmp/routines-empty.png empty
 ```
 
-Profiles: `demo`, `worst` (long, multilingual text and addresses), `empty`, `one`, and `huge` (1,024 recents). Omit `--compact` for the standard window. These flags never connect to a live account or change persisted settings.
+Profiles: `demo`, `worst` (long, multilingual text and addresses), and `empty`. Omit `--compact` for the standard window. These flags never connect to a live account or change persisted settings.
 
 ## Motion checks
 

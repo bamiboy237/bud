@@ -721,7 +721,10 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
         )
 }
 
-fn follow_up(subject: &str, t: Theme) -> El {
+fn follow_up(s: &State, subject: &str, t: Theme) -> El {
+    if s.in_activity() {
+        return rune::el().key("activity-follow-up-space");
+    }
     let prompt = format!("About {subject}: ");
     inline("Ask Bud", t)
         .key("artifact-ask")
@@ -1208,7 +1211,7 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
             .radius(t.radius.sm)
             .fill(t.well),
     );
-    let tools = tools.child(follow_up(table.name(i), t));
+    let tools = tools.child(follow_up(s, table.name(i), t));
     let lead = table.image(i);
     let mut paths = [
         lead,
@@ -1330,7 +1333,7 @@ fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
                     .on_press(change(|g| g.slide += 1)),
             );
     }
-    out.child(tools.child(space()).child(follow_up(table.name(i), t)))
+    out.child(tools.child(space()).child(follow_up(s, table.name(i), t)))
 }
 
 pub fn view(s: &State, t: Theme) -> Option<El> {
@@ -1453,7 +1456,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         page = page
             .child(heading)
             .child(file.child(file_actions(s, path, t)))
-            .child(follow_up(title, t));
+            .child(follow_up(s, title, t));
     } else {
         let Some(table) = Table::parse(&spec.root) else {
             return Some(shell.child(stale()));
@@ -1509,7 +1512,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         .scroll(ScrollSpec::default())
         .child(page);
     let mut shell = shell.child(review_motion::reveal_without_exit(viewport, t));
-    if show_composer {
+    if show_composer && !s.in_activity() {
         shell = shell.child(col().w_full().max_w(660.0).child(chat::composer(s, t)));
     }
     Some(shell)
@@ -1581,14 +1584,6 @@ fn stitch_guide(s: &mut State, comparing: bool) {
         args: json!({}),
         result: Some(("ok".into(), String::new())),
     }];
-    s.docs.insert(
-        "sessions",
-        json!({"conversations": [
-            {"session_id":s.session, "title":"Everyday earrings"},
-            {"session_id":"northwind", "title":"Northwind handoff"},
-            {"session_id":"brief", "title":"Weekly project brief"}
-        ]}),
-    );
     for (path, bytes) in [
         (
             "fixtures/earrings-0.jpg",

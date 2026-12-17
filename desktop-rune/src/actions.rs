@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
     schema::{safe_rel_path, valid_id},
-    state::{Page, State, string},
+    state::{State, string},
 };
 
 const ORIGIN: (&str, &str) = ("desktop", "bud-rune");
@@ -330,7 +330,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
         }
         ComponentAction::AddToDraft { prompt } => {
             let clean = prompt.trim();
-            if clean.is_empty() {
+            if s.in_activity() || clean.is_empty() {
                 return;
             }
             s.draft = if s.draft.text.trim().is_empty() {
@@ -338,7 +338,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             } else {
                 TextEdit::new(format!("{}\n{clean}", s.draft.text))
             };
-            s.navigate(Page::Chat);
+            s.open_primary_chat();
             tx.focus("draft", true);
         }
         ComponentAction::PauseQueue => s.session_action("queue/pause", None),

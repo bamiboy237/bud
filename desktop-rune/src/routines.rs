@@ -661,12 +661,12 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
         let title = if run["execution_status"] == "awaiting_approval" {
             "Review approval"
         } else {
-            "Open chat"
+            "Run details"
         };
         actions = actions.child(
             inline(title, t)
                 .disabled(s.busy || s.sending)
-                .on_press(move |s: &mut State| s.open_chat(Some(session.clone()))),
+                .on_press(move |s: &mut State| s.open_activity(session.clone())),
         );
     }
     if report {

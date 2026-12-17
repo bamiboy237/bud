@@ -8,7 +8,7 @@ inside the data directory, so each command is independent and a restart loses no
     python -m bud.evals.sim start --data DIR [--port 8701]
     python -m bud.evals.sim day 2026-11-03T08:30:00 --data DIR
     python -m bud.evals.sim deliver --data DIR --sender a@x.example --subject S --body B
-    python -m bud.evals.sim say "What's on today?" --data DIR [--session new|primary|ID]
+    python -m bud.evals.sim say "What's on today?" --data DIR [--session primary|ID]
     python -m bud.evals.sim approve APPROVAL_ID --data DIR      (or: deny, answer ID TEXT)
     python -m bud.evals.sim mode auto|strict --data DIR
     python -m bud.evals.sim report --data DIR
@@ -136,14 +136,10 @@ def stop(data: Path) -> None:
     print("stopped")
 
 
-def _session(data: Path, client: httpx.Client, which: str) -> str:
+def _session(data: Path, which: str) -> str:
     state = _state(data)
     if which == "primary":
         return state["primary"]
-    if which == "new":
-        session = client.post("/sessions", json={}).json()["session_id"]
-        _save(data, {**state, "last": session})
-        return session
     if which == "last":
         return state.get("last", state["primary"])
     return which
@@ -203,7 +199,7 @@ def _turn_summary(data: Path, session: str, after: int) -> dict:
 
 def say(data: Path, text: str, which: str) -> None:
     with _client(data) as client:
-        session = _session(data, client, which)
+        session = _session(data, which)
         before = client.get(f"/sessions/{session}").json()["last_seq"]
         client.post(
             f"/sessions/{session}/messages", json={"text": text, "message_id": uuid4().hex}
