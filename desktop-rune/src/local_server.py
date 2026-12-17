@@ -1,15 +1,39 @@
+import fcntl
 import os
 import socket
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 
-with TemporaryDirectory(prefix="bud-rune-") as home:
-    os.environ.update(BUD_HOME=home, BROWSER_TOOLS="false", PYDANTIC_AI_NO_BANNER="1")
-    Path(home, "workspace").mkdir()
+
+def runtime_home(isolated):
+    if isolated:
+        return TemporaryDirectory(prefix="bud-rune-")
+    # Do not import or migrate the CLI/server's ~/.bud account.
+    user_home = Path.home()
+    if sys.platform == "darwin":
+        return nullcontext(user_home / "Library" / "Application Support" / "Bud" / "Rune")
+    return nullcontext(user_home / ".local" / "state" / "bud-rune")
+
+
+with runtime_home(os.environ.get("BUD_RUNE_DEV") == "1") as runtime:
+    home = Path(runtime)
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if home.is_symlink() or home.stat().st_uid != os.getuid():
+        raise RuntimeError("Local Bud requires a private runtime directory.")
+    home.chmod(0o700)
+    runtime_lock = (home / ".desktop.lock").open("a")
+    try:
+        fcntl.flock(runtime_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise RuntimeError("Local Bud is already running.") from None
+    os.environ.update(BUD_HOME=str(home), BROWSER_TOOLS="false", PYDANTIC_AI_NO_BANNER="1")
+    Path(home, "workspace").mkdir(exist_ok=True, mode=0o700)
 
     import uvicorn
+
     from bud.core.server import create_app
 
     with socket.socket() as listener:
@@ -25,7 +49,9 @@ with TemporaryDirectory(prefix="bud-rune-") as home:
                 if self.started:
                     print(f"BUD_PORT={port}", flush=True)
 
-        server = Server(uvicorn.Config(create_app(), log_level="warning", timeout_graceful_shutdown=3))
+        server = Server(
+            uvicorn.Config(create_app(), log_level="warning", timeout_graceful_shutdown=3)
+        )
 
         def shutdown_on_eof():
             sys.stdin.buffer.read()

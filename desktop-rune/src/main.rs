@@ -332,7 +332,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(12.0)
         .items_center()
         .child(page);
-    if let Some(error) = &s.error {
+    if let Some(error) = &s.error
+        && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
+    {
         panel = panel.child(
             row()
                 .key("error")
@@ -522,16 +524,18 @@ fn spec() -> AppSpec<State> {
             ("settings-shortcuts", settings::preview_shortcuts),
             ("settings-permissions", settings::preview_permissions),
             ("settings-memory", settings::preview_memory),
-            ("onboarding", |s| {
-                home::preview(s);
-                s.needs_onboarding = true;
-                s.docs.insert(
-                    "onboarding",
-                    serde_json::json!({"chatgpt":{"status":"disconnected"},"keys":{
-                        "openai":{"label":"OpenAI","group":"model"},
-                        "anthropic":{"label":"Anthropic","group":"model"}
-                    }}),
-                );
+            ("onboarding", |s| onboarding::preview(s, "welcome")),
+            ("onboarding-providers", |s| {
+                onboarding::preview(s, "providers")
+            }),
+            ("onboarding-key", |s| onboarding::preview(s, "key")),
+            ("onboarding-waiting", |s| onboarding::preview(s, "waiting")),
+            ("onboarding-connecting", |s| {
+                onboarding::preview(s, "connecting")
+            }),
+            ("onboarding-retry", |s| onboarding::preview(s, "retry")),
+            ("onboarding-accounts", |s| {
+                onboarding::preview(s, "accounts")
             }),
             ("settings-integrations", |s| {
                 settings::preview(s);
@@ -716,6 +720,40 @@ mod tests {
             let (fg, bg) = (foreground.luminance(), background.luminance());
             assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
         }
+    }
+
+    #[test]
+    fn onboarding_key_entry_can_go_back_and_does_not_expose_typed_text() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                onboarding::preview(&mut s, "welcome");
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.frame(0.0);
+        rt.click("Use an API key");
+        assert!(rt.find("choose-OPENAI_API_KEY").is_some());
+        rt.click("choose-OPENAI_API_KEY");
+        assert!(rt.find("OPENAI_API_KEY").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("private-fake-key".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.field("OPENAI_API_KEY"), "private-fake-key");
+        let tree = rt.accessibility_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("OpenAI API key"))
+        );
+        assert!(!format!("{tree:?}").contains("private-fake-key"));
+        rt.click("Back");
+        assert!(rt.find("choose-OPENAI_API_KEY").is_some());
+        assert!(rt.state.field("OPENAI_API_KEY").is_empty());
+        rt.click("Back");
+        assert!(rt.find("Continue with ChatGPT").is_some());
     }
 
     #[test]

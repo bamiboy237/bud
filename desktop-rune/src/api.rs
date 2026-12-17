@@ -112,7 +112,19 @@ impl Api {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        decode(request.send().await).await
+        let response = request.send().await;
+        if path == "onboarding/keys" {
+            match response.as_ref().map(Response::status) {
+                Ok(reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
+                    return Err("Bud couldn’t verify this key. Check it and try again.".into());
+                }
+                Ok(reqwest::StatusCode::SERVICE_UNAVAILABLE) => {
+                    return Err("Bud couldn’t check this key right now. Try again shortly.".into());
+                }
+                _ => {}
+            }
+        }
+        decode(response).await
     }
 
     pub async fn upload(&self, session: &str, id: &str, name: &str, bytes: Vec<u8>) -> Result<()> {
@@ -184,23 +196,30 @@ async fn local_server() -> Result<(String, String, Child)> {
         })
         .unwrap_or_else(|| "python3".into());
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let mut child = Command::new(python)
+    let mut command = Command::new(python);
+    command
         .arg("-c")
         .arg(include_str!("local_server.py"))
         .current_dir(env::temp_dir())
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .env(
+            "BUD_RUNE_DEV",
+            env::var_os("BUD_RUNE_DEV").unwrap_or_default(),
+        )
         .env("PYTHONPATH", root.join("src"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("OWNER_TOKEN", &token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(false)
-        .spawn()
-        .map_err(|_| {
-            "Could not start local Bud. Set BUD_PYTHON to Bud’s Python environment.".to_owned()
-        })?;
+        .kill_on_drop(false);
+    if let Some(home) = env::var_os("HOME").filter(|home| !home.is_empty()) {
+        command.env("HOME", home);
+    }
+    let mut child = command.spawn().map_err(|_| {
+        "Could not start local Bud. Set BUD_PYTHON to Bud’s Python environment.".to_owned()
+    })?;
     let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
     let port = tokio::time::timeout(Duration::from_secs(45), async {
         while let Some(line) = lines.next_line().await.ok().flatten() {

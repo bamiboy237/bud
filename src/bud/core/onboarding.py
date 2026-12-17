@@ -7,7 +7,7 @@ import os
 import re
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -15,9 +15,12 @@ from uuid import uuid4
 
 from dotenv import dotenv_values
 from pydantic import SecretStr
-from pydantic_ai.providers.openai_chatgpt import OpenAIChatGPTOAuthFlow
+from pydantic_ai.providers.openai_chatgpt import (
+    OpenAIChatGPTCredentials,
+    OpenAIChatGPTOAuthFlow,
+)
 
-from bud.config import Settings, get_settings
+from bud.config import MOVE_FENCE, Settings, get_settings
 from bud.gateway import Gateway
 from bud.gateway.chatgpt import (
     LOGIN_TIMEOUT_SECONDS,
@@ -227,6 +230,7 @@ class ChatGPTLoginManager:
         *,
         on_before_auth: Callable[[], None] | None = None,
         on_complete: Callable[[], None] | None = None,
+        activation_lock: AbstractContextManager[object] | None = None,
         flow_factory: Callable[..., Any] | None = None,
         wait_listener: Callable[[asyncio.Task[Any]], Awaitable[None]] | None = None,
         refresh_fn: Callable[[ChatGPTStore], Awaitable[list[dict[str, str]]]] | None = None,
@@ -234,45 +238,31 @@ class ChatGPTLoginManager:
         self.data_dir = data_dir
         self._on_before_auth = on_before_auth
         self._on_complete = on_complete
+        self._activation_lock = activation_lock or nullcontext()
         self._flow_factory = flow_factory
         self._wait_listener = wait_listener
         self._refresh_fn = refresh_fn
 
-        self._status: Literal["idle", "waiting", "connected", "error"] = "idle"
+        self._status: Literal["idle", "waiting", "connecting", "connected", "error"] = "idle"
         self._url: str | None = None
         self._error: str | None = None
-        self._auth_task: asyncio.Task[Any] | None = None
+        self._auth_task: asyncio.Task[None] | None = None
         self._callback_task: asyncio.Task[Any] | None = None
-        self._store: ChatGPTStore | None = None
-        self._flow: Any | None = None
+        self._actions = asyncio.Lock()
+
+    def _pending_store(self) -> ChatGPTStore:
+        # Keep a completed OAuth exchange separate until its catalog can be activated.
+        # A failed catalog request or a relaunch must not destroy the previous account.
+        return ChatGPTStore(self.data_dir / "chatgpt-pending")
 
     def snapshot(self) -> dict[str, Any]:
         """Return current ChatGPT sign-in state without exposing tokens."""
         store = ChatGPTStore(self.data_dir)
-        connected = store.connected
-        state: dict[str, Any] = {}
-        if connected:
-            try:
-                state = store.state()
-            except ChatGPTError:
-                connected = False
-                state = {}
-
-        waiting = self._auth_task is not None and not self._auth_task.done()
-        if waiting:
-            status = "waiting"
-            url = self._url
-            error = None
-        elif self._status == "error":
-            status = "error"
-            url = None
-            error = self._error
-        else:
-            status = "connected" if connected else "idle"
-            url = None
-            error = None
-
-        raw_models = state.get("models") if connected else []
+        try:
+            state = store.state() if store.connected else {}
+        except ChatGPTError:
+            state = {}
+        raw_models = state.get("models")
         models = (
             [
                 entry["slug"]
@@ -282,181 +272,210 @@ class ChatGPTLoginManager:
             if isinstance(raw_models, list)
             else []
         )
-        selected = state.get("selected_model") if connected else None
-        selected_model = selected if isinstance(selected, str) and selected else None
+        connected = bool(models) and store.connected
+        pending = self._pending_store().connected
+        status = self._status
+        error = self._error
+        if status == "idle":
+            if pending:
+                status = "error"
+                error = "Finish connecting ChatGPT."
+            elif connected:
+                status = "connected"
+        selected = state.get("selected_model")
         return {
-            "connected": connected,
+            "connected": connected and status != "connecting",
             "status": status,
-            "url": url,
-            "error": error,
-            "selected_model": selected_model,
-            "models": models,
+            "url": self._url if status == "waiting" else None,
+            "error": error if status == "error" else None,
+            "retry_available": pending and status == "error",
+            "selected_model": selected if connected and isinstance(selected, str) else None,
+            "models": models if connected else [],
         }
 
     async def start(self) -> dict[str, Any]:
-        """Start ChatGPT OAuth listener and return snapshot containing the HTTPS sign-in URL."""
-        if self._auth_task is not None and not self._auth_task.done() and self._url:
+        """Start the browser listener without replacing the active account."""
+        async with self._actions:
+            if self._auth_task is not None and not self._auth_task.done():
+                return self.snapshot()
+            callback: asyncio.Task[Any] | None = None
+            try:
+                if (self.data_dir / MOVE_FENCE).exists():
+                    raise OnboardingError("This Bud runtime is stopped for a move.")
+                self._clear_pending()
+                store = ChatGPTStore(self.data_dir)
+                state = store.state()
+                host_id = state.get("host_id") or uuid4().urn
+                factory = self._flow_factory or OpenAIChatGPTOAuthFlow
+                flow = factory(app_name="bud", host_id=host_id, client_id=state.get("client_id"))
+                callback = asyncio.create_task(flow.exchange_code_from_callback())
+                wait_fn = self._wait_listener or _wait_for_listener
+                await wait_fn(callback)
+                url = flow.authorization_url(extra_params={"prompt": "consent"})
+                if not isinstance(url, str) or not url.startswith("https://"):
+                    raise OnboardingError("Invalid sign-in URL.")
+            except asyncio.CancelledError:
+                await self._cancel_task(callback)
+                raise
+            except Exception:
+                await self._cancel_task(callback)
+                self._status = "error"
+                self._url = None
+                self._error = "Couldn’t open ChatGPT sign-in. Try again."
+                return self.snapshot()
+
+            self._url = url
+            self._error = None
+            self._status = "waiting"
+            self._callback_task = callback
+            self._auth_task = asyncio.create_task(self._exchange(host_id, callback))
             return self.snapshot()
 
-        await self.cancel()
-        if self._on_before_auth is not None:
-            self._on_before_auth()
+    @staticmethod
+    async def _cancel_task(task: asyncio.Task[Any] | None) -> None:
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
-        store = ChatGPTStore(self.data_dir)
-        store.acquire()
-        flow: Any | None = None
-        callback_task: asyncio.Task[Any] | None = None
-        state = store.state()
-        try:
-            state.setdefault("host_id", uuid4().urn)
-            store.save_state(state)
-            previous = await store.load() if store.connected else None
-            factory = self._flow_factory or OpenAIChatGPTOAuthFlow
-            flow = factory(
-                app_name="bud",
-                host_id=state["host_id"],
-                client_id=previous.client_id if previous else state.get("client_id"),
-                id_token_hint=previous.id_token if previous else None,
-            )
-            callback_task = asyncio.create_task(flow.exchange_code_from_callback())
-            wait_fn = self._wait_listener or _wait_for_listener
-            await wait_fn(callback_task)
-            url = flow.authorization_url(extra_params={"prompt": "consent"})
-            if not isinstance(url, str) or not url.startswith("https://"):
-                raise OnboardingError("ChatGPT sign-in returned an invalid authorization URL.")
-        except Exception as exc:
-            if callback_task is not None and not callback_task.done():
-                callback_task.cancel()
-                await asyncio.gather(callback_task, return_exceptions=True)
-            if flow is not None and getattr(flow, "client_id", None) is not None:
-                with suppress(Exception):
-                    state["client_id"] = flow.client_id
-                    store.save_state(state)
-            store.close()
-            self._status = "error"
-            self._url = None
-            self._error = str(exc) if isinstance(exc, (ChatGPTError, OnboardingError)) else str(exc)
-            raise
-
-        self._store = store
-        self._flow = flow
-        self._callback_task = callback_task
-        self._url = url
-        self._error = None
-        self._status = "waiting"
-        self._auth_task = asyncio.create_task(self._finish_login(store, flow, callback_task))
-        return self.snapshot()
-
-    async def _finish_login(
-        self,
-        store: ChatGPTStore,
-        flow: Any,
-        callback_task: asyncio.Task[Any],
-    ) -> None:
-        state = store.state()
-        succeeded = False
+    async def _exchange(self, host_id: str, callback: asyncio.Task[Any]) -> None:
+        pending = self._pending_store()
         try:
             async with asyncio.timeout(LOGIN_TIMEOUT_SECONDS):
-                credentials = await callback_task
-            await store.save(credentials)
-            state["client_id"] = credentials.client_id
-            state.pop("models", None)
-            state.pop("selected_model", None)
-            store.save_state(state)
+                credentials = await callback
             if not getattr(credentials, "plan_usage_granted", True):
-                raise ChatGPTError(
-                    "Signed in, but ChatGPT plan usage was not granted. "
-                    "Sign in again and approve plan usage."
-                )
-            succeeded = True
+                self._status = "error"
+                self._error = "Sign in again and allow ChatGPT plan usage in your browser."
+                return
+            pending.save_state({"host_id": host_id, "client_id": credentials.client_id})
+            await pending.save(credentials)
+            pending.close()
+            await self._activate_pending()
         except TimeoutError:
             self._status = "error"
-            self._error = "ChatGPT sign-in timed out. Try signing in again."
-            self._url = None
-        except asyncio.CancelledError:
-            self._status = "connected" if store.connected else "idle"
-            self._url = None
-            raise
-        except Exception as exc:
+            self._error = "ChatGPT sign-in timed out. Try again."
+        except Exception:
             self._status = "error"
-            self._error = (
-                str(exc)
-                if isinstance(exc, (ChatGPTError, OnboardingError))
-                else "ChatGPT sign-in failed. Try again."
-            )
-            self._url = None
+            self._error = "ChatGPT sign-in didn’t finish. Try again."
         finally:
-            if not callback_task.done():
-                callback_task.cancel()
-                await asyncio.gather(callback_task, return_exceptions=True)
-            if getattr(flow, "client_id", None) is not None:
-                with suppress(Exception):
-                    state = store.state()
-                    state["client_id"] = flow.client_id
-                    store.save_state(state)
-            store.close()
-            self._callback_task = None
-            self._store = None
-            self._flow = None
-            if self._auth_task is asyncio.current_task():
-                self._auth_task = None
+            pending.close()
+            self._url = None
+            await self._cancel_task(callback)
 
-        if not succeeded:
-            return
-
+    async def _activate_pending(self) -> None:
+        self._status = "connecting"
+        self._error = None
+        self._url = None
+        pending = self._pending_store()
         try:
+            if (self.data_dir / MOVE_FENCE).exists():
+                raise OnboardingError("This Bud runtime is stopped for a move.")
             refresh_fn = self._refresh_fn or refresh_models
-            await refresh_fn(store)
-            if self._on_complete is not None:
-                self._on_complete()
-            self._status = "connected"
-            self._url = None
-            self._error = None
-        except Exception as exc:
+            async with asyncio.timeout(25):
+                await refresh_fn(pending)
+            state = pending.state()
+            if not state.get("models"):
+                raise OnboardingError("ChatGPT returned no models.")
+            credentials = await pending.load()
+            pending.close()
+            with self._activation_lock:
+                await self._promote(state, credentials)
+        except Exception:
             self._status = "error"
-            self._error = (
-                str(exc)
-                if isinstance(exc, (ChatGPTError, OnboardingError))
-                else "Signed in, but loading ChatGPT models failed."
-            )
-            self._url = None
+            self._error = "Couldn’t load ChatGPT models. Try connecting again."
+        else:
+            # The active account is already usable. Failure to clean stale staging
+            # must neither hide that success nor advance to a different account.
+            with suppress(ChatGPTError, OSError):
+                self._clear_pending()
+            self._status = "connected"
+        finally:
+            pending.close()
 
-    async def cancel(self) -> dict[str, Any]:
-        """Cancel any in-flight ChatGPT login attempt cleanly."""
-        task = self._auth_task
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+    async def _promote(
+        self, state: dict[str, Any], credentials: OpenAIChatGPTCredentials | None
+    ) -> None:
+        if self._on_before_auth is not None:
+            self._on_before_auth()
+        store = ChatGPTStore(self.data_dir)
+        store.acquire()
+        try:
+            previous_state = store.state()
+            if store.path.is_symlink():
+                raise OnboardingError("ChatGPT credentials must not be a symbolic link.")
+            previous = store.path.read_bytes() if store.connected else None
+            try:
+                store.save_state(state)
+                if credentials is None:
+                    store.path.unlink(missing_ok=True)
+                else:
+                    await store.save(credentials)
+                store.close()
+                if self._on_complete is not None:
+                    self._on_complete()
+            except Exception:
+                if self._on_before_auth is not None:
+                    self._on_before_auth()
+                store.save_state(previous_state)
+                if previous is None:
+                    store.path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_bytes(store.path, previous)
+                store.close()
+                if self._on_complete is not None:
+                    with suppress(Exception):
+                        self._on_complete()
+                raise
+        finally:
+            store.close()
+
+    async def retry(self) -> dict[str, Any]:
+        """Retry catalog activation without another browser sign-in."""
+        async with self._actions:
+            if self._auth_task is not None and not self._auth_task.done():
+                return self.snapshot()
+            if self._pending_store().connected:
+                self._status = "connecting"
+                self._auth_task = asyncio.create_task(self._activate_pending())
+            return self.snapshot()
+
+    def _clear_pending(self) -> None:
+        pending = self._pending_store()
+        if pending.connected:
+            pending.logout()
+
+    async def _cancel(self, *, discard: bool) -> dict[str, Any]:
+        await self._cancel_task(self._auth_task)
         self._auth_task = None
-        if self._callback_task is not None and not self._callback_task.done():
-            self._callback_task.cancel()
-            await asyncio.gather(self._callback_task, return_exceptions=True)
+        await self._cancel_task(self._callback_task)
         self._callback_task = None
-        if self._store is not None:
-            self._store.close()
-            self._store = None
-        self._flow = None
+        if discard:
+            self._clear_pending()
         self._url = None
         self._error = None
-        self._status = "connected" if ChatGPTStore(self.data_dir).connected else "idle"
+        self._status = "idle"
         return self.snapshot()
+
+    async def cancel(self) -> dict[str, Any]:
+        """Cancel setup without changing the active account."""
+        async with self._actions:
+            return await self._cancel(discard=True)
 
     async def logout(self) -> dict[str, Any]:
         """Disconnect the local ChatGPT session and refresh the live gateway."""
-        await self.cancel()
-        if self._on_before_auth is not None:
-            self._on_before_auth()
-        ChatGPTStore(self.data_dir).logout()
-        if self._on_complete is not None:
-            self._on_complete()
-        self._status = "idle"
-        self._url = None
-        self._error = None
-        return self.snapshot()
+        async with self._actions:
+            await self._cancel(discard=True)
+            with self._activation_lock:
+                state = ChatGPTStore(self.data_dir).state()
+                state.pop("models", None)
+                state.pop("selected_model", None)
+                await self._promote(state, None)
+            return self.snapshot()
 
     async def shutdown(self) -> None:
-        """Stop any pending browser login when the server shuts down."""
-        await self.cancel()
+        """Stop login callbacks without losing an exchange waiting for activation."""
+        async with self._actions:
+            await self._cancel(discard=False)
 
 
 def onboarding_snapshot(
