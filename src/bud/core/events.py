@@ -36,6 +36,7 @@ EventType = Literal[
     "memory.learned",
     "capability.status",
     "approval.requested",
+    "approval.resolved",
     "approval.granted",
     "approval.denied",
     "approval.parked",

@@ -150,7 +150,11 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .gap(4.0)
             .items_center()
             .fill(t.rail)
-            .child(if compact { rune::el() } else { toggle })
+            .child(if compact {
+                rune::el().key("compact-sidebar-toggle-space")
+            } else {
+                toggle
+            })
             .child(
                 icon_button("New chat", ICON_COMPOSE, t, false)
                     .press_on_return()
@@ -172,9 +176,9 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .child(if show_browser {
                 nav("Browser", BROWSER, Page::Browser)
             } else {
-                rune::el()
+                rune::el().key("compact-browser-route-space")
             })
-            .child(space());
+            .child(space().key("sidebar-spacer"));
         return review_motion::surface(rail.child(nav("Settings", SETTINGS, Page::Settings)), t);
     }
 
@@ -253,10 +257,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .child(label("Recents", MICRO, t.muted).px(10.0).pb(2.0));
         for conv in recents.iter() {
             let sid = string(conv, "session_id").to_owned();
-            let title = {
-                let raw = string(conv, "title").trim();
-                if raw.is_empty() { "Untitled chat" } else { raw }
-            };
+            let title = state::recent_title(string(conv, "title"));
             let active = s.page == Page::Chat && s.session == sid;
             recent_col = recent_col.child(
                 action(title, t)
@@ -306,6 +307,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             .fill(t.rail)
             .child(
                 col()
+                    .key("sidebar-scroll")
                     .grow(1.0)
                     .min_h(0.0)
                     .w_full()
@@ -314,6 +316,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             )
             .child(
                 col()
+                    .key("sidebar-footer")
                     .w_full()
                     .gap(2.0)
                     .border_sides(
@@ -401,6 +404,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .items_center()
         .child(page);
     panel = review_motion::surface(panel, t);
+    if let Some((_, accepted)) = &s.approval_in_flight {
+        panel = panel.child(
+            row()
+                .key("approval-status")
+                .w_full()
+                .px(18.0)
+                .py(6.0)
+                .child(label(
+                    if *accepted {
+                        "Approval received. Waiting for the result…"
+                    } else {
+                        "Submitting approval…"
+                    },
+                    META,
+                    t.secondary,
+                )),
+        );
+    }
     if let Some(error) = &s.error
         && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
     {
@@ -1240,6 +1261,21 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn real_task_titles_do_not_leak_internal_prompt_lines_into_recents() {
+        assert_eq!(
+            state::recent_title(
+                "<surface>desktop</surface>\nGoal: Save report.md\nInputs:\nprivate prompt"
+            ),
+            "Save report.md"
+        );
+        assert_eq!(state::recent_title("  \n  "), "Untitled chat");
+        assert_eq!(
+            state::recent_title("Draft release notes\nSecond line"),
+            "Draft release notes"
+        );
+    }
+
     #[test]
     fn shell_keeps_navigation_reachable_under_large_recents_resize_and_key_repeat() {
         let mut rt = app()

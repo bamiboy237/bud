@@ -11,10 +11,9 @@ use crate::{
     },
 };
 
-const TABS: [(Tab, &str); 5] = [
+const TABS: [(Tab, &str); 4] = [
     (Tab::General, "General"),
     (Tab::Appearance, "Appearance"),
-    (Tab::Shortcuts, "Shortcuts"),
     (Tab::Permissions, "Permissions"),
     (Tab::Memory, "Memory"),
 ];
@@ -22,6 +21,7 @@ const TABS: [(Tab, &str); 5] = [
 pub fn view(s: &State, t: Theme) -> El {
     let selected = match s.tab {
         Tab::Integrations | Tab::Computers => Tab::Permissions,
+        Tab::Shortcuts => Tab::General,
         tab => tab,
     };
     let tabs = row()
@@ -63,24 +63,36 @@ pub fn view(s: &State, t: Theme) -> El {
     let pane = match s.tab {
         Tab::General => general(s, t).key("general-tab"),
         Tab::Appearance => appearance(s, t).key("appearance-tab"),
-        Tab::Shortcuts => shortcuts(t).key("shortcuts-tab"),
-        Tab::Permissions => permissions(s, t).key("permissions-tab"),
-        Tab::Integrations => {
-            subsection("Connected apps", integrations(s, t), t).key("integrations-tab")
+        Tab::Shortcuts => {
+            subsection("Keyboard shortcuts", Tab::General, shortcuts(t), t).key("shortcuts-tab")
         }
+        Tab::Permissions => permissions(s, t).key("permissions-tab"),
+        Tab::Integrations => subsection("Connected apps", Tab::Permissions, integrations(s, t), t)
+            .key("integrations-tab"),
         Tab::Memory => memory(s, t).key("memory-tab"),
-        Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
+        Tab::Computers => {
+            subsection("Computers", Tab::Permissions, computers(s, t), t).key("computers-tab")
+        }
     };
-    crate::scroll(
-        content(720.0)
-            .pt(25.0)
-            .pb(16.0)
-            .gap(8.0)
-            .child(label("Settings", crate::theme::HERO, t.ink))
-            .child(col().items_start().w_full().child(tabs))
-            .child(hairline(t))
-            .child(review_motion::reveal_without_exit(pane, t)),
-    )
+    col()
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .items_center()
+        .child(
+            content(720.0)
+                .shrink_by(0.0)
+                .pt(16.0)
+                .gap(8.0)
+                .items_start()
+                .child(tabs)
+                .child(hairline(t)),
+        )
+        .child(crate::scroll(
+            content(720.0)
+                .pt(10.0)
+                .child(review_motion::reveal_without_exit(pane, t)),
+        ))
 }
 
 fn resource_name(resource: &str) -> &str {
@@ -165,7 +177,12 @@ fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
         .child(group(rows, t))
 }
 
-fn subsection(title: &str, body: El, t: Theme) -> El {
+fn subsection(title: &str, parent: Tab, body: El, t: Theme) -> El {
+    let back = if parent == Tab::General {
+        "Back to General"
+    } else {
+        "Back to Permissions"
+    };
     col()
         .w_full()
         .gap(8.0)
@@ -175,23 +192,19 @@ fn subsection(title: &str, body: El, t: Theme) -> El {
                 .items_center()
                 .gap(4.0)
                 .child(
-                    ghost_icon(
-                        "settings-subsection-back",
-                        "Back to Permissions",
-                        ICON_BACK,
-                        t,
-                    )
-                    .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        let focus = if s.tab == Tab::Integrations {
-                            "permissions-integrations"
-                        } else {
-                            "permissions-computers"
-                        };
-                        s.select_tab(Tab::Permissions);
-                        tx.focus(focus, true);
-                        tx.animated();
-                    }),
+                    ghost_icon("settings-subsection-back", back, ICON_BACK, t)
+                        .press_on_return()
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            let (destination, focus) = match s.tab {
+                                Tab::Shortcuts => (Tab::General, "settings-shortcuts"),
+                                Tab::Integrations => (Tab::Permissions, "permissions-integrations"),
+                                Tab::Computers => (Tab::Permissions, "permissions-computers"),
+                                _ => return,
+                            };
+                            s.select_tab(destination);
+                            tx.focus(focus, true);
+                            tx.animated();
+                        }),
                 )
                 .child(heading(title, t).wrap_anywhere()),
         )
@@ -276,6 +289,27 @@ fn general(s: &State, t: Theme) -> El {
                     t,
                 ),
             ],
+            t,
+        ))
+        .child(section(
+            "Help",
+            [pair(
+                "Keyboard shortcuts",
+                "",
+                ghost_icon(
+                    "settings-shortcuts",
+                    "View keyboard shortcuts",
+                    crate::theme::ICON_FORWARD,
+                    t,
+                )
+                .press_on_return()
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    s.select_tab(Tab::Shortcuts);
+                    tx.focus("settings-subsection-back", true);
+                    tx.animated();
+                }),
+                t,
+            )],
             t,
         ))
 }
@@ -732,12 +766,25 @@ mod tests {
             ("Appearance", "System"),
             ("Permissions", "revoke-calendar.read"),
             ("Memory", "memory-empty"),
-            ("Shortcuts", "shortcut-Command palette"),
             ("General", "manage-accounts"),
         ] {
             rt.click(tab);
             assert!(rt.find(key).is_some(), "{key} missing in {tab}");
         }
+        rt.click("settings-shortcuts");
+        assert!(rt.find("shortcut-Command palette").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.016);
+        assert!(matches!(rt.state.tab, Tab::General));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|part| part.key.as_deref() == Some("settings-shortcuts") && part.focused)
+        );
+
         rt.click("Permissions");
         rt.click("permissions-integrations");
         assert!(rt.find("connect-calendar").is_some());

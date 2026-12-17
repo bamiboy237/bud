@@ -40,15 +40,6 @@ class AccountBinding:
         return sha256(value.encode()).hexdigest()[:32]
 
 
-@dataclass(frozen=True)
-class Attempt:
-    """One sign-in: the binding it started under, and a token only it holds, so a second
-    sign-in for the same app cannot be mistaken for this one."""
-
-    binding: AccountBinding
-    token: str
-
-
 class BindingStore:
     """Serialize intent, verified acceptance and retirement in real SQLite transactions."""
 
@@ -174,51 +165,32 @@ class BindingStore:
                 "SELECT scope FROM session_scopes WHERE generation = ?", (binding.generation,)
             ).fetchone()[0]
 
-    def begin_connect(self, toolkit: str, *, replace_active: bool = True) -> Attempt:
-        if not valid_toolkit(toolkit):
-            raise ConnectionError("Unsupported toolkit name.")
+    def save_hosted_link(
+        self,
+        expected: tuple[AccountBinding, dict[str, str | None], dict[str, str]],
+        toolkit: str,
+        account_id: str,
+        *,
+        replace_active: bool,
+    ) -> None:
+        """Fence any active account only after Composio has issued a usable sign-in link."""
+        if not valid_toolkit(toolkit) or not account_id.strip():
+            raise ConnectionError("Composio did not return a connection reference.")
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            current, _ = self._read(db)
-            # Fence even an explicit reconnect to exactly the same remote ID. An app that was
-            # only pending was never active, so no approval or tool can point at it: a fresh
-            # link replaces the unfinished one without a fence, as Cancel does.
+            current, pending = self._read(db)
+            if (current, pending, self._inactive(db)) != expected:
+                raise ConnectionError("Connections changed during sign-in. Try again.")
             if toolkit in current.accounts:
                 if not replace_active:
                     raise ConnectionError("This app is already connected.")
                 db.execute("UPDATE binding_state SET generation = generation + 1 WHERE id = 1")
             db.execute("DELETE FROM accounts WHERE toolkit = ?", (toolkit,))
             db.execute("DELETE FROM inactive_accounts WHERE toolkit = ?", (toolkit,))
-            token = uuid4().hex
             db.execute(
                 "INSERT OR REPLACE INTO pending_accounts (toolkit, account_id, attempt) "
-                "VALUES (?, NULL, ?)",
-                (toolkit, token),
-            )
-            return Attempt(self._read(db)[0], token)
-
-    def save_pending(self, attempt: Attempt, toolkit: str, account_id: str) -> None:
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            current, pending = self._read(db)
-            row = db.execute(
-                "SELECT attempt FROM pending_accounts WHERE toolkit = ?", (toolkit,)
-            ).fetchone()
-            if (
-                current != attempt.binding
-                or toolkit not in pending
-                or pending[toolkit] is not None
-                or row is None
-                or row[0] != attempt.token
-            ):
-                raise ConnectionError(
-                    "Connection changed during sign-in. Check /connections before trying again."
-                )
-            if not account_id:
-                raise ConnectionError("Composio did not return a connection reference.")
-            db.execute(
-                "UPDATE pending_accounts SET account_id = ? WHERE toolkit = ?",
-                (account_id, toolkit),
+                "VALUES (?, ?, ?)",
+                (toolkit, account_id, uuid4().hex),
             )
 
     def cancel_connect(self, toolkit: str) -> bool:

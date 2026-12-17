@@ -388,6 +388,42 @@ def test_revised_workspace_approval_survives_process_restart(tmp_path):
         assert_claim(server, revised)
 
 
+def test_desktop_job_decision_refreshes_feed_even_while_tool_is_running(tmp_path):
+    strict_from_boot(tmp_path)
+    with running(tmp_path, "after_claim") as server:
+        feed, approval = start_report(server)
+        before = server.snapshot(feed)
+        approval_id = approval["approval_id"]
+        origin = {"channel": "desktop", "client_id": "bud-rune"}
+        scope = server.request("GET", "/runtime")["scope"]
+        assert server.request(
+            "POST",
+            f"/sessions/{feed}/approvals/{approval_id}",
+            headers={"X-Bud-Scope": scope},
+            json={"approved": True, "remember": False, "origin": origin},
+        ) == {"applied": True}
+        marker = server.data / "checkpoint"
+        server.wait(
+            lambda: marker.exists() and marker.read_text() == "after_claim",
+            "approved tool is still in flight",
+        )
+        log = EventLog(server.data / "bud.db")
+        refresh = next(
+            (
+                event
+                for event in log.read(feed, after=before["last_seq"])
+                if event.type == "approval.resolved"
+            ),
+            None,
+        )
+        assert refresh is not None, "The feed was not notified until the tool finished."
+        assert refresh.data == {"approval_id": approval_id, "approved": True}
+        assert server.events("approval.granted")[0]["origin"] == origin
+        assert server.events("task.completed") == []
+        assert not (server.data / "workspace" / FILENAME).exists()
+        server.kill()
+
+
 @pytest.mark.parametrize("checkpoint", ["after_claim"])
 def test_crash_at_workspace_dispatch_boundary(tmp_path, checkpoint):
     strict_from_boot(tmp_path)

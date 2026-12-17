@@ -17,13 +17,24 @@ _PROBES: dict[str, tuple[str, str]] = {
     "DEEPSEEK_API_KEY": ("https://api.deepseek.com/models", _BEARER),
     "MISTRAL_API_KEY": ("https://api.mistral.ai/v1/models", _BEARER),
     "MUSE_API_KEY": ("https://api.meta.ai/v1/models", _BEARER),
-    "COMPOSIO_API_KEY": ("https://backend.composio.dev/api/v3/toolkits?limit=1", "x-api-key"),
+    "COMPOSIO_API_KEY": (
+        "https://backend.composio.dev/api/v3.1/connected_accounts?limit=1",
+        "x-api-key",
+    ),
 }
 _LABELS = {spec.env_name: spec.label for spec in MANAGED_KEYS}
 
 
 class KeyCheckUnavailable(OnboardingError):
     """The provider did not give Bud a definitive answer. Retrying may work."""
+
+
+class ComposioKeyError(OnboardingError):
+    """Project-key validation failed at an explicit provider boundary."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 async def validate_key_updates(updates: Mapping[str, str | None]) -> dict[str, str | None]:
@@ -40,6 +51,8 @@ async def validate_key_updates(updates: Mapping[str, str | None]) -> dict[str, s
         value = value.strip()
         if not value or len(value) > 1024 or any(not 33 <= ord(char) <= 126 for char in value):
             raise OnboardingError("Enter a valid API key.")
+        if key == "COMPOSIO_API_KEY" and value.startswith("uak_"):
+            raise ComposioKeyError("composio_project_key", "Use a Composio project API key.")
         cleaned[key] = value
 
     # Exa has no documented free, credential-only check. Save it without claiming verification.
@@ -73,6 +86,16 @@ async def _check_key(client: httpx.AsyncClient, key: str, value: str) -> None:
                 headers={header: f"Bearer {value}" if header == _BEARER else value},
             ) as response,
         ):
+            if key == "COMPOSIO_API_KEY":
+                if response.status_code == 401:
+                    raise ComposioKeyError(
+                        "composio_project_key", "Use a Composio project API key."
+                    )
+                if response.status_code == 403:
+                    raise ComposioKeyError(
+                        "composio_accounts_read",
+                        "Allow Connected Accounts read access in Composio.",
+                    )
             if response.status_code in {401, 403}:
                 raise OnboardingError(
                     f"{label} couldn’t verify this key. Check the key and its permissions."

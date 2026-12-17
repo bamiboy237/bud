@@ -162,6 +162,177 @@ fn offline_flow() {
     }
 }
 
+#[test]
+#[ignore = "requires a fresh isolated backend held at the actual workspace commit boundary"]
+fn offline_approval_feedback() {
+    let url = std::env::var("BUD_URL").unwrap();
+    let port: u16 = url
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(port != 0 && port != 8420);
+    assert!(
+        std::env::var("BUD_TOKEN")
+            .unwrap()
+            .starts_with("offline-process-test-owner-")
+    );
+    let root = std::env::var("BUD_OFFLINE_ROOT").unwrap();
+    let root = Path::new(&root);
+    assert!(root.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    assert_eq!(
+        Path::new(&std::env::var("BUD_UI_STATE_PATH").unwrap()),
+        root.join("state.json")
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let client = app().on_key_capture(shortcut);
+    let handle = client.handle();
+    let ready = handle.clone();
+    let mut rt = client
+        .init(move || State::with_handle(handle))
+        .on_ready(move |_| ready.update(|s, _| s.connect()))
+        .headless_runtime_with_on_ready((1120.0, 780.0), Env::default());
+    wait(&mut rt, "hold fixture home", |s| !s.session.is_empty());
+    let primary = rt.state.session.clone();
+    rt.click("New chat");
+    wait(&mut rt, "hold fixture chat", |s| s.session != primary);
+    send(&mut rt, "Save report.md with the draft text.");
+    wait(&mut rt, "held approval", |s| {
+        !s.snapshot.pending_approvals.is_empty()
+    });
+    let id = string(&rt.state.snapshot.pending_approvals[0], "approval_id").to_owned();
+    let review_session = rt.state.session.clone();
+    let original_seed =
+        std::env::var("BUD_REPLAY_SEED").map_or(17, |value| value.parse::<u64>().unwrap());
+    let mut seed = original_seed;
+    for step in 0..12 {
+        // Stable, dependency-free LCG. Print each action so a CI failure gives a replay seed.
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let event = (seed >> 32) % 4;
+        eprintln!("Bud replay {original_seed} step {step}: {event}");
+        match event {
+            0 => {
+                rt.set_viewport((720.0, 510.0), 1.0);
+                rt.frame(0.0);
+                rt.set_viewport((1120.0, 780.0), 1.0);
+            }
+            1 => {
+                rt.click("Settings");
+                rt.click("Permissions");
+                rt.click("permissions-computers");
+                assert!(rt.find("settings-subsection-back").is_some());
+                rt.click("settings-subsection-back");
+            }
+            2 => {
+                let commands = KeyEvent {
+                    key: Key::Command('k'),
+                    mods: rune::Mods {
+                        cmd: true,
+                        ..Default::default()
+                    },
+                };
+                rt.key(commands.clone());
+                rt.repeat_key(commands);
+                rt.frame(0.0);
+                assert!(rt.find("command-palette").is_some());
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                });
+            }
+            _ => {
+                // Opening the other real session closes the approval stream; returning attaches
+                // a new stream and fetches a fresh authoritative snapshot.
+                let from = primary.clone();
+                rt.update(move |s, _| s.open_chat(Some(from)));
+                wait(&mut rt, "replay alternate session", |s| {
+                    s.session == primary
+                });
+                let target = review_session.clone();
+                rt.update(move |s, _| s.open_chat(Some(target)));
+                wait(&mut rt, "replay reattach approval", |s| {
+                    s.session == review_session
+                });
+            }
+        }
+        rt.frame(0.0);
+        assert!(
+            rt.state
+                .snapshot
+                .pending_approvals
+                .iter()
+                .any(|item| item["approval_id"] == id)
+        );
+        assert!(!root.join("data/workspace/report.md").exists());
+    }
+    let key = format!("approval-ok-{id}");
+    rt.click("Home");
+    wait(&mut rt, "approve from Home", |s| s.page == Page::Home);
+    let ([x, y, w, h], _) = rt.presented(&key).unwrap();
+    let click_twice = |runtime: &mut Runtime<State>| {
+        for _ in 0..2 {
+            runtime.pointer_down(x + w / 2.0, y + h / 2.0);
+            runtime.pointer_up(x + w / 2.0, y + h / 2.0);
+        }
+        runtime.frame(0.0);
+        assert!(
+            runtime.find("approval-status").is_some()
+                || runtime.state.snapshot.pending_approvals.is_empty()
+        );
+    };
+    if let Ok(path) = std::env::var("BUD_REPLAY_CAPTURE") {
+        use std::io::Write;
+        let mut file = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)
+                .unwrap(),
+        );
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+        for frame in 0..64 {
+            if frame == 16 {
+                click_twice(&mut rt);
+            }
+            rt.frame(1.0 / 24.0);
+            file.write_all(&paint_cpu_frame(&mut rt, (1120, 780)).unwrap())
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        click_twice(&mut rt);
+    }
+    wait(
+        &mut rt,
+        "accepted approval leaves UI while action has not completed",
+        |s| s.snapshot.pending_approvals.is_empty() && s.approval_in_flight.is_none(),
+    );
+    let marker = root.join("data/checkpoint");
+    let started = Instant::now();
+    while !marker.is_file() && started.elapsed() < Duration::from_secs(5) {
+        rt.frame(0.02);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(marker.is_file(), "the approved action did not start");
+    assert!(
+        !root.join("data/workspace/report.md").exists(),
+        "slow action is still running"
+    );
+    assert!(rt.find(&key).is_none());
+    assert!(rt.state.error.is_none());
+    assert!(
+        rt.state
+            .snapshot
+            .transcript
+            .iter()
+            .flat_map(|turn| &turn.approval_receipts)
+            .all(|receipt| receipt["approval_id"] != id),
+        "approval acceptance is not a completion receipt"
+    );
+}
+
 fn wait(rt: &mut Runtime<State>, step: &str, ready: impl Fn(&State) -> bool) {
     let start = Instant::now();
     loop {

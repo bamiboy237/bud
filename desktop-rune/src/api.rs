@@ -130,17 +130,30 @@ impl Api {
             request = request.json(&body);
         }
         let response = request.send().await;
-        if path == "onboarding/keys" {
-            match response.as_ref().map(Response::status) {
-                Ok(reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
-                    return Err(if removing {
-                        "Bud couldn’t remove this key. Try again."
-                    } else {
-                        "Bud couldn’t verify this key. Check it and try again."
-                    }
-                    .into());
+        let key_edit = path == "onboarding/keys";
+        let app_link = path.starts_with("connections/") && path.ends_with("/connect");
+        if key_edit || app_link {
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => return decode(Err(error)).await,
+            };
+            match response.status() {
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                    let detail = response.json::<Value>().await.ok();
+                    let code = detail
+                        .as_ref()
+                        .and_then(|doc| doc["detail"]["code"].as_str());
+                    return Err(composio_message(code)
+                        .unwrap_or(if removing {
+                            "Bud couldn’t remove this key. Try again."
+                        } else if key_edit {
+                            "Bud couldn’t verify this key. Check it and try again."
+                        } else {
+                            "Bud couldn’t start this connection. Check the Composio key."
+                        })
+                        .into());
                 }
-                Ok(reqwest::StatusCode::SERVICE_UNAVAILABLE) => {
+                reqwest::StatusCode::SERVICE_UNAVAILABLE if key_edit => {
                     return Err(if removing {
                         "Bud couldn’t remove this key right now. Try again shortly."
                     } else {
@@ -148,7 +161,7 @@ impl Api {
                     }
                     .into());
                 }
-                _ => {}
+                _ => return decode(Ok(response)).await,
             }
         }
         decode(response).await
@@ -176,6 +189,21 @@ impl Api {
             .map_err(|_| "The conversation stream did not open in time.")?;
         checked(response).await
     }
+}
+
+// Only show fixed local strings, never upstream response bodies or arbitrary server text.
+fn composio_message(code: Option<&str>) -> Option<&'static str> {
+    Some(match code? {
+        "composio_key_missing" => "Add a Composio project API key under Integration keys first.",
+        "composio_project_key" => "Use a project API key from Composio’s Project Settings.",
+        "composio_accounts_read" => {
+            "Allow Connected Accounts read access for this Composio key. Check its IP allowlist too."
+        }
+        "composio_permissions" => {
+            "Check this Composio project key’s permissions and IP allowlist. Sign-in needs Session Management write access."
+        }
+        _ => return None,
+    })
 }
 
 async fn decode<T: DeserializeOwned>(response: reqwest::Result<Response>) -> Result<T> {

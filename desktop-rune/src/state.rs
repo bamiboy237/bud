@@ -229,6 +229,7 @@ pub struct State {
     pub primary_session: String,
     pub activities: Vec<Activity>,
     pub review_execution: Vec<ReviewExecution>,
+    pub(crate) approval_in_flight: Option<(String, bool)>,
     pub(crate) review_lane: ReviewLane,
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
@@ -684,7 +685,12 @@ impl State {
                         }
                         done(s, doc, tx);
                     }
-                    Err(error) => s.error = Some(error),
+                    Err(error) => {
+                        if path.contains("/approvals/") {
+                            s.approval_in_flight = None;
+                        }
+                        s.error = Some(error);
+                    }
                 }
             });
         });
@@ -781,6 +787,7 @@ impl State {
         self.previous_mail.clear();
         self.activities.clear();
         self.review_execution.clear();
+        self.approval_in_flight = None;
         self.disclosed.clear();
         self.copied_block = None;
         self.stream.clear();
@@ -950,6 +957,11 @@ impl State {
         if let Some(snapshot) = snapshot {
             self.review_lane.observe(&snapshot);
             let pending = &snapshot.pending_approvals;
+            if self.approval_in_flight.as_ref().is_some_and(|(id, _)| {
+                !pending.iter().any(|item| string(item, "approval_id") == id)
+            }) {
+                self.approval_in_flight = None;
+            }
             let resolved = |id: &str| {
                 self.snapshot
                     .pending_approvals
@@ -1246,6 +1258,15 @@ fn event_changes_snapshot(kind: &str) -> bool {
         || kind.starts_with("task.")
         || kind.starts_with("background.")
         || kind.starts_with("routine.")
+}
+
+pub(crate) fn recent_title(raw: &str) -> &str {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("<surface>"))
+        .map(|line| line.strip_prefix("Goal: ").unwrap_or(line))
+        .find(|line| !line.is_empty())
+        .unwrap_or("Untitled chat")
 }
 
 pub fn string<'a>(value: &'a Value, key: &str) -> &'a str {

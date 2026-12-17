@@ -1774,8 +1774,33 @@ class Runner(DBOSConfiguredInstance):
         )
         if event is None:
             return False
+        try:
+            self._notify_approval_feed(session_id, approval_id, approved)
+        except sqlite3.Error:
+            # The child decision is already durable. A UI-refresh failure must not
+            # turn a recorded decision into an apparent failure or stop its resume.
+            logger.warning("Could not refresh the approval feed", exc_info=True)
         self._on_loop(self._resume_if_ready, session_id)
         return True
+
+    def _notify_approval_feed(self, session_id: str, approval_id: str, approved: bool) -> None:
+        # A job or routine exposes its approval in the parent chat, but its decision
+        # lives only in the child log. Feed subscribers must refresh immediately,
+        # not wait for the tool to finish. This notice never grants or runs a tool.
+        job = self.work_items.for_session(session_id) if self.work_items is not None else None
+        occurrence = (
+            self.routines.occurrence_for_session(session_id)
+            if job is None and self.routines is not None
+            else None
+        )
+        feed = job.feed_id if job is not None else occurrence.feed_id if occurrence else None
+        if feed and feed != session_id:
+            self.hub.publish_once(
+                feed,
+                "approval.resolved",
+                {"approval_id": approval_id, "approved": approved},
+                key=f"child-approval-resolved:{approval_id}",
+            )
 
     def revise(
         self, session_id: str, approval_id: str, text: str, message_id: str, origin: dict

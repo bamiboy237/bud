@@ -212,15 +212,10 @@ fn matches(s: &State, query: &str) -> Vec<Entry> {
                 .iter()
                 .filter_map(|conv| {
                     let id = crate::state::string(conv, "session_id");
-                    let title = crate::state::string(conv, "title");
+                    let title = crate::state::recent_title(crate::state::string(conv, "title"));
                     (!id.is_empty()).then(|| {
                         (
-                            if title.is_empty() {
-                                "Untitled chat"
-                            } else {
-                                title
-                            }
-                            .to_owned(),
+                            title.to_owned(),
                             "Chat",
                             crate::CHAT,
                             Command::Conversation(id.to_owned()),

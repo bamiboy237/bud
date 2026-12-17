@@ -38,6 +38,14 @@ cargo test --locked --offline
 
 The last command runs the ignored integration test against a temporary Bud server with an offline model and strict approvals. It uses an ephemeral loopback port and removes the workspace after the test.
 
+## Replay an approval stress run
+
+```sh
+BUD_REPLAY_SEED=117 .venv/bin/python desktop-rune/test_offline.py
+```
+
+Run from the repository root with Cargo on PATH. The seed drives real Rune focus and pointer input (window sizing, shortcuts, settings, reopen/reattach SSE) against an isolated Python process. It queues a duplicate approval click and holds the real workspace action at its commit boundary. The review must leave the interface before completion, the backend must record one grant, and the UI must not fake a receipt. With no seed set, the script runs seeds 17, 117 and 1024. No live model, account, or paid service is contacted.
+
 ## Screenshots
 
 Use Rune’s GPU renderer, or its software renderer on a machine without a GPU adapter.

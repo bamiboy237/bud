@@ -228,6 +228,13 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             let Some(path) = approval_path(s, &session, &approval_id, "") else {
                 return;
             };
+            if s.busy || s.approval_in_flight.is_some() {
+                return;
+            }
+            if s.api.is_none() || s.handle.is_none() {
+                s.error = Some("Bud isn’t connected. Nothing was approved.".into());
+                return;
+            }
             let grant = if remember {
                 let Some(request) = s.snapshot.pending_approvals.iter().find(|request| {
                     string(request, "approval_id") == approval_id && request["grantable"] == true
@@ -238,17 +245,24 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             } else {
                 None
             };
+            s.approval_in_flight = Some((approval_id.clone(), false));
             s.mutate(
                 Method::POST,
                 path,
                 Some(json!({"approved": true, "remember": remember, "origin": origin_json()})),
                 None,
                 move |st, result, _| {
-                    if result["applied"] != true {
-                        st.error = Some("Bud did not confirm this approval.".into());
-                        return;
+                    if st.session == session && let Some((id, accepted)) = &mut st.approval_in_flight
+                        && id == &approval_id
+                    {
+                        if result["applied"] == true {
+                            *accepted = true;
+                        } else {
+                            st.approval_in_flight = None;
+                            st.error = Some("This approval was not accepted. Bud is waiting for the latest request.".into());
+                        }
                     }
-                    if let Some(tool) = grant {
+                    if result["applied"] == true && let Some(tool) = grant {
                         st.receipt_grants.insert((session, approval_id), tool);
                         st.docs.remove("grants");
                         st.load("grants");

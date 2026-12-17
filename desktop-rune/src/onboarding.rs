@@ -379,69 +379,77 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
     {
         return rune::el();
     }
-    let mut rows = col().w_full().child(label(
-        if group == "model" {
-            "API keys"
-        } else {
-            "Integration keys"
-        },
-        LABEL,
-        t.ink,
-    ));
+    let mut rows = col().key(format!("{group}-key-list")).w_full().child(
+        label(
+            if group == "model" {
+                "API keys"
+            } else {
+                "Integration keys"
+            },
+            LABEL,
+            t.ink,
+        )
+        .key(format!("{group}-key-title")),
+    );
     if let Some(keys) = doc["keys"].as_object() {
         for (key, spec) in keys.iter().filter(|(_, spec)| spec["group"] == group) {
             let name = string(spec, "label");
             let configured = spec["configured"] == true;
             let select = key.to_owned();
             let edit = matches!(&s.setup_step, SetupStep::Key(selected) if selected == key);
-            rows = rows.child(hairline(t)).child(
-                row()
-                    .key(format!("provider-{key}"))
-                    .w_full()
-                    .py(7.0)
-                    .gap(8.0)
-                    .items_center()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(label(name, LABEL, t.ink).w_full().wrap())
-                            .child(
-                                label(
-                                    if configured {
-                                        "Key saved"
-                                    } else {
-                                        string(spec, "description")
-                                    },
-                                    META,
-                                    t.secondary,
-                                )
-                                .w_full()
-                                .wrap(),
-                            ),
-                    )
-                    .child(if edit {
-                        rune::el()
-                    } else {
-                        button(if configured { "Replace" } else { "Add key" }, t, false)
-                            .key(format!("select-{key}"))
-                            .label(if configured {
-                                format!("Replace {name} key")
-                            } else {
-                                format!("Add {name} key")
-                            })
-                            .disabled(s.busy)
-                            .on_press(move |s: &mut State, tx: &mut Tx| {
-                                reset_step(s);
-                                s.setup_step = SetupStep::Key(select.clone());
-                                tx.focus(&select, true);
-                            })
-                    }),
-            );
+            let mut provider = col()
+                .key(format!("provider-{key}"))
+                .w_full()
+                .child(hairline(t).key("provider-separator"))
+                .child(
+                    row()
+                        .key("provider-label-and-action")
+                        .w_full()
+                        .py(7.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(label(name, LABEL, t.ink).w_full().wrap())
+                                .child(
+                                    label(
+                                        if configured {
+                                            "Key saved"
+                                        } else {
+                                            string(spec, "description")
+                                        },
+                                        META,
+                                        t.secondary,
+                                    )
+                                    .w_full()
+                                    .wrap(),
+                                ),
+                        )
+                        .child(if edit {
+                            rune::el().key("provider-editing")
+                        } else {
+                            button(if configured { "Replace" } else { "Add key" }, t, false)
+                                .key(format!("select-{key}"))
+                                .label(if configured {
+                                    format!("Replace {name} key")
+                                } else {
+                                    format!("Add {name} key")
+                                })
+                                .disabled(s.busy)
+                                .on_press(move |s: &mut State, tx: &mut Tx| {
+                                    reset_step(s);
+                                    s.setup_step = SetupStep::Key(select.clone());
+                                    tx.focus(&select, true);
+                                })
+                        }),
+                );
             if edit {
-                rows = rows.child(key_input(s, t, key, spec, Some(configured)).pb(9.0));
+                provider = provider.child(key_input(s, t, key, spec, Some(configured)).pb(9.0));
             }
+            rows = rows.child(provider);
         }
     }
     rows
@@ -452,6 +460,7 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
         return;
     }
     let integration = s.doc("onboarding")["keys"][key]["group"] == "integration";
+    let focus = format!("select-{key}");
     let value = if remove {
         Value::Null
     } else {
@@ -462,8 +471,9 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
         "onboarding/keys",
         Some(json!({"keys": {(key): value}})),
         Some("onboarding"),
-        move |s, _, _| {
+        move |s, _, tx| {
             reset_step(s);
+            tx.focus(&focus, true);
             if integration {
                 s.load("connections");
             }
@@ -494,12 +504,22 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                 .disabled(s.busy)
                 .on_submit(move |s: &mut State, _| save_key(s, &submit, false)),
         )
+        .child(if key == "COMPOSIO_API_KEY" {
+            paragraph(
+                "Copy a project API key from Composio’s Project Settings.",
+                t.secondary,
+            )
+            .key("key-type-help")
+        } else {
+            rune::el().key("key-type-help")
+        })
         .child(if let Some(error) = &s.error {
             paragraph(error, t.error)
                 .key("api-key-error")
                 .wrap_anywhere()
         } else {
             row()
+                .key("api-key-storage")
                 .gap(5.0)
                 .items_center()
                 .child(icon(ICON_LOCK, t.muted))
@@ -507,6 +527,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         })
         .child(
             row()
+                .key("api-key-actions")
                 .w_full()
                 .gap(6.0)
                 .items_center()
@@ -621,6 +642,56 @@ mod motion_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composio_keeps_secure_draft_and_focus_during_refresh_or_rejection() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "accounts");
+                s.onboarding_open = false;
+                s.tab = crate::state::Tab::Integrations;
+                s.docs.get_mut("onboarding").unwrap()["keys"]["COMPOSIO_API_KEY"] = json!({
+                    "label":"Composio","group":"integration","description":"Connect apps",
+                });
+                s.docs.get_mut("onboarding").unwrap()["keys"]["EXA_API_KEY"] = json!({
+                    "label":"Exa","group":"integration","description":"Web search",
+                });
+                s.docs.insert(
+                    "connections",
+                    json!({"statuses":{"gmail":"NOT_CONNECTED","calendar":"NOT_CONNECTED"}}),
+                );
+                s
+            })
+            .headless_runtime((720.0, 700.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("select-COMPOSIO_API_KEY");
+        rt.paste("synthetic-credential-demo");
+        rt.frame(0.016);
+        assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+        rt.update(|s, _| {
+            let doc = s.doc("onboarding").clone();
+            s.docs.insert("onboarding", doc);
+            s.error = Some("Use a Composio project API key.".into());
+        });
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.field("COMPOSIO_API_KEY"),
+            "synthetic-credential-demo"
+        );
+        assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+        assert!(rt.find("api-key-error").is_some());
+        assert!(rt.elements().iter().all(|el| {
+            !el.text
+                .as_deref()
+                .is_some_and(|text| text.contains("synthetic-credential-demo"))
+        }));
+        assert!(rt.duplicate_keys().is_empty());
+        rt.click("key-form-COMPOSIO_API_KEY/api-key-actions/Cancel");
+        assert!(rt.state.field("COMPOSIO_API_KEY").is_empty());
+        assert!(rt.find("select-EXA_API_KEY").is_some());
+    }
 
     #[test]
     fn cancel_key_edit_restores_provider_focus_and_clears_the_draft() {

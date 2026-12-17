@@ -831,7 +831,7 @@ pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
         }
     } else if item["tool"] != "ask_user" {
         body = body.child(
-            label("Request a reviewable revision", META, t.warn)
+            label("Bud can’t show the exact details of this request. Ask Bud to revise it before approving.", META, t.warn)
                 .key(format!("review-missing-{id}"))
                 .w_full()
                 .wrap_anywhere(),
@@ -857,6 +857,7 @@ fn exact_review(id: &str, fields: Vec<ReviewField>, t: Theme) -> El {
 pub(crate) fn can_approve(s: &State, item: &Value) -> bool {
     let id = string(item, "approval_id");
     if s.busy
+        || s.approval_in_flight.is_some()
         || !s.snapshot.pending_approvals.contains(item)
         || !reviewable(item)
         || !s.field(&format!("revise-{id}")).is_empty()

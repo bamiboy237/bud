@@ -206,8 +206,12 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
                 Some("Open Appearance")
             }
             145 => {
-                click(&mut runtime, "Shortcuts")?;
-                Some("Switch to Shortcuts")
+                click(&mut runtime, "General")?;
+                Some("Open General settings")
+            }
+            153 => {
+                click(&mut runtime, "settings-shortcuts")?;
+                Some("Open Keyboard shortcuts")
             }
             170 => {
                 click(&mut runtime, "Appearance")?;
@@ -240,7 +244,7 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
             (79, "command-palette"),
             (89, "command-palette"),
             (123, "appearance-tab"),
-            (149, "shortcuts-tab"),
+            (156, "shortcuts-tab"),
             (174, "appearance-tab"),
             (218, "settings-subsection-back"),
             (241, "permissions-computers"),

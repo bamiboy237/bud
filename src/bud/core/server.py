@@ -40,7 +40,7 @@ from bud.apps import READS as APP_READS
 from bud.apps import available as apps_available
 from bud.apps import build_tools as build_app_tools
 from bud.composio.binding import AccountBinding, valid_toolkit
-from bud.composio.connection import ConnectionError, Connections
+from bud.composio.connection import ComposioSetupError, ConnectionError, Connections
 from bud.config import MOVE_FENCE, Settings, get_settings
 from bud.core.auth import OwnerAuthentication, owner_token
 from bud.core.background import GUIDANCE as BACKGROUND_GUIDANCE
@@ -54,7 +54,12 @@ from bud.core.composition import compose_runner, compose_world_harness
 from bud.core.events import Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
-from bud.core.key_validation import KeyCheckUnavailable, install_key_updates, validate_key_updates
+from bud.core.key_validation import (
+    ComposioKeyError,
+    KeyCheckUnavailable,
+    install_key_updates,
+    validate_key_updates,
+)
 from bud.core.log import EventLog, QueueFull
 from bud.core.onboarding import (
     ChatGPTLoginManager,
@@ -1179,6 +1184,8 @@ def _create_app(
             raise HTTPException(422, "API keys are disabled in simulation.")
         try:
             updates = await validate_key_updates(body.keys)
+        except ComposioKeyError as exc:
+            raise HTTPException(422, {"code": exc.code}) from None
         except KeyCheckUnavailable as exc:
             raise HTTPException(503, str(exc)) from None
         except OnboardingError as exc:
@@ -1294,6 +1301,8 @@ def _create_app(
                 url = current.connect(name, replace_active=False)
             refresh_tools()  # a reconnect retires the old account at once, in place
             restart_required = current.restart_required()
+        except ComposioSetupError as exc:
+            raise HTTPException(422, {"code": exc.code}) from None
         except ConnectionError as exc:
             raise HTTPException(503, str(exc)) from None
         # Keep sign-in links out of session events, model history, status metadata and logs.
