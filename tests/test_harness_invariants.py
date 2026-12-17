@@ -40,7 +40,7 @@ from pydantic_ai.usage import RequestUsage, RunUsage
 from pydantic_ai_harness.compaction import DeduplicateFileReads
 from pydantic_ai_harness.spend import SpendLimitExceeded
 
-from bud import browser, web
+from bud import browser, shell, web
 from bud.config import Settings
 from bud.core.background import Background
 from bud.core.hub import Hub
@@ -617,6 +617,15 @@ async def test_shell_truncation_wait_background_and_browse_recall(tmp_path: Path
     # B7: Shell truncation/timeout metadata + direct wait_background.
     ws = tmp_path / "ws"
     ws.mkdir()
+    if not Path(shell.SANDBOX_EXEC).is_file():
+        # Exercise real subprocess I/O and termination without requiring macOS Seatbelt.
+        launcher = tmp_path / "test-shell-launcher"
+        launcher.write_text(
+            '#!/bin/sh\n[ "$1" = "-p" ] && [ "$3" = "/bin/zsh" ] || exit 2\n'
+            'shift 3\nexec /bin/sh "$@"\n'
+        )
+        launcher.chmod(0o700)
+        monkeypatch.setattr(shell, "SANDBOX_EXEC", str(launcher))
     big = await run_shell(ws, f"python3 -c 'print(\"x\" * {OUTPUT_CHARS + 500})'", timeout=10)
     assert big["stdout_truncated"] is True and big["stdout_total_chars"] >= OUTPUT_CHARS + 500
     timed = await run_shell(ws, "sleep 5", timeout=0.1)
