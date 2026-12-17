@@ -408,10 +408,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .key("home-later-toggle")
                 .h(26.0)
                 .px(6.0)
-                .gap(7.0)
                 .radius(6.0)
                 .fill(rune::Color::TRANSPARENT)
-                .child(icon(ICON_CLOCK, t.secondary).size(14.0, 14.0))
                 .child(label(format!("Later · {count}"), LABEL, t.secondary))
                 .on_press(|st: &mut State, tx: &mut Tx| {
                     st.show_snoozed = !st.show_snoozed;

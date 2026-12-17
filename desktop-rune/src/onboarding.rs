@@ -186,17 +186,9 @@ pub fn view(s: &State, t: Theme) -> El {
 }
 
 fn back(t: Theme, busy: bool, destination: &str) -> El {
-    action("Back", t)
-        .label(destination)
-        .help(destination)
+    ghost_icon("Back", destination, ICON_BACK, t)
         .press_on_return()
-        .w(70.0)
-        .h(29.0)
-        .px(5.0)
-        .gap(2.0)
         .disabled(busy)
-        .child(icon(ICON_BACK, t.secondary))
-        .child(label("Back", LABEL, t.secondary))
 }
 
 fn heading(title: &str, detail: &str, t: Theme) -> El {

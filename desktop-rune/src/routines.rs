@@ -213,10 +213,8 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
             .label(format!("Review {title}"))
             .help("Review run")
             .h(28.0)
-            .gap(4.0)
             .px(8.0)
             .child(label("Review", LABEL, t.ink))
-            .child(icon("M7.5 5l5 5-5 5", t.secondary).size(14.0, 14.0))
     } else {
         action(title, t)
             .key("details")

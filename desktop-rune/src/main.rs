@@ -36,8 +36,8 @@ use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 use state::{Page, State, items, string};
 use theme::{
-    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, LABEL, META, MICRO,
-    ROW_TITLE, TITLE, Theme, action, button, ghost_icon, icon, icon_button, label, space,
+    BODY, ICON_CLOCK, ICON_COMPOSE, ICON_SEARCH, ICON_SIDEBAR, ICON_SLIDERS, META, MICRO, TITLE,
+    Theme, action, button, ghost_icon, icon_button, label, space,
 };
 
 const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
@@ -46,60 +46,59 @@ const BROWSER: &str = "M4 4.5h12v11H4z M4 8h12 M6.6 6.2h.1";
 const ROUTINES: &str = ICON_CLOCK;
 const SETTINGS: &str = ICON_SLIDERS;
 
-fn nav_row(title: &str, glyph: &str, active: bool, trailing: Option<El>, t: Theme) -> El {
-    let mut item = action(title, t)
+fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
+    let mut control = icon_button(title, glyph, t, s.page == page)
         .press_on_return()
-        .w_full()
-        .h(32.0)
-        .px(8.0)
-        .gap(8.0)
-        .radius(6.0)
-        .fill(if active {
-            t.selected
+        .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page));
+    if page == Page::Routines {
+        let list = items(&s.doc("routines")["routines"]);
+        let n = if list.is_empty() {
+            s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
         } else {
-            rune::Color::TRANSPARENT
-        })
-        .hover_fill(if active {
-            t.selected
-        } else {
-            t.fill.alpha(0.6)
-        })
-        .a11y_selected(active)
-        .child(icon(glyph, if active { t.ink } else { t.rail_icon }))
-        .child(
-            label(
-                title,
-                if active { ROW_TITLE } else { LABEL },
-                if active { t.ink } else { t.secondary },
-            )
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate_fade(),
-        );
-    if let Some(tail) = trailing {
-        item = item.child(tail);
+            list.iter().filter(|r| routines::needs_review(r)).count() as u64
+        };
+        if n > 0 {
+            let status = format!(
+                "Routines · {n} {}",
+                if n == 1 {
+                    "needs review"
+                } else {
+                    "need review"
+                }
+            );
+            control = control.help(&status).label(status).child(
+                rune::el()
+                    .key("pending-routines")
+                    .size(7.0, 7.0)
+                    .absolute(26.0, 4.0)
+                    .radius(4.0)
+                    .fill(t.rose)
+                    .border(1.0, t.rose_bg),
+            );
+        }
     }
-    item
+    control
 }
 
-fn routines_badge(s: &State, t: Theme) -> Option<El> {
-    let list = items(&s.doc("routines")["routines"]);
-    let count = if !list.is_empty() {
-        list.iter().filter(|r| routines::needs_review(r)).count() as u64
-    } else {
-        s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
-    };
-    (count > 0).then(|| {
-        row()
-            .min_w(18.0)
-            .h(18.0)
-            .px(5.0)
-            .radius(9.0)
-            .center()
-            .shrink_by(0.0)
-            .fill(t.rose_bg)
-            .child(label(count.to_string(), MICRO, t.rose))
-    })
+fn command_icon(t: Theme) -> El {
+    icon_button("Commands", ICON_SEARCH, t, false)
+        .label("Open command palette")
+        .help("Command palette (⌘K)")
+        .press_on_return()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            if !tx.key_repeat() {
+                s.filter = palette::Filter::All;
+                s.palette = Some((TextEdit::default(), 0));
+                tx.focus("palette-query", true);
+                tx.animated();
+            }
+        })
+}
+
+fn new_chat_icon(t: Theme) -> El {
+    icon_button("New chat", ICON_COMPOSE, t, false)
+        .press_on_return()
+        .on_press(new_chat_ui)
 }
 
 fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
@@ -135,12 +134,8 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             }
         });
     let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
+    let nav = |title, glyph, page| nav_icon(s, t, title, glyph, page);
     if s.sidebar_collapsed || compact {
-        let nav = |title, glyph, page| {
-            icon_button(title, glyph, t, s.page == page)
-                .press_on_return()
-                .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page))
-        };
         let rail = col()
             .key("sidebar")
             .w(52.0)
@@ -155,21 +150,8 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
             } else {
                 toggle
             })
-            .child(
-                icon_button("New chat", ICON_COMPOSE, t, false)
-                    .press_on_return()
-                    .on_press(new_chat_ui),
-            )
-            .child(
-                icon_button("Commands", ICON_SEARCH, t, false)
-                    .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.filter = palette::Filter::All;
-                        s.palette = Some((TextEdit::default(), 0));
-                        tx.focus("palette-query", true);
-                        tx.animated();
-                    }),
-            )
+            .child(new_chat_icon(t))
+            .child(command_icon(t))
             .child(nav("Home", HOME, Page::Home))
             .child(nav("Chat", CHAT, Page::Chat))
             .child(nav("Routines", ROUTINES, Page::Routines))
@@ -188,65 +170,33 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
     } else {
         format!("{owner} · Local Mac")
     };
-    let new_chat = nav_row("New chat", ICON_COMPOSE, false, None, t).on_press(new_chat_ui);
-    let quick = col()
+    let toolbar = row()
+        .key("sidebar-tools")
         .w_full()
-        .gap(2.0)
-        .child(if aether_sheet {
-            new_chat.fill(t.card).border(1.0, t.strong_rule)
-        } else {
-            new_chat
-        })
-        .child(
-            nav_row(
-                "Commands",
-                ICON_SEARCH,
-                false,
-                Some(label("⌘K", MICRO.mono(), t.muted).shrink_by(0.0)),
-                t,
-            )
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                s.filter = palette::Filter::All;
-                s.palette = Some((TextEdit::default(), 0));
-                tx.focus("palette-query", true);
-                tx.animated();
-            }),
-        );
-
-    let routine_nav = nav_row(
-        "Routines",
-        ROUTINES,
-        s.page == Page::Routines,
-        routines_badge(s, t),
-        t,
-    )
-    .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Routines));
-    let primary = col()
-        .w_full()
-        .gap(2.0)
-        .child(
-            nav_row("Home", HOME, s.page == Page::Home, None, t)
-                .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Home)),
-        )
-        .child(if aether_sheet && s.page == Page::Routines {
-            routine_nav.border(1.0, t.strong_rule)
-        } else {
-            routine_nav
-        });
-
+        .gap(4.0)
+        .items_center()
+        .child(new_chat_icon(t))
+        .child(command_icon(t))
+        .child(nav("Home", HOME, Page::Home))
+        .child(nav("Routines", ROUTINES, Page::Routines));
+    let toolbar = if show_browser {
+        toolbar.child(nav("Browser", BROWSER, Page::Browser))
+    } else {
+        toolbar
+    };
     let mut top = col()
         .w_full()
         .pt(3.0)
         .gap(t.space.lg)
-        .child(row().w_full().px(4.0).child(space()).child(toggle))
-        .child(quick)
-        .child(primary);
-    if show_browser {
-        top = top.child(
-            nav_row("Browser", BROWSER, s.page == Page::Browser, None, t)
-                .on_press(|s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Browser)),
-        );
-    }
+        .child(
+            row()
+                .key("sidebar-toggle-row")
+                .w_full()
+                .px(4.0)
+                .child(space())
+                .child(toggle),
+        )
+        .child(toolbar);
 
     let recents = items(&s.doc("sessions")["conversations"]);
     if !recents.is_empty() {
@@ -323,11 +273,7 @@ fn sidebar(s: &State, t: Theme, compact: bool, aether_sheet: bool) -> El {
                         [if aether_sheet { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
                         t.strong_rule,
                     )
-                    .child(
-                        nav_row("Settings", SETTINGS, s.page == Page::Settings, None, t).on_press(
-                            |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, Page::Settings),
-                        ),
-                    )
+                    .child(nav("Settings", SETTINGS, Page::Settings))
                     .child(
                         row()
                             .w_full()
@@ -1323,6 +1269,47 @@ mod tests {
         assert!(rt.state.page == Page::Settings);
         assert_eq!(rt.state.draft.text, "Keep this draft across resize.");
         assert!(!rt.state.busy);
+    }
+
+    #[test]
+    fn icon_navigation_keeps_commands_reachable_without_a_settings_duplicate() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = app()
+                .on_key_capture(shortcut)
+                .init(|| {
+                    let mut s = State::default();
+                    settings::preview_shortcuts(&mut s);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.frame(0.0);
+            let ([_, _, w, h], _) = rt.presented("Commands").unwrap();
+            assert_eq!((w, h), (36.0, 36.0));
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Open command palette"))
+            );
+            assert!(rt.find("shortcut-Command palette").is_none());
+            assert!(rt.find("shortcut-Settings").is_some());
+            rt.click("Commands");
+            assert!(rt.find("command-palette").is_some());
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            rt.key(KeyEvent {
+                key: Key::Command('k'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.0);
+            assert!(rt.find("command-palette").is_some());
+        }
     }
 
     #[test]

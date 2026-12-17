@@ -278,14 +278,18 @@ fn general(s: &State, t: Theme) -> El {
                 pair(
                     "Model access",
                     "",
-                    button("Manage", t, false)
-                        .key("manage-accounts")
-                        .label("Manage accounts and API keys")
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            s.onboarding_open = true;
-                            s.load("onboarding");
-                            tx.focus("account-access-done", true);
-                        }),
+                    ghost_icon(
+                        "manage-accounts",
+                        "Manage accounts and API keys",
+                        crate::theme::ICON_FORWARD,
+                        t,
+                    )
+                    .press_on_return()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.onboarding_open = true;
+                        s.load("onboarding");
+                        tx.focus("account-access-done", true);
+                    }),
                     t,
                 ),
             ],
@@ -329,20 +333,16 @@ fn shortcuts(t: Theme) -> El {
         )
         .key(format!("shortcut-{name}"))
     };
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(section("Commands", [shortcut("Command palette", "⌘K")], t))
-        .child(section(
-            "Navigation",
-            [
-                shortcut("Home", "⌘1"),
-                shortcut("Chat", "⌘2"),
-                shortcut("Routines", "⌘3"),
-                shortcut("Settings", "⌘,"),
-            ],
-            t,
-        ))
+    col().w_full().gap(8.0).child(section(
+        "Navigation",
+        [
+            shortcut("Home", "⌘1"),
+            shortcut("Chat", "⌘2"),
+            shortcut("Routines", "⌘3"),
+            shortcut("Settings", "⌘,"),
+        ],
+        t,
+    ))
 }
 
 fn permissions(s: &State, t: Theme) -> El {
@@ -772,7 +772,8 @@ mod tests {
             assert!(rt.find(key).is_some(), "{key} missing in {tab}");
         }
         rt.click("settings-shortcuts");
-        assert!(rt.find("shortcut-Command palette").is_some());
+        assert!(rt.find("shortcut-Home").is_some());
+        assert!(rt.find("shortcut-Command palette").is_none());
         rt.key(rune::KeyEvent {
             key: rune::Key::Enter,
             mods: rune::Mods::default(),
