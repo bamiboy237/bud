@@ -7,8 +7,8 @@ use crate::{
     review_motion,
     state::{State, items, string},
     theme::{
-        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, action, button, card, content, ghost_icon,
-        icon, inline, input, label, paragraph, space, toggle,
+        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, WORKSPACE_TOP, action, button, card,
+        ghost_icon, icon, inline, input, label, paragraph, space, toggle,
     },
 };
 
@@ -300,9 +300,14 @@ pub fn view(s: &State, t: Theme) -> El {
             .find(|routine| string(routine, "routine_id") == selected);
         return detail(s, routine, t);
     }
-    let mut body = content(720.0).pt(25.0).pb(16.0).gap(8.0);
+    let mut body = col()
+        .w_full()
+        .max_w(720.0)
+        .pt(WORKSPACE_TOP)
+        .pb(16.0)
+        .gap(8.0);
     if s.form_open {
-        return crate::scroll(review_motion::reveal_without_exit(
+        return crate::scroll_workspace(review_motion::reveal_without_exit(
             body.key("routines-create")
                 .child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
@@ -392,7 +397,7 @@ pub fn view(s: &State, t: Theme) -> El {
                     .child(schedule_controls(s, routine, t).shrink_by(0.0))
             })),
     );
-    crate::scroll(review_motion::reveal_without_exit(
+    crate::scroll_workspace(review_motion::reveal_without_exit(
         body.key("routines-index"),
         t,
     ))
@@ -411,24 +416,25 @@ fn back_interactively(s: &mut State, tx: &mut Tx) {
 }
 
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
-    let mut body =
-        content(650.0)
-            .pt(18.0)
-            .pb(16.0)
-            .gap(8.0)
-            .on_key_preview(|s: &mut State, event, tx| {
-                if !matches!(event.key, Key::Escape) {
-                    return false;
-                }
-                back_interactively(s, tx);
-                true
-            });
+    let mut body = col()
+        .w_full()
+        .max_w(720.0)
+        .pt(WORKSPACE_TOP)
+        .pb(16.0)
+        .gap(8.0)
+        .on_key_preview(|s: &mut State, event, tx| {
+            if !matches!(event.key, Key::Escape) {
+                return false;
+            }
+            back_interactively(s, tx);
+            true
+        });
     let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
         .size(28.0, 28.0)
         .on_press(back_interactively);
     let Some(routine) = routine else {
         body = body.child(back_button);
-        return crate::scroll(review_motion::reveal_without_exit(
+        return crate::scroll_workspace(review_motion::reveal_without_exit(
             body.key("routines-detail").child(label(
                 if s.doc("routines").is_null() && s.error.is_none() {
                     "Loading routine…"
@@ -483,7 +489,7 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     } else if !review {
         body = body.child(label("No runs yet.", BODY, t.secondary));
     }
-    crate::scroll(review_motion::reveal_without_exit(
+    crate::scroll_workspace(review_motion::reveal_without_exit(
         body.key("routines-detail"),
         t,
     ))

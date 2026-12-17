@@ -6,8 +6,8 @@ use crate::{
     review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
-        BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, action, button,
-        content, dot, ghost_icon, hairline, input, label, paragraph, toggle,
+        BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action,
+        button, dot, ghost_icon, hairline, input, label, paragraph, toggle, workspace_frame,
     },
 };
 
@@ -48,7 +48,7 @@ pub fn view(s: &State, t: Theme) -> El {
                 .center()
                 .shrink_by(0.0)
                 .h(24.0)
-                .px(9.0)
+                .px(8.0)
                 .fill(if active { t.card } else { Color::TRANSPARENT })
                 .hover_fill(if active { t.card } else { t.hover })
                 .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -69,25 +69,30 @@ pub fn view(s: &State, t: Theme) -> El {
         Tab::Memory => memory(s, t).key("memory-tab"),
         Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
     };
-    col()
-        .w_full()
-        .min_h(0.0)
-        .grow(1.0)
-        .items_center()
-        .child(
-            content(720.0)
-                .shrink_by(0.0)
-                .pt(16.0)
-                .gap(8.0)
-                .items_start()
-                .child(tabs)
-                .child(hairline(t)),
-        )
-        .child(crate::scroll(
-            content(720.0)
-                .pt(10.0)
-                .child(review_motion::reveal_without_exit(pane, t)),
-        ))
+    workspace_frame().min_h(0.0).grow(1.0).child(
+        col()
+            .key("settings-grid")
+            .w_full()
+            .max_w(720.0)
+            .min_h(0.0)
+            .grow(1.0)
+            .pt(WORKSPACE_TOP)
+            .child(
+                col()
+                    .w_full()
+                    .shrink_by(0.0)
+                    .gap(12.0)
+                    .items_start()
+                    .child(tabs)
+                    .child(hairline(t)),
+            )
+            .child(crate::scroll(
+                col()
+                    .w_full()
+                    .pt(16.0)
+                    .child(review_motion::reveal_without_exit(pane, t)),
+            )),
+    )
 }
 
 fn resource_name(resource: &str) -> &str {
@@ -141,7 +146,7 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
         .key(title.to_owned())
         .w_full()
         .gap(8.0)
-        .px(9.0)
+        .px(8.0)
         .py(4.0)
         .min_h(30.0)
         .items_center()
@@ -161,7 +166,7 @@ fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
 }
 
 fn heading(title: &str, t: Theme) -> El {
-    label(title, LABEL, t.ink).px(2.0)
+    label(title, LABEL, t.ink)
 }
 
 fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
@@ -534,7 +539,7 @@ fn memory(s: &State, t: Theme) -> El {
                 .key(format!("memory-{id}"))
                 .w_full()
                 .gap(4.0)
-                .px(9.0)
+                .px(8.0)
                 .py(5.0)
                 .child(paragraph(text, t.ink).wrap_anywhere());
             if !detail.is_empty() {

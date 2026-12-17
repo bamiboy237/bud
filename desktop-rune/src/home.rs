@@ -10,7 +10,8 @@ use crate::{
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
         ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, ICON_VIDEO, LABEL, META, ROW_TITLE,
-        TABULAR, Theme, action, button, card, ghost_icon, icon, label,
+        TABULAR, Theme, WORKSPACE_COLUMN_GAP, WORKSPACE_TOP, action, button, card, ghost_icon,
+        icon, label, workspace_frame,
     },
 };
 
@@ -314,11 +315,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .map(|q| q.id.as_str())
         });
 
-    let mut left_col = col()
-        .key("home-left")
-        .min_w(0.0)
-        .gap(18.0)
-        .child(greeting_el(&greeting, t).key("home-greeting"));
+    let mut left_col = col().key("home-left").min_w(0.0).gap(16.0);
 
     if active_queue.is_empty() {
         left_col = left_col.child(
@@ -346,7 +343,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             );
         }
     } else {
-        let mut list = col().key("home-queue").w_full().gap(6.0);
+        let mut list = col().key("home-queue").w_full().gap(4.0);
         for item in &active_queue {
             let active = Some(item.id.as_str()) == selected_id;
             let item_id = item.id.clone();
@@ -356,9 +353,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 action(&item.text, t)
                     .key(format!("queue-{}", item.id))
                     .w_full()
-                    .min_h(30.0)
+                    .min_h(32.0)
                     .px(8.0)
-                    .py(5.0)
+                    .py(4.0)
                     .gap(8.0)
                     .radius(8.0)
                     .fill(if active {
@@ -403,11 +400,11 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
 
     if !snoozed_queue.is_empty() {
         let count = snoozed_queue.len();
-        let mut later = col().key("home-later").w_full().gap(4.0).px(4.0).child(
+        let mut later = col().key("home-later").w_full().gap(4.0).child(
             action("Later", t)
                 .key("home-later-toggle")
-                .h(26.0)
-                .px(6.0)
+                .h(28.0)
+                .px(8.0)
                 .radius(6.0)
                 .fill(rune::Color::TRANSPARENT)
                 .child(label(format!("Later · {count}"), LABEL, t.secondary))
@@ -572,10 +569,20 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .scroll(rune::ScrollSpec::default())
-            .child(body.w_full().pt(24.0).pb(24.0))
+            .child(body.w_full().pb(24.0))
     };
+    let greeting = greeting_el(&greeting, t).key("home-greeting");
     let content = if compact || active_queue.is_empty() {
-        let panel = if detail { stack } else { left_col };
+        let panel = if detail {
+            stack
+        } else {
+            col()
+                .w_full()
+                .max_w(720.0)
+                .gap(16.0)
+                .child(greeting)
+                .child(left_col)
+        };
         pane(if compact {
             review_motion::reveal_without_exit(panel, t)
         } else {
@@ -583,26 +590,41 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         })
         .w_full()
         .max_w(720.0)
-        .items_center()
     } else {
-        row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .justify_between()
-            .gap(20.0)
-            .child(pane(left_col).w(0.0).grow(5.0).max_w(384.0))
-            .child(pane(stack).w(0.0).grow(7.0).max_w(460.0))
-    };
-    col().w_full().grow(1.0).min_h(0.0).items_center().child(
         col()
             .w_full()
+            .max_w(868.0)
             .grow(1.0)
             .min_h(0.0)
-            .items_center()
-            .px(if compact { 22.0 } else { 30.0 })
-            .child(content),
-    )
+            .gap(16.0)
+            .child(greeting)
+            .child(
+                row()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(WORKSPACE_COLUMN_GAP)
+                    .child(
+                        pane(left_col)
+                            .key("home-queue-pane")
+                            .w(0.0)
+                            .grow(5.0)
+                            .max_w(384.0),
+                    )
+                    .child(
+                        pane(stack)
+                            .key("home-review-pane")
+                            .w(0.0)
+                            .grow(7.0)
+                            .max_w(460.0),
+                    ),
+            )
+    };
+    workspace_frame()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(WORKSPACE_TOP)
+        .child(content)
 }
 
 fn calendar_card(event: &Value, t: Theme) -> El {

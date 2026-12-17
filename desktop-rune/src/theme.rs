@@ -559,6 +559,16 @@ pub fn space() -> El {
     el().grow(1.0)
 }
 
+// Workspace rails establish the outside column; workspace content starts one
+// three-step gutter in. Individual surfaces can cap their readable measure.
+pub const WORKSPACE_GUTTER: f32 = 24.0;
+pub const WORKSPACE_TOP: f32 = 24.0;
+pub const WORKSPACE_COLUMN_GAP: f32 = 24.0;
+
+pub fn workspace_frame() -> El {
+    col().w_full().min_w(0.0).px(WORKSPACE_GUTTER)
+}
+
 pub fn content(width: f32) -> El {
     col().w_full().max_w(width + 56.0).px(28.0)
 }
