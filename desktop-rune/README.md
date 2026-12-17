@@ -51,8 +51,8 @@ Scenes use sample data. The live review sequence has isolated fixtures: `review-
 
 ## Motion checks
 
-Review, execution, and receipt share a native anchor. A held confirmation takes
-600 ms; Reduce Motion removes the fill and movement, not the confirmation time.
+Review, execution, and receipt share a native anchor. Ordinary reviewed emails
+use one explicit Send. A high-risk confirmation takes 600 ms; Reduce Motion removes the fill and movement, not the confirmation time.
 
 The following debug-build commands capture continuous CPU-rendered frames from
 one Rune runtime, using local sample data and Rune pointer/keyboard events.

@@ -20,6 +20,17 @@ pub struct Api {
 }
 
 impl Api {
+    #[cfg(test)]
+    pub(crate) fn approval_fixture(loopback: std::net::SocketAddr) -> Self {
+        assert!(loopback.ip().is_loopback());
+        Self {
+            base: Url::parse(&format!("http://{loopback}/")).unwrap(),
+            client: Client::builder().no_proxy().build().unwrap(),
+            token: "test-only".to_owned(),
+            scope: "test-scope".to_owned(),
+        }
+    }
+
     pub async fn connect() -> Result<(Self, Value, Option<Child>)> {
         let (url, token, server) = match env::var("BUD_URL") {
             Ok(url) => (

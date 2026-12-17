@@ -391,11 +391,14 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> El {
         return email_draft(s, item, t);
     }
     if !full_preview(item)
+        && !heightened_confirmation(item)
         && let Some(view) = crate::decisions::approval(s, item, t)
     {
         return view;
     }
-    if let Some(view) = crate::computer_flow::mac_access(s, item, t) {
+    if !heightened_confirmation(item)
+        && let Some(view) = crate::computer_flow::mac_access(s, item, t)
+    {
         return view;
     }
     if tool == "ask_user" {
@@ -565,6 +568,28 @@ pub fn is_mail(tool: &str) -> bool {
             | "GMAIL_CREATE_EMAIL_DRAFT"
             | "draft_reply"
     )
+}
+
+fn heightened_confirmation(item: &Value) -> bool {
+    let review = &item["review"];
+    matches!(review["risk"].as_str(), Some("high" | "critical"))
+        || matches!(
+            review["concern"].as_str(),
+            Some(
+                "unrequested"
+                    | "wrong_target"
+                    | "destructive"
+                    | "exfiltration"
+                    | "injected"
+                    | "standing_change"
+            )
+        )
+        || matches!(
+            review["sensitive"].as_str(),
+            Some("payment" | "deletes" | "credentials" | "opaque")
+        )
+        || review["error"].is_string()
+        || item["tool"] == "delete_event"
 }
 
 fn full_preview(item: &Value) -> bool {
@@ -1050,6 +1075,38 @@ fn toggle_note(s: &mut State, tx: &mut Tx, flag: &str, input: &str) {
     }
 }
 
+fn directly_approve(
+    s: &State,
+    item: &Value,
+    key: String,
+    title: &str,
+    remember: bool,
+    t: Theme,
+) -> El {
+    let session = s.session.clone();
+    let item = item.clone();
+    let enabled = can_approve(s, &item);
+    // Rune binds a pointer release to the original element path. A revision must
+    // replace that path, not update the old click handler beneath the pointer.
+    let mut revision = DefaultHasher::new();
+    (&session, item.to_string(), remember).hash(&mut revision);
+    row()
+        .key(format!("{key}-revision-{:x}", revision.finish()))
+        .child(
+            button(title, t, enabled)
+                .help(title)
+                .key(key)
+                .h(28.0)
+                .press_on_return()
+                .disabled(!enabled)
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if !tx.key_repeat() {
+                        approve_reviewed(s, tx, &session, &item, remember);
+                    }
+                }),
+        )
+}
+
 fn confirmed_action(
     s: &State,
     item: &Value,
@@ -1375,25 +1432,34 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                     }),
             )
     } else {
-        let (session_send, reviewed) = (s.session.clone(), item.clone());
         let menu_key = format!("email-options-{id}");
         let expanded = s.flags.contains(&menu_key);
         let chat = s.page == Page::Chat;
         let send_key = format!("email-send-{id}");
-        let send = if matches!(
+        let title = if matches!(
             string(item, "tool"),
             "draft_reply" | "GMAIL_CREATE_EMAIL_DRAFT"
         ) {
-            button("Save draft", t, true)
-                .help("Save draft")
-                .key(send_key)
-                .h(28.0)
-                .disabled(!can_approve(s, item))
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    approve_reviewed(st, tx, &session_send, &reviewed, false);
-                })
+            "Save draft"
         } else {
-            confirmed_action(s, item, send_key, "Send email", "Hold to send", false, t)
+            "Send email"
+        };
+        let send = if heightened_confirmation(item) {
+            confirmed_action(
+                s,
+                item,
+                send_key,
+                title,
+                if title == "Send email" {
+                    "Hold to send"
+                } else {
+                    "Hold to save"
+                },
+                false,
+                t,
+            )
+        } else {
+            directly_approve(s, item, send_key, title, false, t)
         };
         let defer_id = id.to_owned();
         let mut controls = row()
@@ -1760,9 +1826,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
 
     let (s_deny, id_deny) = (s.session.clone(), id.to_owned());
     let id_snooze = id.to_owned();
-    let (s_ok, reviewed) = (s.session.clone(), item.clone());
     let ro = rev_open_key;
-    let enabled = can_approve(s, item);
     let primary_lbl = if remember {
         "Always allow"
     } else if has_diff {
@@ -1771,16 +1835,13 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
         "Approve"
     };
     let key = format!("approval-ok-{id}");
-    let approve = if require_preview && !tool.starts_with("workspace_") {
+    let approve = if remember
+        || heightened_confirmation(item)
+        || (require_preview && !tool.starts_with("workspace_"))
+    {
         confirmed_action(s, item, key, primary_lbl, "Hold to approve", remember, t)
     } else {
-        button(primary_lbl, t, enabled)
-            .key(key)
-            .h(28.0)
-            .disabled(!enabled)
-            .on_press(move |st: &mut State, tx: &mut Tx| {
-                approve_reviewed(st, tx, &s_ok, &reviewed, remember);
-            })
+        directly_approve(s, item, key, primary_lbl, remember, t)
     };
     body = body.child(
         row()
@@ -1868,12 +1929,159 @@ mod tests {
     }
 
     #[test]
-    fn approval_confirmation_is_bound_to_reviewed_content_and_can_be_cancelled() {
+    fn ordinary_email_posts_once_on_click_enter_or_space() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        for activation in [
+            None,
+            Some(rune::Key::Enter),
+            Some(rune::Key::Text(" ".into())),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tokio = tokio::runtime::Runtime::new().unwrap();
+            let _guard = tokio.enter();
+            let app = crate::app();
+            let handle = app.handle();
+            let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+            let mut rt = app
+                .init(move || {
+                    let mut s = State::with_handle(handle);
+                    crate::home::preview(&mut s);
+                    s.page = Page::Chat;
+                    s.api = Some(api);
+                    s.snapshot.pending_approvals = vec![json!({
+                        "approval_id":"mail-proof", "tool":"send_email",
+                        "require_full_preview":true,
+                        "args":{"to":["example@example.test"],"subject":"Draft","body":"Original draft."}
+                    })];
+                    s
+                })
+                .headless_runtime((900.0, 680.0), Env::default());
+            rt.frame(0.0);
+            let path = format!(
+                "POST /sessions/{}/approvals/mail-proof HTTP/1.1",
+                rt.state.session
+            );
+            let key = "email-send-mail-proof";
+            let ([x, y, w, h], _) = rt.presented(key).unwrap();
+            let (x, y) = (x + w / 2.0, y + h / 2.0);
+            rt.pointer_down(x, y);
+            rt.frame(0.0);
+            rt.update(|s, _| {
+                s.snapshot.pending_approvals[0]["args"]["body"] = json!("Revised draft.")
+            });
+            rt.frame(0.0);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert!(
+                !rt.state.busy,
+                "revised draft did not receive the old click"
+            );
+            if let Some(ref activation) = activation {
+                rt.window_focus(true);
+                rt.update(|_, tx| tx.focus(key, true));
+                rt.frame(0.0);
+                assert_eq!(rt.presented_focus_key(), Some(key));
+                for _ in 0..2 {
+                    rt.key(rune::KeyEvent {
+                        key: activation.clone(),
+                        mods: Default::default(),
+                    });
+                }
+                rt.frame(0.0);
+            } else {
+                rt.click(key);
+                rt.click(key);
+            }
+            assert!(rt.find("email-send-mail-proof-confirm").is_none());
+            assert!(rt.state.busy);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("No approval POST: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), path);
+            let mut len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut payload = vec![0; len];
+            reader.read_exact(&mut payload).unwrap();
+            let payload: Value = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(payload["approved"], true);
+            assert_eq!(payload["remember"], false);
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"applied\":true}").unwrap();
+        }
+    }
+
+    #[test]
+    fn deleting_an_event_does_not_inherit_ordinary_send_behavior() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        s.snapshot.pending_approvals = vec![json!({
+            "approval_id":"event-delete", "tool":"delete_event", "args":{"event_id":"local-example"}
+        })];
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((900.0, 680.0), Env::default());
+        rt.frame(0.0);
+        let key = "approval-ok-event-delete";
+        let ([x, y, w, h], _) = rt.presented(key).unwrap();
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_down(x, y);
+        rt.frame(0.2);
+        rt.update(|s, _| {
+            s.snapshot.pending_approvals[0]["args"]["event_id"] = json!("revised-event")
+        });
+        rt.frame(0.6);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("approval-ok-event-delete-confirm").is_none());
+        assert!(!rt.state.busy);
+        rt.click(key);
+        assert!(rt.find("approval-ok-event-delete-confirm").is_some());
+        rt.click("approval-ok-event-delete-cancel");
+        assert!(rt.find("approval-ok-event-delete-confirm").is_none());
+        assert_eq!(rt.state.snapshot.pending_approvals.len(), 1);
+    }
+
+    #[test]
+    fn high_risk_confirmation_is_bound_to_reviewed_content_and_can_be_cancelled() {
         let mut s = State::default();
         crate::home::preview(&mut s);
         s.page = Page::Chat;
         s.snapshot.pending_approvals = vec![json!({
             "approval_id":"mail-proof", "tool":"send_email",
+            "review":{"risk":"high","concern":"exfiltration"},
             "args":{"to":["example@example.test"],"subject":"Draft","body":"Original draft."}
         })];
         let mut rt = crate::app()

@@ -28,8 +28,8 @@ const STAGES: [(u32, &str); 5] = [
     (182, "receipt"),
 ];
 
-const HOLD: &str = "email-send-fixture-send";
-const CLICKS: [(u32, &str); 2] = [
+const CLICKS: [(u32, &str); 3] = [
+    (91, "email-send-fixture-send"),
     (120, "review-row-fixture-calendar"),
     (137, "decision-confirm-fixture-calendar"),
 ];
@@ -69,8 +69,6 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
     let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
     let mut timeline: Vec<Value> = Vec::new();
     let mut poses: Vec<Value> = Vec::new();
-    let mut held_at = None;
-    let mut held_frames = 0_u32;
     for frame in 0..FRAMES {
         if let Some((_, stage)) = STAGES.iter().find(|(at, _)| *at == frame) {
             if frame > 0 {
@@ -80,26 +78,6 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
                 });
             }
             timeline.push(json!({"frame":frame, "state":stage}));
-        }
-        match frame {
-            88 => {
-                let (x, y) = center(&runtime, HOLD)?;
-                runtime.pointer_move(x, y);
-            }
-            91 => {
-                let (x, y) = center(&runtime, HOLD)?;
-                runtime.pointer_down(x, y);
-                held_at = Some((x, y));
-                timeline.push(json!({"frame":frame, "pointer_down":HOLD}));
-            }
-            107 => {
-                let (x, y) = held_at
-                    .take()
-                    .ok_or_else(|| io::Error::other("Hold did not start."))?;
-                runtime.pointer_up(x, y);
-                timeline.push(json!({"frame":frame, "pointer_up":HOLD}));
-            }
-            _ => {}
         }
         if let Some((_, key)) = CLICKS.iter().find(|(at, _)| *at == frame) {
             click(&mut runtime, key)?;
@@ -127,16 +105,6 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
                 poses.push(json!({"frame":frame, "elements":observed}));
             }
         }
-        if (87..109).contains(&frame)
-            && let Some((rect, opacity)) = runtime.presented("email-send-fixture-send-hold-fill")
-        {
-            if (91..107).contains(&frame) && rect[2] > 0.5 {
-                held_frames += 1;
-            }
-            poses.push(json!({"frame":frame,"elements":[{
-                "key":"email-send-fixture-send-hold-fill","rect":rect,"opacity":opacity,
-            }]}));
-        }
         let image = paint_cpu_frame(&mut runtime, VIEW_SIZE).map_err(io::Error::other)?;
         let width = view_w as usize;
         for row in crop_y..crop_y + crop_h {
@@ -146,12 +114,6 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     }
     output.flush()?;
-    if held_frames < 8 {
-        return Err(io::Error::other(format!(
-            "Native Hold progress did not persist: {held_frames} frames"
-        ))
-        .into());
-    }
     fs::write(
         path.join("capture.json"),
         serde_json::to_vec_pretty(&json!({
@@ -162,7 +124,6 @@ pub fn capture(path: &Path) -> Result<(), Box<dyn Error>> {
             "crop":CROP,
             "fps":FPS,
             "frames":FRAMES,
-            "native_hold_frames":held_frames,
             "timeline":timeline,
             "poses":poses,
             "source":"Single Rune CPU runtime; local Northwind fixture, no network",
