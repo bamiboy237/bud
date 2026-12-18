@@ -17,9 +17,8 @@ With no `BUD_URL`, the client starts Bud on a free loopback port. It stores the 
 
 For an existing isolated backend, set `BUD_URL` and `BUD_TOKEN` before launch. Use HTTPS for remote servers.
 
-Use Command–1 for Home, Command–2 for Chat, Command–3 for Routines, and Command–comma for Settings. Command–K opens the command palette. In the composer, Return sends the message and Shift–Return adds a line.
+In the composer, Return sends the message and Shift–Return adds a line.
 
-In Commands, Tab and Shift–Tab cycle through result types. People lists recipients from pending reviews, not your address book. Results searches the current conversation’s shared cards.
 
 Review an unconfirmed routine delivery before resuming. **Confirm delivery** records that it arrived. **Skip and resume** cancels unresolved runs without retrying them. Ordinary paused routines have a separate **Resume** action.
 
@@ -37,6 +36,14 @@ cargo test --locked --offline
 ```
 
 The last command runs the ignored integration test against a temporary Bud server with an offline model and strict approvals. It uses an ephemeral loopback port and removes the workspace after the test.
+
+## Replay an approval stress run
+
+```sh
+BUD_REPLAY_SEED=117 .venv/bin/python desktop-rune/test_offline.py
+```
+
+Run from the repository root with Cargo on PATH. The seed drives real Rune focus and pointer input (window sizing, shortcuts, settings, reopen/reattach SSE) against an isolated Python process. It queues a duplicate approval click and holds the real workspace action at its commit boundary. The review must leave the interface before completion, the backend must record one grant, and the UI must not fake a receipt. With no seed set, the script runs seeds 17, 117 and 1024. No live model, account, or paid service is contacted.
 
 ## Screenshots
 
@@ -56,10 +63,10 @@ In debug builds, switch the real screenshot entry point between demo and adversa
 ```sh
 cargo run --locked -- --audit-cpu review-awaiting-approval /tmp/review-worst.png worst --compact
 cargo run --locked -- --audit-cpu home /tmp/home-empty.png empty --compact
-cargo run --locked -- --audit-cpu home /tmp/home-huge.png huge
+cargo run --locked -- --audit-cpu routines /tmp/routines-empty.png empty
 ```
 
-Profiles: `demo`, `worst` (long, multilingual text and addresses), `empty`, `one`, and `huge` (1,024 recents). Omit `--compact` for the standard window. These flags never connect to a live account or change persisted settings.
+Profiles: `demo`, `worst` (long, multilingual text and addresses), and `empty`. Omit `--compact` for the standard window. These flags never connect to a live account or change persisted settings.
 
 ## Motion checks
 

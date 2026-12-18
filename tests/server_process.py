@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import uvicorn
+from pydantic_ai.exceptions import ModelAuthenticationError, ModelHTTPError, ModelNotFoundError
 from pydantic_ai.messages import (
     BinaryContent,
     ModelMessage,
@@ -71,6 +72,15 @@ def scripted_response(messages: list[ModelMessage], info: AgentInfo) -> ModelRes
         ),
         (-1, ""),
     )
+    if prompt.startswith(("Test provider model not found.", "Test provider unauthorized.")):
+        missing = prompt.startswith("Test provider model not found.")
+        raise ModelHTTPError.for_category(
+            ModelNotFoundError if missing else ModelAuthenticationError,
+            status_code=404 if missing else 401,
+            model_name="offline-test-model",
+            body={"error": "OFFLINE_PROVIDER_BODY_MUST_NOT_RENDER"},
+            provider_error_code="NOT_FOUND" if missing else "UNAUTHORIZED",
+        )
     current = parts[prompt_index + 1 :]
     returns = [part for part in current if isinstance(part, ToolReturnPart)]
 

@@ -859,7 +859,7 @@ impl RenderCtx<'_> {
                     .map(|o| o.label.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let enabled = !note_text.is_empty() && !skipped;
+                let enabled = !self.state.in_activity() && !note_text.is_empty() && !skipped;
                 footer = footer.child(space()).child(
                     button("Add to draft", t, enabled)
                         .key(format!("{group_key}-submit"))
@@ -950,7 +950,8 @@ impl RenderCtx<'_> {
             if let Some(summary) = ev.summary.as_deref() {
                 detail = detail.child(label(summary, META, t.muted).w_full().wrap_anywhere());
             }
-            if matches!(ev.status.as_str(), "confirmed" | "tentative") {
+            if !self.state.in_activity() && matches!(ev.status.as_str(), "confirmed" | "tentative")
+            {
                 let prompt = format!(
                     "Prepare a brief for {} ({} {}, {}).",
                     ev.title, ev.date_month, ev.date_day, ev.time_range
@@ -1190,7 +1191,10 @@ impl RenderCtx<'_> {
         if let Some(p) = progress {
             box_el = box_el.child(progress_bar(p, color, t));
         }
-        if recoverable && let Some(prompt) = retry_prompt.filter(|p| !p.trim().is_empty()) {
+        if !self.state.in_activity()
+            && recoverable
+            && let Some(prompt) = retry_prompt.filter(|p| !p.trim().is_empty())
+        {
             let prompt_owned = prompt.to_owned();
             box_el = box_el.child(
                 row().w_full().child(

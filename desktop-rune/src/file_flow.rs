@@ -73,7 +73,7 @@ fn draft(s: &State, key: &str, title: &str, prompt: String, t: Theme) -> El {
     inline(title, t)
         .key(format!("{key}:{title}"))
         .help("Add an editable request to Ask Bud")
-        .disabled(s.sending)
+        .disabled(s.sending || s.in_activity())
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st.sending && st.session == session {
                 dispatch(
@@ -328,7 +328,7 @@ impl List<'_> {
             return actions.child(
                 button(format!("{title} · {count}"), t, true)
                     .key(format!("{key}:request"))
-                    .disabled(prompt.is_none() || s.sending)
+                    .disabled(prompt.is_none() || s.sending || s.in_activity())
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         if let Some(prompt) = &prompt
                             && st.session == session

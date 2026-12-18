@@ -267,9 +267,8 @@ def _main(argv: list[str] | None = None) -> None:
     serve_parser.add_argument("--host", help="bind host (defaults to BUD_HOST or 127.0.0.1)")
     serve_parser.add_argument("--port", type=int, help="bind port (defaults to BUD_PORT or 8420)")
     serve_parser.add_argument("--home", help="Bud home folder (defaults to checkout or ~/.bud)")
-    chat_parser = commands.add_parser("chat", help="open or attach to a session")
+    chat_parser = commands.add_parser("chat", help="open Bud’s main chat")
     chat_parser.add_argument("session", nargs="?", help="session id to attach to")
-    chat_parser.add_argument("--new", action="store_true", help="start a separate conversation")
     chat_parser.add_argument("--url", default=LOCAL_URL)
     handoff_client.arguments(commands)
     release_commands.add_parsers(commands)
@@ -356,9 +355,7 @@ def _main(argv: list[str] | None = None) -> None:
     elif args.command == "chat":
         from bud.core.client import chat
 
-        if args.new and args.session:
-            parser.error("Use either a session ID or --new, not both.")
-        asyncio.run(chat(args.url, args.session, new=args.new))
+        asyncio.run(chat(args.url, args.session))
     elif release_commands.handle_command(args):
         return
     else:

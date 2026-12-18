@@ -229,7 +229,30 @@ pub fn view(s: &State, t: Theme) -> El {
         );
     }
 
-    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center().child(
+    let mut root = col().w_full().min_h(0.0).grow(1.0).items_center();
+    if s.in_activity() {
+        root = root.child(
+            row()
+                .w_full()
+                .items_center()
+                .px(24.0)
+                .pt(12.0)
+                .gap(8.0)
+                .child(
+                    ghost_icon(
+                        "activity-back-to-chat",
+                        "Back to Chat",
+                        crate::theme::ICON_BACK,
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(s.busy)
+                    .on_press(|s: &mut State| s.open_primary_chat()),
+                )
+                .child(label("Activity", LABEL, t.ink)),
+        );
+    }
+    root = root.child(
         col()
             .key("transcript")
             .w_full()
@@ -240,7 +263,9 @@ pub fn view(s: &State, t: Theme) -> El {
             .scroll(ScrollSpec::stick_bottom())
             .child(timeline),
     );
-    if let Some(tasks) = task_bar(s, t) {
+    if !s.in_activity()
+        && let Some(tasks) = task_bar(s, t)
+    {
         root = root.child(
             content(690.0)
                 .pb(6.0)
@@ -249,7 +274,32 @@ pub fn view(s: &State, t: Theme) -> El {
                 .child(tasks),
         );
     }
-    root.child(composer(s, t))
+    if s.in_activity() {
+        if let Some(id) = crate::questions::custom_answer_id(s) {
+            root = root.child(
+                content(690.0).pb(13.0).child(custom_composer(
+                    s,
+                    t,
+                    id,
+                    row()
+                        .key("activity-answer")
+                        .w_full()
+                        .items_end()
+                        .min_h(41.0)
+                        .px(7.0)
+                        .py(4.0)
+                        .gap(7.0)
+                        .radius(12.0)
+                        .fill(t.card)
+                        .border(1.0, t.card_border),
+                    row(),
+                )),
+            );
+        }
+        root
+    } else {
+        root.child(composer(s, t))
+    }
 }
 
 fn attachment(file: &Value, t: Theme) -> El {
@@ -372,12 +422,12 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
     let target = string(task, "session_id").to_owned();
     if !target.is_empty() && target != s.session {
         body = body.child(
-            inline("Open task conversation", t)
+            inline("Task activity", t)
                 .key("task-conversation")
                 .disabled(s.busy || s.sending)
                 .on_press(move |s: &mut State| {
                     s.docs.remove("task-detail");
-                    s.open_chat(Some(target.clone()));
+                    s.open_activity(target.clone());
                 }),
         );
     }
@@ -758,6 +808,90 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
     Some(result)
 }
 
+fn failed_run(s: &State, t: Theme) -> Option<El> {
+    let run = s.snapshot.recent_runs.last()?;
+    if s.snapshot.run_active || run.status != "failed" {
+        return None;
+    }
+    // Provider responses can contain secrets or request data. Do not render reason,
+    // model IDs, or server/provider-supplied recovery prose.
+    let (title, advice, needs_account) = match run.kind.as_deref() {
+        Some("model_unavailable") => (
+            "The selected model isn’t available",
+            "Check model access, then resend your message.",
+            true,
+        ),
+        Some("auth" | "permission") => (
+            "The provider denied access",
+            "Check your connection or key, then resend your message.",
+            true,
+        ),
+        Some("quota" | "budget") => (
+            "The model budget was reached",
+            "Check your provider balance or choose another model before resending.",
+            true,
+        ),
+        Some("network" | "timeout" | "service" | "rate_limit") => (
+            "The model couldn’t reply",
+            "Try resending in a moment.",
+            false,
+        ),
+        Some("context_full") => (
+            "The request was too large for the model",
+            "Shorten your message or start a new chat.",
+            false,
+        ),
+        Some("content_filter") => (
+            "The model declined the request",
+            "Rephrase your message before sending it again.",
+            false,
+        ),
+        _ => (
+            "Bud couldn’t finish",
+            "Check the conversation before trying again.",
+            false,
+        ),
+    };
+    let needs_account = needs_account && !s.needs_onboarding;
+    let paused = s.snapshot.queue_paused && !s.snapshot.queued_messages.is_empty();
+    let action = if needs_account {
+        inline("Model access", t)
+            .key("run-failure-recovery")
+            .press_on_return()
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                crate::navigate_ui(s, tx, Page::Settings);
+                s.select_tab(crate::state::Tab::General);
+                tx.focus("manage-accounts", true);
+            })
+    } else {
+        inline("Back to message", t)
+            .key("run-failure-recovery")
+            .press_on_return()
+            .on_press(|_: &mut State, tx: &mut Tx| tx.focus("draft", true))
+    };
+    let mut card = col()
+        .key("run-failure")
+        .label(title)
+        .w_full()
+        .gap(4.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(t.rose_bg)
+        .child(label(title, LABEL, t.error).wrap_anywhere())
+        .child(label(advice, META, t.secondary).wrap_anywhere());
+    if paused {
+        card = card.child(
+            label(
+                "Later messages are paused. Resume when you’re ready.",
+                META,
+                t.secondary,
+            )
+            .wrap_anywhere(),
+        );
+    }
+    Some(card.child(row().child(action)))
+}
+
 pub fn composer(s: &State, t: Theme) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
@@ -837,6 +971,9 @@ pub fn composer(s: &State, t: Theme) -> El {
                         })),
                 ),
         );
+    }
+    if let Some(failure) = failed_run(s, t) {
+        dock = dock.child(failure);
     }
     if s.stream_error.is_some() {
         dock = dock.child(label(
@@ -1520,12 +1657,34 @@ fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
     assert!(rt.find("email-send-preview").is_none());
     assert!(rt.find("email-revise-preview").is_some());
 }
+#[test]
+fn child_question_has_only_a_scoped_answer_and_does_not_touch_the_primary_draft() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            crate::questions::preview_custom_answer(&mut s);
+            s.primary_session = "other-primary".into();
+            s.draft = TextEdit::new("Use this primary draft later.");
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("activity-answer").is_some());
+    assert!(rt.find("activity-back-to-chat").is_some());
+    for key in ["composer", "draft", "attach-files", "send"] {
+        assert!(rt.find(key).is_none(), "unexpected primary input: {key}");
+    }
+    assert!(!rt.state.can_send());
+    assert_eq!(rt.state.draft.text, "Use this primary draft later.");
+}
+
 pub fn preview_code(s: &mut State) {
     crate::home::preview(s);
     s.snoozed.clear();
     s.dismissed.clear();
     s.page = Page::Chat;
     s.session = "handoff-1".into();
+    s.primary_session = s.session.clone();
     s.snapshot = serde_json::from_value(json!({
         "last_seq": 8, "run_active": false, "queue_paused": false, "queued_messages": [],
         "transcript": [

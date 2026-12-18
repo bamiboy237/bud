@@ -40,7 +40,7 @@ from bud.apps import READS as APP_READS
 from bud.apps import available as apps_available
 from bud.apps import build_tools as build_app_tools
 from bud.composio.binding import AccountBinding, valid_toolkit
-from bud.composio.connection import ConnectionError, Connections
+from bud.composio.connection import ComposioSetupError, ConnectionError, Connections
 from bud.config import MOVE_FENCE, Settings, get_settings
 from bud.core.auth import OwnerAuthentication, owner_token
 from bud.core.background import GUIDANCE as BACKGROUND_GUIDANCE
@@ -54,7 +54,12 @@ from bud.core.composition import compose_runner, compose_world_harness
 from bud.core.events import Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
-from bud.core.key_validation import KeyCheckUnavailable, install_key_updates, validate_key_updates
+from bud.core.key_validation import (
+    ComposioKeyError,
+    KeyCheckUnavailable,
+    install_key_updates,
+    validate_key_updates,
+)
 from bud.core.log import EventLog, QueueFull
 from bud.core.onboarding import (
     ChatGPTLoginManager,
@@ -1179,6 +1184,8 @@ def _create_app(
             raise HTTPException(422, "API keys are disabled in simulation.")
         try:
             updates = await validate_key_updates(body.keys)
+        except ComposioKeyError as exc:
+            raise HTTPException(422, {"code": exc.code}) from None
         except KeyCheckUnavailable as exc:
             raise HTTPException(503, str(exc)) from None
         except OnboardingError as exc:
@@ -1294,6 +1301,8 @@ def _create_app(
                 url = current.connect(name, replace_active=False)
             refresh_tools()  # a reconnect retires the old account at once, in place
             restart_required = current.restart_required()
+        except ComposioSetupError as exc:
+            raise HTTPException(422, {"code": exc.code}) from None
         except ConnectionError as exc:
             raise HTTPException(503, str(exc)) from None
         # Keep sign-in links out of session events, model history, status metadata and logs.
@@ -1479,20 +1488,15 @@ def _create_app(
 
     @app.post("/sessions", status_code=201)
     def create_session(request: NewSession | None = None) -> dict[str, str]:
+        # Old desktop and terminal clients supplied a fresh request ID here. Keep
+        # their endpoint working without letting that ID create or rebind a thread.
+        return primary_session(NewSession(model=request.model) if request else None)
+
+    def require_primary_message_thread(session_id: str) -> None:
+        require_session(session_id)
         require_current_binding()
-        session_id = (request.session_id if request else None) or uuid4().hex
-        # A transport persists its chosen ID before this request. A lost HTTP
-        # response must not create a second conversation on retry.
-        with refresh_lock:
-            _validate_model(request.model if request else None)
-            created = log.append_once(
-                session_id, "session.created", key=f"session-created:{session_id}"
-            )
-            if request is not None and request.model is not None:
-                _apply_model(session_id, request.model)
-        if created is not None:
-            hub.wake(session_id)
-        return {"session_id": session_id}
+        if session_id != log.existing_primary_session():
+            raise HTTPException(409, "Send new messages in Bud’s main chat.")
 
     @app.post("/sessions/{session_id}/model")
     def set_session_model(session_id: str, request: NewSession) -> dict[str, str]:
@@ -1634,8 +1638,7 @@ def _create_app(
 
     @app.put("/sessions/{session_id}/attachments/{attachment_id}", status_code=204)
     async def upload_attachment(session_id: str, attachment_id: str, name: str, request: Request):
-        require_session(session_id)
-        require_current_binding()
+        require_primary_message_thread(session_id)
         try:
             attachment = Attachment(id=attachment_id, name=name)
         except ValueError as exc:
@@ -1682,8 +1685,7 @@ def _create_app(
     # anything that launches work back to the loop itself (Runner._on_loop).
     @app.post("/sessions/{session_id}/messages", status_code=202)
     def post_message(session_id: str, message: NewMessage) -> dict[str, bool]:
-        require_session(session_id)
-        require_current_binding()
+        require_primary_message_thread(session_id)
         if any(
             read_workspace_bytes(workspace, file.path(session_id), limit=ATTACHMENT_BYTES) is None
             for file in message.attachments

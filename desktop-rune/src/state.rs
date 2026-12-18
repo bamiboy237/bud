@@ -87,8 +87,6 @@ impl Attachment {
     }
 }
 
-type SessionDraft = (TextEdit, Option<(String, String)>, Vec<Attachment>);
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Page {
     #[default]
@@ -105,7 +103,6 @@ pub enum Tab {
     #[default]
     General,
     Appearance,
-    Shortcuts,
     Integrations,
     Permissions,
     Memory,
@@ -130,6 +127,14 @@ pub struct Snapshot {
     #[serde(default)]
     pub background_items: Vec<Value>,
     pub queued_messages: Vec<Value>,
+    #[serde(default)]
+    pub recent_runs: Vec<RunOutcome>,
+}
+
+#[derive(Deserialize)]
+pub struct RunOutcome {
+    pub status: String,
+    pub kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -229,12 +234,11 @@ pub struct State {
     pub primary_session: String,
     pub activities: Vec<Activity>,
     pub review_execution: Vec<ReviewExecution>,
+    pub(crate) approval_in_flight: Option<(String, bool)>,
     pub(crate) review_lane: ReviewLane,
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
     pub copied_block: Option<String>,
-    pub filter: crate::palette::Filter,
-    pub palette: Option<(TextEdit, usize)>,
     pub snapshot: Snapshot,
     pub stream: Vec<(String, String)>,
     pub starting: bool,
@@ -255,8 +259,8 @@ pub struct State {
     pub receipt_grants: HashMap<(String, String), String>,
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
-    pub sidebar_collapsed: bool,
     pub home_selected: Option<String>,
+    pub(crate) home_receipt: Option<crate::home::Receipt>,
     pub snooze_target: Option<String>,
     pub snooze_until: HashMap<String, i64>,
     pub snoozed: HashSet<String>,
@@ -264,7 +268,6 @@ pub struct State {
     pub dismissed: HashSet<String>,
     pub last_dismissed: Option<String>,
     ui_state_path: Option<PathBuf>,
-    drafts: HashMap<String, SessionDraft>,
     follower: Option<JoinHandle<()>>,
     pub docs: HashMap<&'static str, Value>,
     pub(crate) api: Option<Api>,
@@ -436,6 +439,9 @@ impl State {
         crate::onboarding::reset_step(self);
         self.onboarding_open = false;
         self.snooze_target = None;
+        if page != Page::Home {
+            self.home_receipt = None;
+        }
         self.docs.remove("task-detail");
         self.artifacts.close();
         self.page = page;
@@ -444,7 +450,6 @@ impl State {
         match page {
             Page::Home => {
                 self.load("home");
-                self.load("sessions");
                 self.load("routines");
             }
             Page::Routines => self.load("routines"),
@@ -476,7 +481,7 @@ impl State {
         };
         let started = std::time::Instant::now();
         tokio::spawn(async move {
-            let result = if matches!(path, "home" | "sessions" | "routines") {
+            let result = if matches!(path, "home" | "routines") {
                 api.optional_doc(path).await
             } else {
                 api.get(path).await
@@ -586,7 +591,8 @@ impl State {
     }
 
     pub fn can_send(&self) -> bool {
-        !self.sending
+        !self.in_activity()
+            && !self.sending
             && !self.busy
             && !self.session.is_empty()
             && !self.needs_onboarding
@@ -635,7 +641,6 @@ impl State {
                         s.retry_message = None;
                         s.attachments.clear();
                         s.navigate(Page::Chat);
-                        s.load("sessions");
                     }
                     Err(error) => s.error = Some(error),
                 }
@@ -684,19 +689,51 @@ impl State {
                         }
                         done(s, doc, tx);
                     }
-                    Err(error) => s.error = Some(error),
+                    Err(error) => {
+                        if path.contains("/approvals/") {
+                            s.approval_in_flight = None;
+                        }
+                        s.error = Some(error);
+                    }
                 }
             });
         });
     }
 
-    pub fn open_chat(&mut self, target: Option<String>) {
-        self.open_session(target, None);
+    pub fn in_activity(&self) -> bool {
+        !self.primary_session.is_empty() && self.session != self.primary_session
     }
 
-    pub fn open_session(&mut self, target: Option<String>, home_result: Option<String>) {
-        if target.as_deref() == Some(&self.session) {
-            self.navigate(Page::Chat);
+    pub fn open_primary_chat(&mut self) {
+        self.open_primary_page(Page::Chat);
+    }
+
+    pub fn open_primary_page(&mut self, page: Page) {
+        let primary = if self.primary_session.is_empty() {
+            self.session.clone()
+        } else {
+            self.primary_session.clone()
+        };
+        self.show_session(primary, page, None);
+    }
+
+    pub fn open_activity(&mut self, target: String) {
+        self.show_session(target, Page::Chat, None);
+    }
+
+    pub fn show_home_result(&mut self, target: String, key: String) {
+        self.show_session(target, Page::Home, Some(key));
+    }
+
+    fn show_session(&mut self, target: String, destination: Page, home_result: Option<String>) {
+        if !crate::schema::valid_id(&target, 128) {
+            return;
+        }
+        if target == self.session {
+            self.navigate(destination);
+            if let Some(key) = home_result {
+                self.home_selected = Some(key);
+            }
             return;
         }
         let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
@@ -710,15 +747,7 @@ impl State {
         let revision = self.navigation_revision;
         tokio::spawn(async move {
             let result = async {
-                let session = if let Some(id) = target {
-                    id
-                } else {
-                    let doc: Value = api.send(Method::POST, "sessions", None).await?;
-                    string(&doc, "session_id").to_owned()
-                };
-                if session.is_empty() {
-                    return Err("Bud did not return a conversation ID.".into());
-                }
+                let session = target;
                 let snapshot = api.get::<Snapshot>(&format!("sessions/{session}")).await?;
                 Ok((session, snapshot))
             }
@@ -733,13 +762,16 @@ impl State {
                 match result {
                     Ok((session, snapshot)) => {
                         s.select_session(session, snapshot, api, follower);
+                        s.navigate(destination);
                         if let Some(key) = home_result {
-                            s.navigate(Page::Home);
                             tx.scroll_into_view(format!("review-{key}"));
                             s.home_selected = Some(key);
-                        } else {
-                            s.navigate(Page::Chat);
-                            tx.focus("draft", false);
+                        } else if destination == Page::Chat {
+                            if s.in_activity() {
+                                tx.focus("activity-back-to-chat", true);
+                            } else {
+                                tx.focus("draft", false);
+                            }
                         }
                         if private_boundary {
                             tx.instant();
@@ -765,22 +797,11 @@ impl State {
         if let Some(follower) = self.follower.take() {
             follower.abort();
         }
-        if !self.session.is_empty() {
-            self.drafts.insert(
-                self.session.clone(),
-                (
-                    std::mem::take(&mut self.draft),
-                    self.retry_message.take(),
-                    std::mem::take(&mut self.attachments),
-                ),
-            );
-        }
-        (self.draft, self.retry_message, self.attachments) =
-            self.drafts.remove(&session).unwrap_or_default();
         self.session = session.clone();
         self.previous_mail.clear();
         self.activities.clear();
         self.review_execution.clear();
+        self.approval_in_flight = None;
         self.disclosed.clear();
         self.copied_block = None;
         self.stream.clear();
@@ -924,6 +945,18 @@ impl State {
         stages
     }
 
+    pub(crate) fn apply_live_event(
+        &mut self,
+        event: Event,
+        snapshot: Option<Snapshot>,
+        tx: &mut Tx,
+    ) -> bool {
+        let handled = crate::home::review_before_resolution(self, &event, snapshot.as_ref())
+            .is_some_and(|(id, label)| crate::home::begin_resolution(self, tx, &id, label));
+        self.apply_event(event, snapshot);
+        handled
+    }
+
     fn apply_event(&mut self, event: Event, snapshot: Option<Snapshot>) {
         let field = |key| event.data[key].as_str().unwrap_or("");
         match event.kind.as_str() {
@@ -950,6 +983,11 @@ impl State {
         if let Some(snapshot) = snapshot {
             self.review_lane.observe(&snapshot);
             let pending = &snapshot.pending_approvals;
+            if self.approval_in_flight.as_ref().is_some_and(|(id, _)| {
+                !pending.iter().any(|item| string(item, "approval_id") == id)
+            }) {
+                self.approval_in_flight = None;
+            }
             let resolved = |id: &str| {
                 self.snapshot
                     .pending_approvals
@@ -994,11 +1032,10 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
         .ok_or("Bud did not return a conversation ID.")?
         .to_owned();
     let path = format!("sessions/{session}");
-    let (snapshot, home, onboarding, sessions, routines) = tokio::join!(
+    let (snapshot, home, onboarding, routines) = tokio::join!(
         api.get::<Snapshot>(&path),
         api.optional_doc("home"),
         api.get("onboarding"),
-        api.optional_doc("sessions"),
         api.optional_doc("routines"),
     );
     let snapshot = snapshot?;
@@ -1026,7 +1063,6 @@ async fn bootstrap(handle: AppHandle<State>) -> Result<()> {
         for (resource, result) in [
             ("home", home),
             ("onboarding", onboarding),
-            ("sessions", sessions),
             ("routines", routines),
         ] {
             match result {
@@ -1198,8 +1234,10 @@ async fn follow(api: Api, session: String, floor: u64, handle: AppHandle<State>)
                             let routine_changed = event.kind.starts_with("routine.");
                             let refresh_home =
                                 is_surface_result(&event) && s.session == s.primary_session;
-                            s.apply_event(event, snapshot);
-                            if review_before.is_some_and(|before| before != s.review_motion_state())
+                            let home_handled = s.apply_live_event(event, snapshot, tx);
+                            if !home_handled
+                                && review_before
+                                    .is_some_and(|before| before != s.review_motion_state())
                             {
                                 tx.animated();
                             }

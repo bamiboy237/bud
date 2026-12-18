@@ -26,6 +26,14 @@ PENDING_STATUSES = {"INITIATED", "INITIALIZING"}
 SIGN_IN_LIFETIME = timedelta(minutes=10)
 
 
+class ComposioSetupError(ConnectionError):
+    """A fixed, credential-free error code for native clients."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
 @contextmanager
 def safe_errors(message: str) -> Iterator[None]:
     try:
@@ -33,8 +41,16 @@ def safe_errors(message: str) -> Iterator[None]:
     except ConnectionError:
         raise
     except Exception as exc:
-        if getattr(exc, "status_code", None) == 401:
-            message = "Composio rejected the API key. Set a valid COMPOSIO_API_KEY in .env."
+        status = getattr(exc, "status_code", None)
+        if status == 401:
+            raise ComposioSetupError(
+                "composio_project_key", "Composio rejected the key. Use a project API key."
+            ) from None
+        if status == 403:
+            raise ComposioSetupError(
+                "composio_permissions",
+                "Check this Composio project key’s permissions and IP allowlist.",
+            ) from None
         # SDK exceptions can contain request headers or credential-bearing URLs.
         raise ConnectionError(message) from None
 
@@ -54,7 +70,9 @@ class Connections:
     def client(self) -> Composio:
         key = self.settings.composio_api_key
         if key is None or not key.get_secret_value().strip():
-            raise ConnectionError("Set COMPOSIO_API_KEY in .env before connecting an account.")
+            raise ComposioSetupError(
+                "composio_key_missing", "Add a Composio project API key before connecting an app."
+            )
         return Composio(
             api_key=key.get_secret_value(), allow_tracking=False, max_retries=0, timeout=20
         )
@@ -102,30 +120,38 @@ class Connections:
         if not valid_toolkit(toolkit):
             raise ConnectionError("Unsupported toolkit name.")
         with safe_errors("Could not start Composio sign-in. Check your key and connection."):
-            attempt = self.store.begin_connect(toolkit, replace_active=replace_active)
+            previous = self.store.inventory()
+            if not replace_active and toolkit in previous[0].accounts:
+                raise ConnectionError("This app is already connected.")
             client = self.client()
             session = client.create(
-                user_id=attempt.binding.owner,
+                user_id=previous[0].owner,
                 toolkits=[toolkit],
                 session_preset=SESSION_PRESET_DIRECT_TOOLS,
                 manage_connections=False,
             )
             issued_at = monotonic()
             request = session.authorize(toolkit)
-            if not request.redirect_url:
+            url = request.redirect_url
+            if not isinstance(url, str):
                 raise ConnectionError("Composio did not return a sign-in link. Check /connections.")
+            link = urlsplit(url)
+            if link.scheme != "https" or not link.hostname or link.username or link.password:
+                raise ConnectionError("Composio did not return a valid sign-in link.")
             with self._link_lock:
-                self.store.save_pending(attempt, toolkit, request.id)
+                self.store.save_hosted_link(
+                    previous, toolkit, request.id, replace_active=replace_active
+                )
                 now = monotonic()
                 self._initial_links = {
                     app: link for app, link in self._initial_links.items() if link[2] > now
                 }
                 self._initial_links[toolkit] = (
                     request.id,
-                    request.redirect_url,
+                    url,
                     issued_at + SIGN_IN_LIFETIME.total_seconds(),
                 )
-            return request.redirect_url
+            return url
 
     def statuses(self) -> dict[str, str]:
         return self.refresh()[1]

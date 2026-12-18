@@ -13,7 +13,7 @@ use crate::{
     state::{Page, State, items, string},
     theme::{
         CARD_HEAD, ICON_BACK, ICON_IMAGE, ICON_LOCK, ICON_REFRESH, LABEL, META, ROW_TITLE, TITLE,
-        Theme, action, button, card, content, dot, ghost_icon, icon, inline, input, label,
+        Theme, WORKSPACE_TOP, action, button, card, dot, ghost_icon, icon, inline, input, label,
         paragraph, space,
     },
 };
@@ -800,27 +800,32 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     } else {
         920.0
     };
-    let mut body = content(width).pt(20.0).gap(8.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(8.0)
-            .child(
-                ghost_icon("browser-back", "Back to chat", ICON_BACK, t)
-                    .press_on_return()
-                    .on_press(|s: &mut State| s.navigate(Page::Chat)),
-            )
-            .child(reveal_without_exit(
-                label("Browser", TITLE, t.ink).key("browser-title"),
-                t,
-            ))
-            .child(space())
-            .child(
-                ghost_icon("refresh-browser", "Refresh browser", ICON_REFRESH, t)
-                    .disabled(flow.posting)
-                    .on_press(refresh),
-            ),
-    );
+    let mut body = col()
+        .w_full()
+        .max_w(width)
+        .pt(WORKSPACE_TOP)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    ghost_icon("browser-back", "Back to chat", ICON_BACK, t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| s.navigate(Page::Chat)),
+                )
+                .child(reveal_without_exit(
+                    label("Browser", TITLE, t.ink).key("browser-title"),
+                    t,
+                ))
+                .child(space())
+                .child(
+                    ghost_icon("refresh-browser", "Refresh browser", ICON_REFRESH, t)
+                        .disabled(flow.posting)
+                        .on_press(refresh),
+                ),
+        );
     for item in &s.snapshot.pending_setup {
         if item["capability"] == "browser" {
             body = body
@@ -1023,7 +1028,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             .child(label("Captures from this chat", CARD_HEAD, t.ink))
             .child(captures(s, t));
     }
-    crate::scroll(body).transition_motion(Anim::INSTANT, Anim::INSTANT)
+    crate::scroll_workspace(body).transition_motion(Anim::INSTANT, Anim::INSTANT)
 }
 
 const INTERVIEW_PROMPT: &str =

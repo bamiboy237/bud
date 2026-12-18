@@ -63,7 +63,7 @@ Optional Rust terminal UI (`cargo build --release --manifest-path tui/Cargo.toml
 | `bud service <action>` | Run `install`, `start`, `stop`, `restart`, `status`, `uninstall`, or `logs` |
 | `bud backup <action>` | Run `create`, `list`, or `restore` on `~/.bud/backups/` |
 | `bud serve [--simulate]` | Start the Bud HTTP/SSE core server (`--host`, `--port`, `--home`) |
-| `bud chat` | Open or resume the interactive terminal client (`--new`, `--url`) |
+| `bud chat` | Open Bud’s main chat in the terminal (`--url`) |
 | `bud ask "<prompt>"` | Send one prompt through the model gateway |
 | `bud login chatgpt` / `logout` | Sign in or clear local ChatGPT OAuth credentials |
 | `bud models` / `bud costs` | List configured models or print daily token spend |

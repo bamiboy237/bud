@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-fn clean_tool_title(tool: &str) -> String {
+pub(crate) fn clean_tool_title(tool: &str) -> String {
     match tool {
         "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".into(),
         "GMAIL_REPLY_TO_THREAD" => "Reply".into(),
@@ -533,9 +533,6 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
             });
-        if index > 0 {
-            queue = queue.child(hairline(t));
-        }
         queue = queue.child(toggle);
         if open {
             let details = if is_mail(tool) && s.snapshot.pending_approvals.contains(item) {
@@ -831,7 +828,7 @@ pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
         }
     } else if item["tool"] != "ask_user" {
         body = body.child(
-            label("Request a reviewable revision", META, t.warn)
+            label("Bud can’t show the exact details of this request. Ask Bud to revise it before approving.", META, t.warn)
                 .key(format!("review-missing-{id}"))
                 .w_full()
                 .wrap_anywhere(),
@@ -857,6 +854,7 @@ fn exact_review(id: &str, fields: Vec<ReviewField>, t: Theme) -> El {
 pub(crate) fn can_approve(s: &State, item: &Value) -> bool {
     let id = string(item, "approval_id");
     if s.busy
+        || s.approval_in_flight.is_some()
         || !s.snapshot.pending_approvals.contains(item)
         || !reviewable(item)
         || !s.field(&format!("revise-{id}")).is_empty()
@@ -916,7 +914,7 @@ fn addresses(value: &Value) -> String {
     )
 }
 
-fn email_origin(item: &Value) -> (String, String, String, String, Option<String>) {
+pub(crate) fn email_origin(item: &Value) -> (String, String, String, String, Option<String>) {
     let preview = &item["preview"];
     let args = &item["args"];
     let to = [
@@ -1197,6 +1195,7 @@ pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
 }
 
 fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
+    let home = s.page == Page::Home;
     let id = string(item, "approval_id");
     let (orig_to, orig_subject, orig_body, header_label, cc_label) = email_origin(item);
     let (k_to, k_sub, k_body) = (
@@ -1286,7 +1285,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     let envelope = col()
         .w_full()
         .gap(4.0)
-        .pb(8.0)
+        .pb(if home { 6.0 } else { 8.0 })
         .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
         .child(recipients)
         .child(
@@ -1311,8 +1310,8 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
 
     let mut body_col = col()
         .w_full()
-        .px(10.0)
-        .py(8.0)
+        .px(if home { 8.0 } else { 10.0 })
+        .py(if home { 6.0 } else { 8.0 })
         .gap(6.0)
         .child(envelope)
         .child(inline_draft_field(
@@ -1320,7 +1319,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
             k_body.clone(),
             &orig_body,
             "Write your message…",
-            if embedded {
+            if embedded || home {
                 TextStyle::new(14.0, 400.0).lh(18.0)
             } else {
                 EMAIL_BODY
@@ -1517,6 +1516,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 )
                 .child(
                     ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
+                        .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             dispatch(
@@ -1535,9 +1535,8 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         controls
             .child(space())
             .child(
-                crate::theme::inline("Not now", t)
-                    .h(28.0)
-                    .key(format!("email-defer-{id}"))
+                ghost_icon(format!("email-defer-{id}"), "Move to Later", ICON_CLOCK, t)
+                    .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         dispatch(
@@ -1638,6 +1637,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
 }
 
 fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
+    let home = s.page == Page::Home;
     let id = string(item, "approval_id");
     let tool = string(item, "tool");
     let heading = item["title"]
@@ -1662,22 +1662,27 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     let remember = grantable && s.flags.contains(&rem_key);
     let rev_open = s.flags.contains(&rev_open_key);
 
-    let mut body = col().w_full().px(10.0).py(8.0).gap(6.0).child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(icon(
-                ICON_CHECK_CIRCLE,
-                if require_preview { t.warn } else { t.secondary },
-            ))
-            .child(
-                label(&heading, CARD_HEAD, t.ink)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-            ),
-    );
+    let mut body = col()
+        .w_full()
+        .px(if home { 8.0 } else { 10.0 })
+        .py(if home { 6.0 } else { 8.0 })
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(icon(
+                    ICON_CHECK_CIRCLE,
+                    if require_preview { t.warn } else { t.secondary },
+                ))
+                .child(
+                    label(&heading, if home { ROW_TITLE } else { CARD_HEAD }, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
+        );
 
     if let Some(ref_str) = item["reference"]
         .as_str()
@@ -1692,7 +1697,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     if require_preview {
         body = body.child(hairline(t));
     } else if matches!(tool, "move_event" | "update_linear_issue") && !preview_rows.is_empty() {
-        let mut grid = col().w_full().gap(9.0);
+        let mut grid = col().w_full().gap(if home { 6.0 } else { 9.0 });
         for entry in preview_rows {
             let (Some(lbl), Some(before), Some(after)) = (
                 source_name(string(entry, "label")),
@@ -1853,20 +1858,26 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                 ),
             )
             .child(
-                ghost_icon(format!("approval-snooze-{id}"), "Snooze", ICON_CLOCK, t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::SnoozeItem {
-                                item_id: format!("approval:{id_snooze}"),
-                            },
-                        );
-                    },
-                ),
+                ghost_icon(
+                    format!("approval-snooze-{id}"),
+                    "Move to Later",
+                    ICON_CLOCK,
+                    t,
+                )
+                .press_on_return()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::SnoozeItem {
+                            item_id: format!("approval:{id_snooze}"),
+                        },
+                    );
+                }),
             )
             .child(
                 ghost_icon(format!("approval-deny-{id}"), "Decline", ICON_CLOSE, t)
+                    .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
@@ -2284,6 +2295,7 @@ mod tests {
             .init(move || state)
             .headless_runtime((1440.0, 1024.0), Env::default());
         rt.frame(0.0);
+        rt.click("queue-approval:launch-decisions");
         assert!(rt.find("review-missing-launch-decisions").is_some());
         let tree = rt.accessibility_tree();
         assert!(

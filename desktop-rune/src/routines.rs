@@ -7,8 +7,8 @@ use crate::{
     review_motion,
     state::{State, items, string},
     theme::{
-        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, action, button, card, content, ghost_icon,
-        icon, inline, input, label, paragraph, space, toggle,
+        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, WORKSPACE_TOP, action, button, card,
+        ghost_icon, icon, inline, input, label, paragraph, space, toggle,
     },
 };
 
@@ -213,10 +213,8 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
             .label(format!("Review {title}"))
             .help("Review run")
             .h(28.0)
-            .gap(4.0)
             .px(8.0)
             .child(label("Review", LABEL, t.ink))
-            .child(icon("M7.5 5l5 5-5 5", t.secondary).size(14.0, 14.0))
     } else {
         action(title, t)
             .key("details")
@@ -302,9 +300,14 @@ pub fn view(s: &State, t: Theme) -> El {
             .find(|routine| string(routine, "routine_id") == selected);
         return detail(s, routine, t);
     }
-    let mut body = content(720.0).pt(25.0).pb(16.0).gap(8.0);
+    let mut body = col()
+        .w_full()
+        .max_w(720.0)
+        .pt(WORKSPACE_TOP)
+        .pb(16.0)
+        .gap(8.0);
     if s.form_open {
-        return crate::scroll(review_motion::reveal_without_exit(
+        return crate::scroll_workspace(review_motion::reveal_without_exit(
             body.key("routines-create")
                 .child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
@@ -318,39 +321,70 @@ pub fn view(s: &State, t: Theme) -> El {
             t,
         ));
     }
-    body = body.child(
-        row()
-            .key("routine-index-heading")
-            .w_full()
-            .items_center()
-            .child(label("Routines", crate::theme::HERO, t.ink))
-            .child(space())
-            .child(
-                action("New routine", t)
-                    .help("New routine")
-                    .size(28.0, 28.0)
-                    .radius(10.0)
-                    .center()
-                    .fill(t.primary)
-                    .hover_fill(t.primary.alpha(0.85))
-                    .child(icon(ICON_PLUS, t.on_primary))
-                    .disabled(s.busy)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        start_form(s);
-                        tx.focus(FIELDS[0], true);
-                        tx.animated();
-                    }),
-            ),
-    );
-    if records.is_empty() {
-        let message = if !doc.is_null() {
-            "No routines yet."
-        } else if s.error.is_some() {
-            "Routines unavailable."
-        } else {
-            "Loading routines…"
-        };
-        body = body.child(label(message, BODY, t.secondary).key("routines-empty"));
+    let empty = records.is_empty() && !doc.is_null();
+    let create = |s: &mut State, tx: &mut Tx| {
+        start_form(s);
+        tx.focus(FIELDS[0], true);
+        tx.animated();
+    };
+    let mut index_heading = row()
+        .key("routine-index-heading")
+        .w_full()
+        .items_center()
+        .child(label("Routines", crate::theme::HERO, t.ink));
+    if !empty {
+        index_heading = index_heading.child(space()).child(
+            action("New routine", t)
+                .help("New routine")
+                .press_on_return()
+                .size(28.0, 28.0)
+                .radius(8.0)
+                .center()
+                .fill(t.primary)
+                .hover_fill(t.primary.alpha(0.85))
+                .child(icon(ICON_PLUS, t.on_primary))
+                .disabled(s.busy)
+                .on_press(create),
+        );
+    }
+    body = body.child(index_heading);
+    if empty {
+        body = body.child(
+            col()
+                .key("routines-empty")
+                .w_full()
+                .max_w(340.0)
+                .items_start()
+                .gap(12.0)
+                .pt(4.0)
+                .child(
+                    label(
+                        "Schedule something you do regularly, like a morning inbox recap.",
+                        BODY,
+                        t.secondary,
+                    )
+                    .wrap(),
+                )
+                .child(
+                    button("New routine", t, true)
+                        .press_on_return()
+                        .disabled(s.busy)
+                        .on_press(create),
+                ),
+        );
+    } else if records.is_empty() {
+        body = body.child(
+            label(
+                if s.error.is_some() {
+                    "Routines unavailable."
+                } else {
+                    "Loading routines…"
+                },
+                BODY,
+                t.secondary,
+            )
+            .key("routines-empty"),
+        );
         if s.error.is_some() {
             body = body.child(
                 ghost_icon(
@@ -366,35 +400,30 @@ pub fn view(s: &State, t: Theme) -> El {
             );
         }
     }
-    body = body.child(
-        col()
-            .key("routine-index-list")
-            .w_full()
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
-            .children(records.iter().enumerate().map(|(index, routine)| {
-                let id = string(routine, "routine_id");
-                let title = string(routine, "title");
-                let info = if needs_review(routine) {
-                    heading(routine, false, t)
-                } else {
-                    show_detail(id, title, false, t)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(heading(routine, false, t))
-                };
-                row()
-                    .w_full()
-                    .key(id)
-                    .py(10.0)
-                    .min_h(30.0)
-                    .gap(8.0)
-                    .items_center()
-                    .border_sides([if index == 0 { 0.0 } else { 1.0 }, 0.0, 0.0, 0.0], t.rule)
-                    .child(info)
-                    .child(schedule_controls(s, routine, t).shrink_by(0.0))
-            })),
-    );
-    crate::scroll(review_motion::reveal_without_exit(
+    body = body.child(col().key("routine-index-list").w_full().gap(4.0).children(
+        records.iter().map(|routine| {
+            let id = string(routine, "routine_id");
+            let title = string(routine, "title");
+            let info = if needs_review(routine) {
+                heading(routine, false, t)
+            } else {
+                show_detail(id, title, false, t)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(heading(routine, false, t))
+            };
+            row()
+                .w_full()
+                .key(id)
+                .py(4.0)
+                .min_h(32.0)
+                .gap(8.0)
+                .items_center()
+                .child(info)
+                .child(schedule_controls(s, routine, t).shrink_by(0.0))
+        }),
+    ));
+    crate::scroll_workspace(review_motion::reveal_without_exit(
         body.key("routines-index"),
         t,
     ))
@@ -413,24 +442,25 @@ fn back_interactively(s: &mut State, tx: &mut Tx) {
 }
 
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
-    let mut body =
-        content(650.0)
-            .pt(18.0)
-            .pb(16.0)
-            .gap(8.0)
-            .on_key_preview(|s: &mut State, event, tx| {
-                if !matches!(event.key, Key::Escape) {
-                    return false;
-                }
-                back_interactively(s, tx);
-                true
-            });
+    let mut body = col()
+        .w_full()
+        .max_w(720.0)
+        .pt(WORKSPACE_TOP)
+        .pb(16.0)
+        .gap(8.0)
+        .on_key_preview(|s: &mut State, event, tx| {
+            if !matches!(event.key, Key::Escape) {
+                return false;
+            }
+            back_interactively(s, tx);
+            true
+        });
     let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
         .size(28.0, 28.0)
         .on_press(back_interactively);
     let Some(routine) = routine else {
         body = body.child(back_button);
-        return crate::scroll(review_motion::reveal_without_exit(
+        return crate::scroll_workspace(review_motion::reveal_without_exit(
             body.key("routines-detail").child(label(
                 if s.doc("routines").is_null() && s.error.is_none() {
                     "Loading routine…"
@@ -485,7 +515,7 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     } else if !review {
         body = body.child(label("No runs yet.", BODY, t.secondary));
     }
-    crate::scroll(review_motion::reveal_without_exit(
+    crate::scroll_workspace(review_motion::reveal_without_exit(
         body.key("routines-detail"),
         t,
     ))
@@ -631,12 +661,12 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
         let title = if run["execution_status"] == "awaiting_approval" {
             "Review approval"
         } else {
-            "Open chat"
+            "Run details"
         };
         actions = actions.child(
             inline(title, t)
                 .disabled(s.busy || s.sending)
-                .on_press(move |s: &mut State| s.open_chat(Some(session.clone()))),
+                .on_press(move |s: &mut State| s.open_activity(session.clone())),
         );
     }
     if report {

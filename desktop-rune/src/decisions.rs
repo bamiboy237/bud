@@ -641,7 +641,7 @@ pub fn receipt(s: &State, receipt: &Value, t: Theme) -> Option<El> {
             .wrap_anywhere(),
         );
     }
-    if denied {
+    if denied && !s.in_activity() {
         let key = format!("manual-time-{id}");
         body = body
             .child(

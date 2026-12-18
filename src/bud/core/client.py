@@ -371,7 +371,7 @@ async def select_model(client: httpx.AsyncClient) -> str | None:
 MAX_STDIN_BYTES = 10 * 1024 * 1024  # 10MB
 
 
-async def headless_chat(base_url: str, session_id: str | None, *, new: bool = False) -> None:
+async def headless_chat(base_url: str, session_id: str | None) -> None:
     """Headless streaming client when stdin or stdout is non-interactive / piped."""
     # Read piped stdin if stdin is not a tty
     piped_input: str | None = None
@@ -401,12 +401,7 @@ async def headless_chat(base_url: str, session_id: str | None, *, new: bool = Fa
                     ),
                     configured[0] if configured else models_list[0]["id"],
                 )
-            if new:
-                res = await client.post(
-                    "/sessions", json={"session_id": uuid4().hex, "model": model}
-                )
-            else:
-                res = await client.post("/sessions/primary", json={"model": model})
+            res = await client.post("/sessions/primary", json={"model": model})
             res.raise_for_status()
             session_id = res.json()["session_id"]
         else:
@@ -417,10 +412,15 @@ async def headless_chat(base_url: str, session_id: str | None, *, new: bool = Fa
         if piped_input:
             # One-shot execution of piped input
             source = {"channel": "terminal", "client_id": "headless"}
-            await client.post(
+            response = await client.post(
                 f"/sessions/{session_id}/messages",
                 json={"text": piped_input, "message_id": uuid4().hex, "origin": source},
             )
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                print_http_error(error)
+                raise SystemExit(1) from None
 
             # Follow events until run ends or approval required
             last_seq = 0
@@ -501,7 +501,7 @@ async def headless_chat(base_url: str, session_id: str | None, *, new: bool = Fa
                 follower.cancel()
 
 
-async def chat(base_url: str, session_id: str | None, *, new: bool = False) -> None:
+async def chat(base_url: str, session_id: str | None) -> None:
     binary = tui_binary() if sys.stdin.isatty() and sys.stdout.isatty() else None
     if binary is None:
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -510,14 +510,13 @@ async def chat(base_url: str, session_id: str | None, *, new: bool = False) -> N
                 "Build it with: cargo build --release --manifest-path tui/Cargo.toml",
                 file=sys.stderr,
             )
-        await headless_chat(base_url, session_id, new=new)
+        await headless_chat(base_url, session_id)
         return
     args = [
         binary,
         "--url",
         base_url,
         *([session_id] if session_id else []),
-        *(["--new"] if new else []),
     ]
     # Hand the terminal to the Rust client; it restores the terminal on every exit path.
     os.execv(binary, args)
