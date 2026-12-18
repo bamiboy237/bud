@@ -60,6 +60,7 @@ def main():
                             "BUD_OFFLINE_ROOT": str(test_root),
                             "BUD_UI_STATE_PATH": str(test_root / "state.json"),
                             **({"BUD_REPLAY_SEED": str(seed)} if seed is not None else {}),
+                            **({"BUD_REPLAY_COMPACT": "1"} if os.getenv("BUD_REPLAY_COMPACT") else {}),
                             **(
                                 {"BUD_REPLAY_CAPTURE": os.environ["BUD_REPLAY_CAPTURE"]}
                                 if seed is not None and "BUD_REPLAY_CAPTURE" in os.environ

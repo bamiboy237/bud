@@ -187,12 +187,10 @@ fn offline_flow() {
             .iter()
             .any(|p| p["approval_id"] == declined_id)
     });
-    assert!(
-        rt.accessibility_tree()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.label() == Some("Declined"))
-    );
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|text| text.starts_with("Declined:"))
+    }));
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "Draft for approval.\n"
@@ -441,7 +439,18 @@ fn offline_approval_feedback() {
         });
         s.docs.insert("home", home);
     });
-    rt.frame(0.0);
+    let compact = std::env::var_os("BUD_REPLAY_COMPACT").is_some();
+    let size = if compact { (720, 510) } else { (1120, 780) };
+    if compact {
+        rt.set_viewport((size.0 as f32, size.1 as f32), 1.0);
+        rt.frame(0.0);
+        rt.click(&format!("queue-approval:{id}"));
+    }
+    // Measure the already-resting slot, not the preceding Home navigation.
+    for _ in 0..24 {
+        rt.frame(0.016);
+    }
+    let slot = format!("focus-approval:{id}");
     let ([x, y, w, h], _) = rt.presented(&key).unwrap();
     let click_twice = |runtime: &mut Runtime<State>| {
         for _ in 0..2 {
@@ -466,18 +475,21 @@ fn offline_approval_feedback() {
         rt.set_renderer_kind(rune::RendererKind::Cpu);
         cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
         let mut timeline = Vec::new();
-        for frame in 0..64 {
+        for frame in 0..108 {
             if frame == 16 {
                 click_twice(&mut rt);
             }
             rt.frame(1.0 / 24.0);
-            file.write_all(&paint_cpu_frame(&mut rt, (1120, 780)).unwrap())
+            file.write_all(&paint_cpu_frame(&mut rt, size).unwrap())
                 .unwrap();
             timeline.push(serde_json::json!({
                 "frame":frame, "ms":frame * 1000 / 24,
                 "approval_pending":rt.find(&key).is_some(),
                 "decision_receipt":rt.find("home-resolution-receipt").is_some(),
                 "next_card":rt.find("home-event").is_some(),
+                "prior_rect":rt.presented(&slot).map(|(rect, _)| rect),
+                "receipt_rect":rt.presented("home-resolution-receipt").map(|(rect, _)| rect),
+                "next_rect":rt.presented("home-event").map(|(rect, _)| rect),
             }));
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -489,7 +501,27 @@ fn offline_approval_feedback() {
         assert!(
             timeline
                 .iter()
+                .any(|f| f["decision_receipt"] == false && f["next_card"] == true)
+        );
+        assert!(
+            !timeline
+                .iter()
                 .any(|f| f["decision_receipt"] == true && f["next_card"] == true)
+        );
+        let point = |key: &str| -> [f64; 2] {
+            let rect = timeline.iter().find_map(|f| f[key].as_array()).unwrap();
+            [rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap()]
+        };
+        let prior = point("prior_rect");
+        let receipt = point("receipt_rect");
+        let settled = timeline.last().unwrap()["next_rect"].as_array().unwrap();
+        assert!(
+            (prior[0] - receipt[0]).abs() < 1.0 && (prior[1] - receipt[1]).abs() < 1.0,
+            "{prior:?} vs {receipt:?}"
+        );
+        assert!(
+            (prior[0] - settled[0].as_f64().unwrap()).abs() < 1.0
+                && (prior[1] - settled[1].as_f64().unwrap()).abs() < 1.0
         );
         std::fs::write(
             format!("{path}.json"),

@@ -135,7 +135,10 @@ fn queue_icon(kind: QueueKind, t: Theme) -> El {
 /// an approval control and cannot authorize, resend or replay an action.
 pub(crate) struct Receipt {
     label: &'static str,
-    advance_at: Option<f64>,
+    summary: String,
+    completion: Option<(String, String)>,
+    compact_detail: bool,
+    visible_at: Option<f64>,
     expires_at: f64,
 }
 
@@ -212,29 +215,83 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
         .get(idx + 1)
         .or_else(|| idx.checked_sub(1).and_then(|prev| ids.get(prev)))
         .cloned();
-    // Preserve explicit detail selection, but don't auto-navigate a compact
-    // queue into detail when the decision came from another client.
-    if s.home_selected.as_deref() == Some(id) {
-        s.home_selected = next.clone();
+    let compact_detail = s.home_selected.as_deref() == Some(id);
+    let queue = collect_queue(s, s.doc("home"));
+    let item = queue.iter().find(|item| item.id == id);
+    let summary = item.map_or_else(String::new, receipt_summary);
+    let completion = (label == "Approved")
+        .then(|| id.strip_prefix("approval:").zip(item))
+        .flatten()
+        .and_then(|(approval_id, item)| {
+            let copy = match string(item.data, "tool").to_ascii_lowercase().as_str() {
+                "send_email" | "gmail_send_email" | "gmail_reply_to_thread" => {
+                    format!("Sent email{}", summary.strip_prefix("Email").unwrap_or(""))
+                }
+                "create_event" | "googlecalendar_create_event" => {
+                    format!("Added to calendar: {summary}")
+                }
+                _ => return None,
+            };
+            Some((approval_id.to_owned(), copy))
+        });
+    if compact_detail {
+        s.home_selected = next;
         s.save_ui_state();
     }
-    let is_keyboard = tx.focus_visible();
+    // Never replace an already visible receipt with an unrelated background
+    // resolution. All decisions still apply to the authoritative queue.
+    if s.home_receipt.is_some() {
+        return false;
+    }
     let now = tx.clock();
-    let pause = Duration::from_millis(120);
+    let collapse = 0.28;
+    let visible_at = Some(now + collapse);
+    let expires_at = now + collapse + 2.0;
     s.home_receipt = Some(Receipt {
         label,
-        advance_at: (!is_keyboard).then_some(now + pause.as_secs_f64()),
-        expires_at: now + 1.35,
+        summary,
+        completion,
+        compact_detail,
+        visible_at,
+        expires_at,
     });
-    if is_keyboard {
-        tx.focus_when_shown("home-queue-title", true);
-        tx.instant();
-    } else {
-        tx.animated();
-        tx.wake_after(pause);
-    }
-    tx.wake_after(Duration::from_millis(1350));
+    tx.animated();
+    tx.wake_after(Duration::from_secs_f64(collapse));
+    tx.wake_after(Duration::from_secs_f64(expires_at - now));
     true
+}
+
+fn receipt_summary(item: &QueueItem<'_>) -> String {
+    let tool = string(item.data, "tool").to_ascii_lowercase();
+    let args = &item.data["args"];
+    if is_email_tool(string(item.data, "tool")) || tool == "gmail_create_email_draft" {
+        let (to, subject, _, _, _) = cards::email_origin(item.data);
+        return match (to.is_empty(), subject.is_empty()) {
+            (false, false) => format!("Email to {to} · {subject}"),
+            (false, true) => format!("Email to {to}"),
+            (true, false) => format!("Email · {subject}"),
+            (true, true) => "Email".into(),
+        };
+    }
+    if item.kind == QueueKind::Calendar || tool.contains("calendar") {
+        let title = field(args, "summary")
+            .or_else(|| field(args, "title"))
+            .or_else(|| field(item.data, "title"))
+            .unwrap_or("Calendar event");
+        return title.to_owned();
+    }
+    if item.kind == QueueKind::Decision {
+        let title = field(item.data, "title")
+            .and_then(cards::source_name)
+            .map_or_else(|| cards::clean_tool_title(&tool), str::to_owned);
+        let filename = matches!(tool.as_str(), "workspace_create" | "workspace_update")
+            .then(|| field(args, "path"))
+            .flatten()
+            .and_then(|path| path.rsplit('/').next())
+            .and_then(cards::source_name);
+        return filename.map_or_else(|| title.clone(), |file| format!("{title} · {file}"));
+    }
+    item.text.clone()
 }
 
 pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -244,23 +301,43 @@ pub(crate) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     };
     if now >= receipt.expires_at {
         s.home_receipt = None;
+        tx.animated();
         return true;
     }
-    if receipt.advance_at.is_some_and(|deadline| now >= deadline) {
-        receipt.advance_at = None;
+    if receipt.visible_at.is_some_and(|deadline| now >= deadline) {
+        receipt.visible_at = None;
         changed = true;
         tx.animated();
     }
     changed
 }
 
-fn review_receipt(receipt: &Receipt, t: Theme) -> El {
-    crate::review_motion::reveal(
-        label(receipt.label, HOME_META, t.secondary)
+fn review_receipt(receipt: &Receipt, snapshot: &Snapshot, t: Theme) -> El {
+    let completed = receipt.completion.as_ref().filter(|(approval_id, _)| {
+        snapshot
+            .transcript
+            .iter()
+            .flat_map(|turn| &turn.approval_receipts)
+            .any(|record| {
+                string(record, "approval_id") == approval_id
+                    && string(record, "decision") == "approved"
+                    && string(record, "status") == "confirmed"
+            })
+    });
+    let status = if let Some((_, text)) = completed {
+        text.clone()
+    } else if receipt.summary.is_empty() {
+        format!("{}.", receipt.label)
+    } else {
+        format!("{}: {}", receipt.label, receipt.summary)
+    };
+    review_motion::home_receipt(
+        label(&status, BODY, t.secondary)
             .key("home-resolution-receipt")
+            .w_full()
+            .wrap_anywhere()
             .role("status")
-            .label(receipt.label)
-            .shrink_by(0.0),
+            .label(&status),
         t,
     )
 }
@@ -526,13 +603,12 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         .iter()
         .copied()
         .find(|item| Some(item.id.as_str()) == selected_id && item.kind != QueueKind::Routine);
+    let receipt = s.home_receipt.as_ref();
     let detail = compact
-        && selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str()));
-    let advancing = !t.reduced_motion
-        && s.home_receipt
-            .as_ref()
-            .is_some_and(|receipt| receipt.advance_at.is_some());
-    let split = !compact && (selection.is_some() || advancing);
+        && (receipt.is_some_and(|receipt| receipt.compact_detail)
+            || selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str())));
+    let split = !compact && (selection.is_some() || receipt.is_some());
+    let advancing = receipt.is_some();
     let attention_count = active_queue.iter().filter(|item| !item.is_update()).count();
     let mut left_col = col().key("home-left").min_w(0.0).gap(12.0);
     if attention_count > 0 {
@@ -646,9 +722,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         tx.animated();
                         return;
                     }
-                    if let Some(receipt) = &mut st.home_receipt {
-                        receipt.advance_at = None;
-                    }
+                    st.home_receipt = None;
                     st.home_selected = Some(item_id.clone());
                     st.save_ui_state();
                     if compact {
@@ -764,6 +838,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     ghost_icon("review-back", "Back to queue", ICON_BACK, t)
                         .press_on_return()
                         .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.home_receipt = None;
                             if let Some(selected) = s.home_selected.take() {
                                 tx.focus(format!("queue-{selected}"), true);
                             }
@@ -772,7 +847,11 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         }),
                 )
                 .child(label(
-                    selection.map_or("", |item| review_heading(item.kind)),
+                    if advancing {
+                        "Review"
+                    } else {
+                        selection.map_or("", |item| review_heading(item.kind))
+                    },
                     HOME_META,
                     t.ink,
                 )),
@@ -787,11 +866,11 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .a11y_hidden(),
         );
     }
-    if compact
-        && (detail || advancing)
-        && let Some(receipt) = &s.home_receipt
+    if (detail || split)
+        && let Some(receipt) = receipt
+        && (receipt.visible_at.is_none() || t.reduced_motion)
     {
-        stack = stack.child(review_receipt(receipt, t));
+        stack = stack.child(review_receipt(receipt, &s.snapshot, t));
     }
     if let Some(item) = selection.filter(|_| (split || detail) && !advancing) {
         let panel =
@@ -868,20 +947,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .scroll(rune::ScrollSpec::default())
             .child(body.w_full().pb(24.0))
     };
-    let mut greeting = greeting_el(&greeting, t).key("home-greeting");
-    if (!compact || !(detail || advancing))
-        && let Some(receipt) = &s.home_receipt
-    {
-        greeting = row()
-            .key("home-greeting-and-receipt")
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(greeting.shrink().grow(1.0))
-            .child(review_receipt(receipt, t));
-    }
+    let greeting = greeting_el(&greeting, t).key("home-greeting");
     let content = if !split {
-        let panel = if detail || advancing {
+        let panel = if detail {
             stack
         } else {
             col()
@@ -1500,6 +1568,7 @@ fn confirmed_review_advances_only_after_the_receipt_beat() {
         let next = "approval-launch-decisions";
         let next_row = "queue-approval:launch-decisions";
         let original_y = rt.presented(next_row).unwrap().0[1];
+        let original = rt.presented("focus-approval:email-jordan").unwrap().0;
         assert!(rt.find(current).is_some());
         assert!(rt.find(next).is_none());
         rt.update(|s, tx| {
@@ -1542,41 +1611,67 @@ fn confirmed_review_advances_only_after_the_receipt_beat() {
             rt.find(current).is_none(),
             "removed review no longer owns buttons"
         );
-        assert!(rt.find("home-resolution-receipt").is_some());
-        assert_eq!(rt.find(next).is_some(), reduced);
+        assert_eq!(rt.find("home-resolution-receipt").is_some(), reduced);
+        assert!(rt.find(next).is_none());
         if !reduced {
             let first_y = rt.presented(next_row).unwrap().0[1];
-            assert!(
-                (first_y - original_y).abs() < 1.0,
-                "next row must not jump at the decision"
-            );
-            for _ in 0..5 {
-                rt.frame(0.01);
-            }
-            assert!(rt.find(next).is_none());
+            assert!((first_y - original_y).abs() < 1.0);
         }
-        for _ in 0..28 {
+        for _ in 0..25 {
             rt.frame(0.016);
         }
-        assert!(rt.find(next).is_some());
+        let receipt = rt.presented("home-resolution-receipt").unwrap().0;
+        assert!((original[0] - receipt[0]).abs() < 1.0);
+        assert!((original[1] - receipt[1]).abs() < 1.0);
+        assert!(rt.find(next).is_none());
         let after_y = rt.presented(next_row).unwrap().0[1];
-        assert!(after_y < original_y - 20.0, "next item must reflow upward");
-        assert!(
-            rt.accessibility_tree()
-                .nodes
-                .iter()
-                .any(|(_, node)| node.label() == Some("Approved"))
-        );
-        assert!(
-            !rt.accessibility_tree()
-                .nodes
-                .iter()
-                .any(|(_, node)| node.label() == Some("Sent"))
-        );
-        for _ in 0..90 {
+        assert!(after_y < original_y - 20.0, "next queue row reflows");
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label().is_some_and(|text| {
+                text.starts_with("Approved: Email to jordan.lee") && !text.contains("Sent")
+            })
+        }));
+        rt.update(|s, _| {
+            s.snapshot.transcript.push(
+                serde_json::from_value(json!({
+                    "role":"assistant", "text":"", "approval_receipts":[
+                        {"approval_id":"different", "decision":"approved", "status":"confirmed"},
+                        {"approval_id":"email-jordan", "decision":"approved", "status":"unknown"}
+                    ]
+                }))
+                .unwrap(),
+            );
+        });
+        rt.frame(0.016);
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|text| text.starts_with("Approved: Email to jordan.lee"))
+        }));
+        rt.update(|s, _| {
+            s.snapshot.transcript.last_mut().unwrap().approval_receipts[1]["status"] =
+                json!("confirmed");
+        });
+        rt.frame(0.016);
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|text| text.starts_with("Sent email to jordan.lee"))
+        }));
+        for _ in 0..100 {
             rt.frame(0.016);
+        }
+        assert!(rt.find("home-resolution-receipt").is_some());
+        assert!(rt.find(next).is_none());
+        for _ in 0..55 {
+            rt.frame(0.016);
+            assert!(
+                rt.presented("focus-approval:launch-decisions")
+                    .is_none_or(|(rect, _)| { rect[1] >= original[1] - 1.0 })
+            );
         }
         assert!(rt.find("home-resolution-receipt").is_none());
+        let incoming = rt.presented("focus-approval:launch-decisions").unwrap().0;
+        assert!((original[0] - incoming[0]).abs() < 1.0);
+        assert!((original[1] - incoming[1]).abs() < 1.0);
     }
 }
 
@@ -1611,18 +1706,20 @@ fn compact_decline_releases_last_card_and_shows_empty_without_replaying() {
         assert!(!s.apply_live_event(approval(), Some(Snapshot::default()), tx));
     });
     rt.frame(0.0);
-    assert!(rt.find("home-empty-chat").is_some());
+    assert!(rt.find("home-empty-chat").is_none());
     assert!(rt.find("email-deny-email-jordan").is_none());
-    assert!(
-        rt.accessibility_tree()
-            .nodes
-            .iter()
-            .any(|(_, node)| node.label() == Some("Declined"))
-    );
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|text| text.starts_with("Declined: Email to "))
+    }));
+    for _ in 0..160 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("home-empty-chat").is_some());
 }
 
 #[test]
-fn rapid_distinct_decisions_replace_the_one_receipt_and_do_not_leave_history() {
+fn rapid_distinct_decisions_keep_only_one_receipt_and_do_not_leave_history() {
     let mut rt = crate::app()
         .init(|| {
             let mut s = State::default();
@@ -1642,39 +1739,37 @@ fn rapid_distinct_decisions_replace_the_one_receipt_and_do_not_leave_history() {
                 pending_approvals: s.snapshot.pending_approvals[1..].to_vec(),
                 ..Snapshot::default()
             };
-            assert!(s.apply_live_event(
-                crate::api::Event {
-                    kind: kind.into(),
-                    data: json!({"approval_id":id}),
-                    seq,
-                    live: false,
-                },
-                Some(snapshot),
-                tx
-            ));
+            assert_eq!(
+                s.apply_live_event(
+                    crate::api::Event {
+                        kind: kind.into(),
+                        data: json!({"approval_id":id}),
+                        seq,
+                        live: false,
+                    },
+                    Some(snapshot),
+                    tx
+                ),
+                seq == 1
+            );
         });
         rt.frame(0.016);
-        assert_eq!(
-            rt.elements()
-                .iter()
-                .filter(|node| node.key.as_deref() == Some("home-resolution-receipt"))
-                .count(),
-            1
-        );
     }
-    let tree = rt.accessibility_tree();
-    assert!(
-        tree.nodes
+    for _ in 0..25 {
+        rt.frame(0.016);
+    }
+    assert_eq!(
+        rt.elements()
             .iter()
-            .any(|(_, node)| node.label() == Some("Declined"))
+            .filter(|node| node.key.as_deref() == Some("home-resolution-receipt"))
+            .count(),
+        1
     );
-    assert!(
-        !tree
-            .nodes
-            .iter()
-            .any(|(_, node)| node.label() == Some("Approved"))
-    );
-    for _ in 0..90 {
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|text| text.starts_with("Approved: Email to "))
+    }));
+    for _ in 0..145 {
         rt.frame(0.016);
     }
     assert!(rt.find("home-resolution-receipt").is_none());

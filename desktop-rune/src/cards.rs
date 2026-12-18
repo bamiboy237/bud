@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-fn clean_tool_title(tool: &str) -> String {
+pub(crate) fn clean_tool_title(tool: &str) -> String {
     match tool {
         "GMAIL_SEND_EMAIL" | "gmail_send_email" | "send_email" => "Send email".into(),
         "GMAIL_REPLY_TO_THREAD" => "Reply".into(),
@@ -914,7 +914,7 @@ fn addresses(value: &Value) -> String {
     )
 }
 
-fn email_origin(item: &Value) -> (String, String, String, String, Option<String>) {
+pub(crate) fn email_origin(item: &Value) -> (String, String, String, String, Option<String>) {
     let preview = &item["preview"];
     let args = &item["args"];
     let to = [
