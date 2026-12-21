@@ -254,3 +254,86 @@ pub fn capture_app(path: &Path) -> Result<(), Box<dyn Error>> {
     )?;
     Ok(())
 }
+
+/// Real native gallery capture. Search queries are local sample input and the
+/// animation controls are clicked through Rune's pointer queue.
+pub fn capture_icons(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (960, 600);
+    const FRAMES: u32 = 528;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut state = State::default();
+            crate::icon_gallery::preview(&mut state);
+            state
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    let mut timeline = Vec::new();
+    for frame in 0..FRAMES {
+        let event = match frame {
+            33 => {
+                click(&mut rt, "gallery-icon-speed")?;
+                Some("Replay Send at half speed")
+            }
+            150 | 240 | 330 => {
+                let input = match frame {
+                    150 => "search",
+                    240 => "bell",
+                    _ => "settings",
+                };
+                rt.update(move |s, _| {
+                    s.fields.insert(
+                        crate::icon_gallery::SEARCH.into(),
+                        rune::TextEdit::new(input),
+                    );
+                });
+                Some(input)
+            }
+            163 => {
+                click(&mut rt, "gallery-icon-search")?;
+                Some("Select Search")
+            }
+            253 => {
+                click(&mut rt, "gallery-icon-bell")?;
+                Some("Select Bell")
+            }
+            343 => {
+                click(&mut rt, "gallery-icon-settings")?;
+                Some("Select Settings")
+            }
+            418 => {
+                rt.update(|s, _| {
+                    *s = State::default();
+                    chat::preview(s);
+                    s.draft = rune::TextEdit::new("Can you pull up my notes for tomorrow?");
+                });
+                Some("Production chat composer")
+            }
+            472 => {
+                rt.update(|s, _| {
+                    *s = State::default();
+                    chat::preview_review(s, "awaiting-approval");
+                });
+                Some("Production email review")
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            timeline.push(json!({"frame":frame,"event":event}));
+        }
+        rt.frame(1. / f64::from(FPS));
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    fs::write(
+        path.join("capture.json"),
+        serde_json::to_vec_pretty(&json!({
+            "width": SIZE.0, "height": SIZE.1, "fps": FPS, "frames": FRAMES,
+            "timeline": timeline, "source": "Native Rune CPU runtime, local gallery and app fixtures"
+        }))?,
+    )?;
+    Ok(())
+}

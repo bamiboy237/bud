@@ -35,7 +35,8 @@ pub const ICON_OPEN: &str = "M8 4H4v12h12v-4 M10 10l6-6 M10.5 4H16v5.5";
 pub const ICON_COPY: &str = "M7 7h10v10H7z M13 5V3H3v10h2";
 pub const ICON_BACK: &str = "M12.5 4.5L7 10l5.5 5.5";
 pub const CHECK: &str = "M4.75 10.5L8.25 14L15.25 6.5";
-pub const ICON_SEND: &str = "M17 3L3 8.75L9.25 10.75L11.25 17L17 3Z M9.25 10.75L17 3";
+static SEND_ICON: rune::Icon =
+    rune::Icon::svg("send", include_str!("../assets/icons-in-motion/send.svg"));
 pub const ICON_MAIL: &str = "M2.75 7C2.75 5.76 3.76 4.75 5 4.75H15C16.24 4.75 17.25 5.76 17.25 7V13C17.25 14.24 16.24 15.25 15 15.25H5C3.76 15.25 2.75 14.24 2.75 13V7Z M3.5 6.25L10 10.75L16.5 6.25";
 pub const ICON_CALENDAR: &str = "M3.25 6.5C3.25 5.26 4.26 4.25 5.5 4.25H14.5C15.74 4.25 16.75 5.26 16.75 6.5V14.5C16.75 15.74 15.74 16.75 14.5 16.75H5.5C4.26 16.75 3.25 15.74 3.25 14.5V6.5Z M3.25 8.25H16.75 M7 2.75V5.25 M13 2.75V5.25";
 pub const ICON_CHECK_CIRCLE: &str =
@@ -43,7 +44,6 @@ pub const ICON_CHECK_CIRCLE: &str =
 pub const ICON_CLOCK: &str =
     "M16.75 10a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z M10 6.5V10L12.5 11.5";
 pub const ICON_COMMENT: &str = "M3.75 6.5C3.75 5.12 4.87 4 6.25 4H13.75C15.13 4 16.25 5.12 16.25 6.5V11.5C16.25 12.88 15.13 14 13.75 14H8.5L4.75 16.5V13.6C4.12 13.14 3.75 12.37 3.75 11.5V6.5Z";
-pub const ICON_VIDEO: &str = "M2.75 7.5C2.75 6.4 3.65 5.5 4.75 5.5H10.5C11.6 5.5 12.5 6.4 12.5 7.5V12.5C12.5 13.6 11.6 14.5 10.5 14.5H4.75C3.65 14.5 2.75 13.6 2.75 12.5V7.5Z M12.5 8.75L16.75 6.5V13.5L12.5 11.25";
 pub const ICON_COMPOSE: &str = "M11 4.25H5.75C4.65 4.25 3.75 5.15 3.75 6.25V14.25C3.75 15.35 4.65 16.25 5.75 16.25H13.75C14.85 16.25 15.75 15.35 15.75 14.25V9 M9.25 10.75L15.75 4.25";
 pub const ICON_SLIDERS: &str = "M3.75 6.5H16.25 M3.75 13.5H16.25 M9.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z M14.5 13.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z";
 pub const ICON_FILE: &str = "M5.25 3.5h5.5l4 4v9h-9.5z M10.75 3.5v4h4";
@@ -598,17 +598,33 @@ pub fn button(title: impl Into<String>, t: Theme, primary: bool) -> El {
         ))
 }
 
-pub fn primary_icon(key: impl Into<String>, title: &str, path: &str, t: Theme) -> El {
+fn primary_icon_frame(key: impl Into<String>, title: &str, t: Theme) -> El {
     icon_control(key, title.to_owned(), t)
         .size(44.0, 32.0)
         .fill(t.primary)
         .hover_fill(t.primary.alpha(0.90))
         .press_fill(t.primary.alpha(0.80))
-        .child(icon_sized(path, t.icon.md, t.icon.stroke, t.on_primary))
+}
+
+pub fn primary_icon(key: impl Into<String>, title: &str, path: &str, t: Theme) -> El {
+    primary_icon_frame(key, title, t).child(icon_sized(
+        path,
+        t.icon.md,
+        t.icon.stroke,
+        t.on_primary,
+    ))
+}
+
+pub fn send_glyph(t: Theme, color: Color) -> El {
+    rune::icon(&SEND_ICON, t.icon.md)
+        .color(color)
+        .a11y_hidden()
+        .shrink_by(0.0)
 }
 
 pub fn primary_send(key: impl Into<String>, title: &str, t: Theme, enabled: bool) -> El {
-    let control = primary_icon(key, title, ICON_SEND, t)
+    let control = primary_icon_frame(key, title, t)
+        .child(send_glyph(t, t.on_primary))
         .disabled(!enabled)
         .press_on_return();
     if enabled && !t.reduced_motion {

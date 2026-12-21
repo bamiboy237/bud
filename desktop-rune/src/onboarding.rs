@@ -6,9 +6,9 @@ use crate::{
     review_motion::reveal_without_exit,
     state::{Page, State, string},
     theme::{
-        CHECK, HERO, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_FORWARD, ICON_LOCK, ICON_OPEN,
-        ICON_PLUS, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action, button,
-        content, ghost_icon, icon, input, label, paragraph, space,
+        CHECK, HERO, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_OPEN, ICON_PLUS, ICON_REFRESH, LABEL,
+        META, ROW_TITLE, Theme, WORKSPACE_TOP, action, button, content, ghost_icon, input, label,
+        paragraph, space,
     },
 };
 
@@ -457,8 +457,7 @@ fn provider_choices(s: &State, t: Theme) -> El {
                     .px(8.0)
                     .key(format!("choose-{key}"))
                     .child(label(name, LABEL, t.ink))
-                    .child(space())
-                    .child(icon(ICON_FORWARD, t.secondary))
+                    .press_on_return()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         reset_step(s);
                         s.setup_step = SetupStep::Key(key.clone());
@@ -616,12 +615,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                 .key("api-key-error")
                 .wrap_anywhere()
         } else {
-            row()
-                .key("api-key-storage")
-                .gap(5.0)
-                .items_center()
-                .child(icon(ICON_LOCK, t.muted))
-                .child(label("Stored on this Bud server.", META, t.secondary))
+            label("Stored on this Bud server.", META, t.secondary).key("api-key-storage")
         })
         .child(if let Some(configured) = settings {
             row()

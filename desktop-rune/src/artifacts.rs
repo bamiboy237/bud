@@ -20,8 +20,8 @@ use crate::{
     state::{Page, State, string},
     theme::{
         BODY, CHECK, ICON_CLOSE, ICON_FILE, ICON_IMAGE, LABEL, META, MICRO, ROW_TITLE, TITLE,
-        Theme, action, badge, button, card, ghost_icon, hairline, icon, inline, label, paragraph,
-        space,
+        Theme, action, badge, card, ghost_icon, hairline, icon, inline, label, paragraph,
+        primary_icon, space,
     },
 };
 
@@ -412,17 +412,14 @@ fn product_link(raw: &str, icon_for: Option<usize>, t: Theme) -> Option<El> {
     let control = if let Some(i) = icon_for {
         ghost_icon(format!("product-link-{i}"), &title, EXTERNAL, t).radius(14.0)
     } else {
-        button("View product", t, true)
-            .key("product-link")
-            .label(&title)
+        primary_icon("product-link", &title, EXTERNAL, t)
             .h(36.0)
             .radius(9.0)
-            .gap(6.0)
-            .child(icon(EXTERNAL, t.on_primary))
     };
     Some(
         control
-            .help(url.as_str().to_owned())
+            .help(format!("{title}: {url}"))
+            .press_on_return()
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 let result = tx.open_url_redacted_then(url.as_str(), |s: &mut State, result, _| {
                     if result.is_err() {

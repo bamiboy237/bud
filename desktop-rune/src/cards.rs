@@ -246,7 +246,7 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
         .px(4.0)
         .gap(6.0)
         .expanded(open)
-        .child(icon(ICON_CHECK_CIRCLE, t.good).size(13.0, 13.0))
+        .child(icon(ICON_CHECK_CIRCLE, t.good).size(t.icon.sm, t.icon.sm))
         .child(label(title, META, t.secondary).min_w(0.0).truncate_fade())
         .child(
             icon(CHEVRON, t.secondary)
@@ -1585,8 +1585,8 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 t,
             )
             .key(format!("email-original-{id}"))
-            .a11y_selected(expanded)
-            .child(icon(CHEVRON, t.secondary).size(13.0, 13.0))
+            .expanded(expanded)
+            .press_on_return()
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 dispatch(
                     st,

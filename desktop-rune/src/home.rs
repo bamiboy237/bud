@@ -11,8 +11,8 @@ use crate::{
     state::{Page, Snapshot, State, items, string},
     theme::{
         BODY, CARD_HEAD, CHECK, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOCK,
-        ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, ICON_VIDEO, LABEL, META, ROW_TITLE,
-        Theme, WORKSPACE_COLUMN_GAP, WORKSPACE_TOP, action, button, card, ghost_icon, icon, label,
+        ICON_COMMENT, ICON_MAIL, ICON_REFRESH, ICON_UNDO, LABEL, META, ROW_TITLE, Theme,
+        WORKSPACE_COLUMN_GAP, WORKSPACE_TOP, action, button, card, ghost_icon, icon, label,
         workspace_frame,
     },
 };
@@ -1044,15 +1044,9 @@ fn calendar_card(event: &Value, t: Theme) -> El {
     }
     if let Some(location) = field(event, "location") {
         meta = meta.child(
-            row()
-                .gap(5.0)
-                .items_center()
-                .child(icon(ICON_VIDEO, t.secondary))
-                .child(
-                    label(location, META, t.secondary)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                ),
+            label(location, META, t.secondary)
+                .min_w(0.0)
+                .wrap_anywhere(),
         );
     }
 

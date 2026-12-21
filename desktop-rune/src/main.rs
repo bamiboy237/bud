@@ -11,6 +11,8 @@ mod decisions;
 mod file_flow;
 mod gallery;
 mod home;
+mod icon_gallery;
+mod icon_motion;
 #[cfg(debug_assertions)]
 mod motion_demo;
 mod motion_hold;
@@ -370,6 +372,8 @@ fn spec() -> AppSpec<State> {
             ("chat-code", chat::preview_code),
             ("routines", routines::preview),
             ("gallery", gallery::preview_dark),
+            ("gallery-icons", icon_gallery::preview),
+            ("gallery-icons-light", icon_gallery::preview_light),
             ("gallery-light", gallery::preview_light),
             ("gallery-states-light", gallery::preview_states_light),
             ("gallery-states-dark", gallery::preview_states_dark),
@@ -499,6 +503,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .next()
             .ok_or("Expected an output directory for --demo-motion.")?;
         return motion_demo::capture(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-icon-motion")) {
+        let path = args
+            .next()
+            .ok_or("Expected an output directory for --demo-icon-motion.")?;
+        return motion_demo::capture_icons(Path::new(&path));
     }
     #[cfg(debug_assertions)]
     if command.as_deref() == Some(std::ffi::OsStr::new("--demo-app-motion")) {

@@ -256,6 +256,7 @@ pub struct State {
     pub fields: HashMap<String, TextEdit>,
     pub choices: HashMap<String, Vec<String>>,
     pub flags: HashSet<String>,
+    pub(crate) icon_preview: crate::icon_gallery::Preview,
     pub receipt_grants: HashMap<(String, String), String>,
     pub routine_triggers: HashMap<String, String>,
     pub form_open: bool,
