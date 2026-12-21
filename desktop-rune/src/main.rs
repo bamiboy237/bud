@@ -35,7 +35,9 @@ use std::path::Path;
 
 use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
-use state::{Page, State, items, string};
+#[cfg(test)]
+use state::string;
+use state::{Page, State, items};
 use theme::{
     BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, ghost_icon, icon_button, label,
     space,
@@ -129,24 +131,14 @@ fn sidebar(s: &State, t: Theme) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
-    let theme = Theme::new(appearance, cx.system_dark());
+    let theme = Theme::new(appearance, cx.system_dark()).compact_workspace();
     let account_setup = s.needs_onboarding || s.onboarding_open;
-    let aether_sheet = s.needs_onboarding
-        && !theme.dark
-        && !matches!(string(appearance, "theme"), "paper" | "stone");
-    let theme = if aether_sheet {
-        theme.aether_sheet()
-    } else if s.needs_onboarding {
-        theme
-    } else {
-        theme.compact_workspace()
-    };
     let t = theme.accessibility(
         cx.system_reduced_motion(),
         cx.system_reduced_transparency(),
         cx.system_increased_contrast(),
     );
-    let width = cx.window_size().0;
+    let (width, height) = cx.window_size();
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -160,7 +152,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 button("Connect", t, true).on_press(State::connect)
             })
     } else if s.needs_onboarding || s.onboarding_open {
-        onboarding::view(s, t).key("onboarding-page")
+        onboarding::view(s, t, height).key("onboarding-page")
     } else {
         match s.page {
             Page::Home => home::view(s, t, width < 840.0).key("home-page"),
@@ -209,6 +201,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if let Some(error) = &s.error
+        && !s.needs_onboarding
         && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
     {
         panel = panel.child(
@@ -279,7 +272,10 @@ fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn spec() -> AppSpec<State> {
     AppSpec {
-        poll: Some(home::poll),
+        poll: Some(|s, now, tx| {
+            let composer = chat::poll_send_motion(s, now);
+            home::poll(s, now, tx) || composer
+        }),
         min_size: Some((720.0, 510.0)),
         fonts: &[
             include_bytes!("../assets/fonts/InstrumentSans.ttf"),
@@ -398,15 +394,7 @@ fn spec() -> AppSpec<State> {
             ("onboarding-accounts", |s| {
                 onboarding::preview(s, "accounts")
             }),
-            ("settings-integrations", |s| {
-                settings::preview(s);
-                s.tab = state::Tab::Integrations;
-                s.docs.insert(
-                    "connections",
-                    serde_json::json!({"statuses":{"gmail":"ACTIVE"}}),
-                );
-                s.docs.insert("onboarding", serde_json::json!({"keys":{}}));
-            }),
+            ("settings-integrations", settings::preview_integrations),
             ("settings-computers", |s| {
                 settings::preview(s);
                 s.tab = state::Tab::Computers;
@@ -503,6 +491,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .next()
             .ok_or("Expected an output directory for --demo-motion.")?;
         return motion_demo::capture(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-settings-send")) {
+        let path = args
+            .next()
+            .ok_or("Expected a directory for --demo-settings-send.")?;
+        return motion_demo::capture_settings_send(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-setup-motion")) {
+        let path = args
+            .next()
+            .ok_or("Expected an output directory for --demo-setup-motion.")?;
+        return motion_demo::capture_setup(Path::new(&path));
     }
     #[cfg(debug_assertions)]
     if command.as_deref() == Some(std::ffi::OsStr::new("--demo-icon-motion")) {
@@ -611,11 +613,6 @@ mod tests {
         ] {
             assert_eq!(actual.hex(), expected);
         }
-        let sheet = light.aether_sheet();
-        assert_eq!(sheet.rail.hex(), "#f7f3ebff");
-        assert_eq!(sheet.canvas.hex(), "#ffffffff");
-        assert_eq!(sheet.selected.hex(), "#ffffffff");
-        assert_eq!(sheet.canvas_border.hex(), "#bcb9afb3");
         let dark = Theme::new(&serde_json::json!({"theme":"studio","mode":"dark"}), false);
         for (foreground, background) in [
             (dark.ink, dark.user_bubble),

@@ -50,6 +50,16 @@ pub fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(catalog_from_data)
 }
 
+/// The only production clip in the composer. Keep it small, without loading
+/// and parsing the full design catalog when a user sends their first message.
+pub fn send_motion() -> &'static MotionIcon {
+    static SEND: OnceLock<MotionIcon> = OnceLock::new();
+    SEND.get_or_init(|| {
+        serde_json::from_str(include_str!("../assets/icons-in-motion/send-motion.json"))
+            .expect("valid bundled send animation")
+    })
+}
+
 pub fn lookup(name: &str) -> Option<&'static MotionIcon> {
     let icons = &catalog().icons;
     icons

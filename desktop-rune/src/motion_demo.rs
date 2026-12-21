@@ -337,3 +337,124 @@ pub fn capture_icons(path: &Path) -> Result<(), Box<dyn Error>> {
     )?;
     Ok(())
 }
+
+/// Native setup playback with local sign-in receipts. The demo never opens
+/// a browser, contacts a provider, or types a real key.
+pub fn capture_setup(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (840, 540);
+    const FRAMES: u32 = 408;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut state = State::default();
+            crate::onboarding::preview(&mut state, "welcome");
+            state.snapshot = Default::default();
+            state
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    let mut timeline = Vec::new();
+    for frame in 0..FRAMES {
+        let event = match frame {
+            48 => {
+                click(&mut rt, "Use an API key")?;
+                Some("Choose the API key route")
+            }
+            100 => {
+                click(&mut rt, "choose-OPENAI_API_KEY")?;
+                Some("Open the secure API key editor")
+            }
+            153 | 180 => {
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                Some("Back with Escape")
+            }
+            226 | 285 | 345 => {
+                let status = match frame {
+                    226 => "waiting",
+                    285 => "connecting",
+                    _ => "connected",
+                };
+                rt.update(move |s, tx| {
+                    let mut doc = s.doc("onboarding").clone();
+                    doc["needs_onboarding"] = json!(status != "connected");
+                    doc["chatgpt"] =
+                        json!({"status": status, "url": "https://example.invalid/sign-in"});
+                    s.apply_onboarding(doc, tx);
+                });
+                Some(status)
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            timeline.push(json!({"frame": frame, "event": event}));
+        }
+        rt.frame(1. / f64::from(FPS));
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    fs::write(
+        path.join("capture.json"),
+        serde_json::to_vec_pretty(&json!({
+            "width": SIZE.0, "height": SIZE.1, "fps": FPS, "frames": FRAMES,
+            "timeline": timeline, "source": "Native Rune CPU runtime; isolated setup fixture"
+        }))?,
+    )?;
+    Ok(())
+}
+
+/// Actual Rune views and controls, with private-free settings and a local
+/// accepted-send fixture. The backend send itself is exercised in test_offline.
+pub fn capture_settings_send(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (960, 620);
+    const FRAMES: u32 = 350;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut s = State::default();
+            crate::settings::preview_integrations(&mut s);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    for frame in 0..FRAMES {
+        match frame {
+            48 => click(&mut rt, "select-COMPOSIO_API_KEY")?,
+            88 => click(&mut rt, "Cancel")?,
+            114 => click(&mut rt, "settings-subsection-back")?,
+            132 => click(&mut rt, "Appearance")?,
+            185 => {
+                rt.update(|s, tx| {
+                    s.docs.insert("routines", json!({"routines":[]}));
+                    crate::navigate_ui(s, tx, crate::state::Page::Routines);
+                });
+            }
+            215 => click(&mut rt, "New routine")?,
+            245 => rt.update(|s, tx| {
+                crate::navigate_ui(s, tx, crate::state::Page::Chat);
+                s.snapshot = Default::default();
+                s.draft = rune::TextEdit::new("Checking Bud");
+            }),
+            294 => rt.update(|s, tx| {
+                s.draft = rune::TextEdit::default();
+                s.show_accepted_send(tx);
+            }),
+            _ => (),
+        }
+        let rate = if (294..=325).contains(&frame) {
+            96.0
+        } else {
+            f64::from(FPS)
+        };
+        rt.frame(1.0 / rate);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    Ok(())
+}

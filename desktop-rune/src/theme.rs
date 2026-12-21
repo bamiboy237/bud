@@ -21,7 +21,6 @@ pub const KPI: TextStyle = TextStyle::new(24.0, 400.0)
     .lh(28.0)
     .features("tnum");
 pub const TITLE: TextStyle = TextStyle::new(19.0, 500.0).lh(26.0);
-pub const HERO: TextStyle = TextStyle::new(32.0, 500.0).tracking(-0.64).lh(38.0);
 pub const MARKDOWN_WEIGHT: f32 = 500.0;
 pub const CHEVRON: &str = "M5 8l5 5 5-5";
 pub const ICON_UP: &str = "M10 16V4 M5.5 8.5L10 4l4.5 4.5";
@@ -409,17 +408,6 @@ impl Theme {
         };
         self.elevation.card_y = 1.0;
         self.elevation.card_blur = 6.0;
-        self
-    }
-
-    pub fn aether_sheet(mut self) -> Self {
-        if !self.dark {
-            self.rail = hex_color(0xF7F3EB);
-            self.canvas = self.card;
-            self.selected = self.card;
-            self.canvas_border = self.strong_rule.alpha(0.7);
-            self.rule = self.canvas_border;
-        }
         self
     }
 

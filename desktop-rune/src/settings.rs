@@ -59,9 +59,9 @@ pub fn view(s: &State, t: Theme) -> El {
         Tab::General => general(s, t).key("general-tab"),
         Tab::Appearance => appearance(s, t).key("appearance-tab"),
         Tab::Permissions => permissions(s, t).key("permissions-tab"),
-        Tab::Integrations => {
-            subsection("Connected apps", integrations(s, t), t).key("integrations-tab")
-        }
+        Tab::Integrations => subsection("Connected apps", integrations(s, t), t)
+            .key("integrations-tab")
+            .max_w(424.0),
         Tab::Memory => memory(s, t).key("memory-tab"),
         Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
     };
@@ -180,7 +180,7 @@ fn subsection(title: &str, body: El, t: Theme) -> El {
                             _ => return,
                         };
                         s.select_tab(destination);
-                        tx.focus(focus, true);
+                        tx.focus(focus, tx.focus_visible());
                         tx.animated();
                     }),
                 )
@@ -289,7 +289,7 @@ fn permissions(s: &State, t: Theme) -> El {
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Integrations);
-                    tx.focus("settings-subsection-back", true);
+                    tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
                 }),
                 t,
@@ -305,7 +305,7 @@ fn permissions(s: &State, t: Theme) -> El {
                 )
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Computers);
-                    tx.focus("settings-subsection-back", true);
+                    tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
                 }),
                 t,
@@ -355,36 +355,33 @@ fn appearance(s: &State, t: Theme) -> El {
     let current = &s.doc("settings")["appearance"];
     let preset = current["theme"].as_str().unwrap_or("studio");
     let mode = current["mode"].as_str().unwrap_or("light");
-    section(
-        "Theme",
-        [
-            pair(
+    group([
+        pair(
+            "Color mode",
+            "",
+            preference_options(
                 "Color mode",
-                "",
-                preference_options(
-                    "Color mode",
-                    "mode",
-                    mode,
-                    [("System", "system"), ("Light", "light"), ("Dark", "dark")],
-                    t,
-                ),
+                "mode",
+                mode,
+                [("System", "system"), ("Light", "light"), ("Dark", "dark")],
                 t,
             ),
-            pair(
+            t,
+        ),
+        pair(
+            "Theme",
+            "",
+            preference_options(
                 "Theme",
-                "",
-                preference_options(
-                    "Theme",
-                    "theme",
-                    preset,
-                    [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
-                    t,
-                ),
+                "theme",
+                preset,
+                [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
                 t,
             ),
-        ],
-        t,
-    )
+            t,
+        ),
+    ])
+    .max_w(424.0)
 }
 
 fn preference_options(
@@ -424,39 +421,42 @@ fn integrations(s: &State, t: Theme) -> El {
         );
     }
     let doc = s.doc("connections");
-    let mut pane = col().w_full().gap(12.0);
+    let mut pane = col().key("connected-apps-content").w_full().gap(12.0);
     if doc.is_null() {
         pane = pane.child(loading(s, "connections", t));
     } else {
         let rows = [("gmail", "Gmail"), ("calendar", "Google Calendar")].map(|(toolkit, name)| {
             let status = string(&doc["statuses"], toolkit);
             let control = if status == "ACTIVE" {
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .child(dot(t.good, 6.0))
-                    .child(label("Connected", META, t.secondary))
+                label("Connected", META, t.good)
             } else if matches!(status, "" | "UNAVAILABLE") {
                 label("Unavailable", META, t.secondary)
             } else {
                 let resume = status == "CONNECT_REQUESTED";
                 let verb = if resume { "Continue" } else { "Connect" };
-                button(verb, t, false)
-                    .key(format!("connect-{toolkit}"))
-                    .label(format!("{verb} {name} sign-in"))
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| {
-                        s.mutate(
-                            Method::POST,
-                            format!("connections/{toolkit}/connect"),
-                            Some(json!({"resume":resume, "refresh":resume})),
-                            None,
-                            |s, doc, tx| {
-                                crate::onboarding::open_link(s, tx, string(&doc, "url"));
-                                s.load("connections");
-                            },
-                        )
-                    })
+                ghost_icon(
+                    format!("connect-{toolkit}"),
+                    format!("{verb} {name} sign-in"),
+                    crate::theme::ICON_OPEN,
+                    t,
+                )
+                .press_on_return()
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| {
+                    if s.busy {
+                        return;
+                    }
+                    s.mutate(
+                        Method::POST,
+                        format!("connections/{toolkit}/connect"),
+                        Some(json!({"resume":resume, "refresh":resume})),
+                        None,
+                        |s, doc, tx| {
+                            crate::onboarding::open_link(s, tx, string(&doc, "url"));
+                            s.load("connections");
+                        },
+                    )
+                })
             };
             pair(
                 name,
@@ -474,7 +474,7 @@ fn integrations(s: &State, t: Theme) -> El {
                 row()
                     .items_center()
                     .w_full()
-                    .child(label("Accounts", ROW_TITLE, t.ink).grow(1.0))
+                    .child(label("Accounts", META, t.secondary).grow(1.0))
                     .child(refresh("connections", t)),
             )
             .child(group(rows));
@@ -595,6 +595,24 @@ pub fn preview(s: &mut State) {
     );
 }
 
+pub fn preview_integrations(s: &mut State) {
+    preview_permissions(s);
+    s.tab = Tab::Integrations;
+    s.docs.insert(
+        "settings",
+        json!({"appearance":{"theme":"studio","mode":"dark"}}),
+    );
+    s.docs.insert("runtime", json!({"mode":"live"}));
+    s.docs.insert(
+        "connections",
+        json!({"statuses":{"gmail":"DISCONNECTED","calendar":"CONNECT_REQUESTED"}}),
+    );
+    s.docs.insert("onboarding", json!({"keys":{
+        "COMPOSIO_API_KEY":{"group":"integration","label":"Composio","description":"Gmail, Calendar, and app integrations"},
+        "EXA_API_KEY":{"group":"integration","label":"Exa","description":"Web search and webpage reading"}
+    }}));
+}
+
 pub fn preview_appearance(s: &mut State) {
     preview(s);
     s.tab = Tab::Appearance;
@@ -623,6 +641,36 @@ pub fn preview_memory(s: &mut State) {
 mod tests {
     use super::*;
     use rune::Env;
+
+    #[test]
+    fn connected_apps_aligns_actions_and_keeps_the_key_editor_inside_its_column() {
+        for width in [720.0, 1560.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_integrations(&mut s);
+                    s
+                })
+                .headless_runtime((width, 640.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let ([x, _, pane_w, _], _) = rt.presented("integrations-tab").unwrap();
+            assert!(pane_w <= 424.1 && x + pane_w <= width);
+            let right = |rt: &rune::Runtime<State>, key| {
+                let ([x, _, w, _], _) = rt.presented(key).unwrap();
+                x + w
+            };
+            let trail = right(&rt, "connect-gmail");
+            assert!((trail - right(&rt, "connect-calendar")).abs() < 1.);
+            assert!((trail - right(&rt, "select-COMPOSIO_API_KEY")).abs() < 1.);
+            rt.click("select-COMPOSIO_API_KEY");
+            assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+            assert!(right(&rt, "COMPOSIO_API_KEY") <= trail + 0.5);
+            rt.click("Cancel");
+            assert!(rt.find("COMPOSIO_API_KEY").is_none());
+            assert!(rt.find("select-EXA_API_KEY").is_some());
+        }
+    }
 
     #[test]
     fn subsection_navigation_preserves_keyboard_focus_at_minimum_width() {

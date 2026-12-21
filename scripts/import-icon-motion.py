@@ -445,6 +445,12 @@ def main():
         pending.write_bytes(gzip.compress(pending.read_bytes(), mtime=0))
     pending.replace(args.output)
     if not args.only:
+        send_motion = next(item for item in entries if item["name"] == "send")
+        (args.output.parent / "send-motion.json").write_text(
+            json.dumps(send_motion, ensure_ascii=False, separators=(",", ":")) + "\n",
+            encoding="utf8",
+        )
+    if not args.only:
         notice = re.search(r"<pre>(ISC License.*?)</pre>", homepage, re.S)
         if not notice:
             raise ValueError("Original icon notices not found")

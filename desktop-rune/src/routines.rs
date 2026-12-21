@@ -302,14 +302,14 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let mut body = col()
         .w_full()
-        .max_w(720.0)
+        .max_w(592.0)
         .pt(WORKSPACE_TOP)
         .pb(16.0)
         .gap(8.0);
     if s.form_open {
         return crate::scroll_workspace(review_motion::reveal_without_exit(
             body.key("routines-create")
-                .child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
+                .child(label("New routine", crate::theme::TITLE, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
                     if event.key != Key::Escape || s.busy {
@@ -323,55 +323,28 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let empty = records.is_empty() && !doc.is_null();
     let create = |s: &mut State, tx: &mut Tx| {
+        if s.busy {
+            return;
+        }
         start_form(s);
         tx.focus(FIELDS[0], true);
         tx.animated();
     };
-    let mut index_heading = row()
+    let index_heading = row()
         .key("routine-index-heading")
         .w_full()
+        .gap(8.0)
         .items_center()
-        .child(label("Routines", crate::theme::HERO, t.ink));
-    if !empty {
-        index_heading = index_heading.child(space()).child(
-            action("New routine", t)
-                .help("New routine")
+        .child(label("Routines", crate::theme::TITLE, t.ink))
+        .child(
+            ghost_icon("New routine", "New routine", ICON_PLUS, t)
                 .press_on_return()
-                .size(28.0, 28.0)
-                .radius(8.0)
-                .center()
-                .fill(t.primary)
-                .hover_fill(t.primary.alpha(0.85))
-                .child(icon(ICON_PLUS, t.on_primary))
                 .disabled(s.busy)
                 .on_press(create),
         );
-    }
     body = body.child(index_heading);
     if empty {
-        body = body.child(
-            col()
-                .key("routines-empty")
-                .w_full()
-                .max_w(340.0)
-                .items_start()
-                .gap(12.0)
-                .pt(4.0)
-                .child(
-                    label(
-                        "Schedule something you do regularly, like a morning inbox recap.",
-                        BODY,
-                        t.secondary,
-                    )
-                    .wrap(),
-                )
-                .child(
-                    button("New routine", t, true)
-                        .press_on_return()
-                        .disabled(s.busy)
-                        .on_press(create),
-                ),
-        );
+        body = body.child(label("No routines yet.", BODY, t.secondary).key("routines-empty"));
     } else if records.is_empty() {
         body = body.child(
             label(

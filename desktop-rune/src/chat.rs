@@ -10,16 +10,57 @@ use crate::{
     state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
         EMAIL_BODY as BODY, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META,
-        Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, send_glyph, space,
+        Theme, action, content, ghost_icon, hairline, icon, inline, label, send_glyph, space,
     },
 };
+
+const READING_WIDTH: f32 = 620.0;
 
 const PLAY: &str = "M6.75 4.75l8.5 5.25-8.5 5.25z";
 const PAUSE: &str = "M7 5v10 M13 5v10";
 const STOP: &str = "M5.75 5.75h8.5v8.5h-8.5z";
 
-fn composer_send(key: &str, title: &str, enabled: bool, sending: bool, t: Theme) -> El {
-    let glyph = send_glyph(t, if enabled { t.on_primary } else { t.secondary });
+pub(crate) const SEND_MOTION_SECONDS: f64 = 0.30;
+
+pub(crate) fn poll_send_motion(s: &mut State, now: f64) -> bool {
+    if s.send_motion_until.is_some_and(|deadline| now >= deadline) {
+        s.send_motion_until = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn composer_send(
+    key: &str,
+    title: &str,
+    enabled: bool,
+    sending: bool,
+    accepted: Option<u64>,
+    t: Theme,
+) -> El {
+    let color = if enabled { t.on_primary } else { t.secondary };
+    let glyph = if let Some(token) = accepted.filter(|_| !t.reduced_motion && !enabled && !sending)
+    {
+        let motion = crate::icon_motion::send_motion();
+        motion
+            .play(
+                t.icon.md,
+                color,
+                rune::AnimPlayback::play()
+                    .once()
+                    .speed(motion.period_ms as f32 / (1000.0 * SEND_MOTION_SECONDS as f32))
+                    .restart(token),
+            )
+            .key("composer-send-flight")
+    } else {
+        let symbol = send_glyph(t, color).key("composer-send-symbol");
+        if sending {
+            crate::review_motion::running(symbol, t)
+        } else {
+            symbol
+        }
+    };
     action(title, t)
         .key(key.to_owned())
         .help(title.to_owned())
@@ -32,11 +73,67 @@ fn composer_send(key: &str, title: &str, enabled: bool, sending: bool, t: Theme)
         .fill(if enabled { t.primary } else { t.send_idle })
         .hover_fill(t.primary.alpha(0.87))
         .press_fill(t.primary.alpha(0.76))
-        .child(if sending {
-            crate::review_motion::running(glyph, t)
-        } else {
-            glyph
-        })
+        .child(glyph)
+}
+
+#[cfg(test)]
+#[test]
+fn send_flight_is_one_shot_after_acceptance_and_respects_reduce_motion() {
+    for reduce in [true, false] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s.draft = rune::TextEdit::default();
+                s
+            })
+            .headless_runtime((840., 540.), rune::Env::default());
+        rt.set_system_reduced_motion(reduce);
+        rt.frame(0.);
+        rt.update(|s, _| s.sending = true);
+        rt.frame(0.);
+        assert!(
+            rt.find("composer-send-flight").is_none(),
+            "pending is not accepted"
+        );
+        rt.update(|s, tx| {
+            s.sending = false;
+            s.show_accepted_send(tx);
+        });
+        rt.frame(0.01);
+        assert_eq!(rt.find("composer-send-flight").is_some(), !reduce);
+        rt.frame(0.41);
+        assert!(
+            rt.find("composer-send-flight").is_none(),
+            "flight outlived its receipt"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chat_reading_and_composing_share_a_column_with_long_content() {
+    for width in [720., 1560.] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                let code = format!("Here is the result.\n\n```text\n{}\n```", "x".repeat(1400));
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"assistant","text":code}
+                ]))
+                .unwrap();
+                s
+            })
+            .headless_runtime((width, 540.), rune::Env::default());
+        rt.frame(0.);
+        let ([x, _, w, _], _) = rt.presented("chat-reading-column").unwrap();
+        let ([input_x, _, input_w, _], _) = rt.presented("composer-dock").unwrap();
+        assert!((x - input_x).abs() < 0.5 && (w - input_w).abs() < 0.5);
+        assert!(w <= READING_WIDTH + 56.5 && x + w <= width);
+        let ([send_x, _, send_w, _], _) = rt.presented("send").unwrap();
+        assert!(send_x + send_w <= input_x + input_w);
+    }
 }
 
 pub fn view(s: &State, t: Theme) -> El {
@@ -47,7 +144,11 @@ pub fn view(s: &State, t: Theme) -> El {
         return detail;
     }
     let inline_capture = crate::computer_flow::chat_preview(s, t);
-    let mut timeline = content(690.0).pt(t.space.xxl + 4.0).pb(14.0).gap(14.0);
+    let mut timeline = content(READING_WIDTH)
+        .key("chat-reading-column")
+        .pt(t.space.xxl + 4.0)
+        .pb(14.0)
+        .gap(14.0);
     let mut activities = s.activities.as_slice();
     let mut review_slot = review_lane(s, t);
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
@@ -201,23 +302,15 @@ pub fn view(s: &State, t: Theme) -> El {
         && s.snapshot.pending_setup.is_empty()
     {
         timeline = timeline.child(
-            row()
-                .key("working")
-                .items_center()
-                .gap(8.0)
-                .child(crate::review_motion::running(
-                    dot(t.accent, 5.0).key("working-dot"),
-                    t,
-                ))
-                .child(label(
-                    activities
-                        .iter()
-                        .rev()
-                        .find(|call| call.result.is_none())
-                        .map_or("Working…", |call| cards::active_step(&call.title)),
-                    META,
-                    t.secondary,
-                )),
+            row().key("working").items_center().child(label(
+                activities
+                    .iter()
+                    .rev()
+                    .find(|call| call.result.is_none())
+                    .map_or("Working…", |call| cards::active_step(&call.title)),
+                META,
+                t.secondary,
+            )),
         );
     } else if !s.snapshot.run_active
         && matches!(
@@ -290,7 +383,7 @@ pub fn view(s: &State, t: Theme) -> El {
         && let Some(tasks) = task_bar(s, t)
     {
         root = root.child(
-            content(690.0)
+            content(READING_WIDTH)
                 .pb(6.0)
                 .max_h(100.0)
                 .scroll(ScrollSpec::default())
@@ -300,7 +393,7 @@ pub fn view(s: &State, t: Theme) -> El {
     if s.in_activity() {
         if let Some(id) = crate::questions::custom_answer_id(s) {
             root = root.child(
-                content(690.0).pb(13.0).child(custom_composer(
+                content(READING_WIDTH).pb(13.0).child(custom_composer(
                     s,
                     t,
                     id,
@@ -387,7 +480,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let brief = &detail["brief"];
-    let mut body = content(690.0)
+    let mut body = content(READING_WIDTH)
         .key("task-detail")
         .py(24.0)
         .gap(14.0)
@@ -937,9 +1030,22 @@ pub fn composer(s: &State, t: Theme) -> El {
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| s.send_message());
-    let send = composer_send("send", "Send", enabled, s.sending, t).on_press(State::send_message);
-    let mut dock =
-        crate::review_motion::surface(content(690.0).key("composer-dock").pb(13.0).gap(6.0), t);
+    let send = composer_send(
+        "send",
+        "Send",
+        enabled,
+        s.sending,
+        s.send_motion_until.map(|_| s.send_motion_token),
+        t,
+    )
+    .on_press(State::send_message);
+    let mut dock = crate::review_motion::surface(
+        content(READING_WIDTH)
+            .key("composer-dock")
+            .pb(13.0)
+            .gap(6.0),
+        t,
+    );
     if !s.attachments.is_empty() {
         dock = dock.child(
             col()
@@ -1153,9 +1259,12 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             .on_press(cancel),
         )
         .child(auto_grow(field, 1, 5).mb(4.5).w(0.0).grow(1.0).min_w(0.0))
-        .child(controls.child(
-            composer_send("send-custom-answer", "Send answer", enabled, false, t).on_press(submit),
-        ))
+        .child(
+            controls.child(
+                composer_send("send-custom-answer", "Send answer", enabled, false, None, t)
+                    .on_press(submit),
+            ),
+        )
 }
 
 pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {

@@ -250,6 +250,8 @@ pub struct State {
     pub stream_error: Option<String>,
     pub busy: bool,
     pub sending: bool,
+    pub(crate) send_motion_token: u64,
+    pub(crate) send_motion_until: Option<f64>,
     pub draft: TextEdit,
     pub attachments: Vec<Attachment>,
     pub retry_message: Option<(String, String)>,
@@ -436,6 +438,9 @@ impl State {
 
     pub fn navigate(&mut self, page: Page) {
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
+        if self.page != page {
+            self.send_motion_until = None;
+        }
         crate::motion_hold::disarm(self);
         crate::onboarding::reset_step(self);
         self.onboarding_open = false;
@@ -504,6 +509,22 @@ impl State {
             || self
                 .onboarding_updated
                 .is_some_and(|updated| updated > started)
+    }
+
+    /// A server-confirmed model makes setup hand off to the composer. Neither
+    /// an external sign-in click nor an API-key submission counts as complete.
+    pub(crate) fn apply_onboarding(&mut self, doc: Value, tx: &mut Tx) {
+        let old = string(&self.doc("onboarding")["chatgpt"], "status");
+        let next = string(&doc["chatgpt"], "status");
+        let stage_changed = !old.is_empty() && old != next;
+        let was_first_run = self.needs_onboarding;
+        self.store("onboarding", doc);
+        if was_first_run && !self.needs_onboarding {
+            tx.animated();
+            tx.focus("draft", true);
+        } else if stage_changed && (self.needs_onboarding || self.onboarding_open) {
+            tx.animated();
+        }
     }
 
     fn store(&mut self, path: &'static str, doc: Value) {
@@ -601,6 +622,12 @@ impl State {
             && (!self.draft.text.trim().is_empty() || !self.attachments.is_empty())
     }
 
+    pub(crate) fn show_accepted_send(&mut self, tx: &mut Tx) {
+        self.send_motion_token = self.send_motion_token.wrapping_add(1);
+        self.send_motion_until = Some(tx.clock() + crate::chat::SEND_MOTION_SECONDS);
+        tx.wake_after(Duration::from_secs_f64(crate::chat::SEND_MOTION_SECONDS));
+    }
+
     pub fn send_message(&mut self) {
         let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
             return;
@@ -616,6 +643,7 @@ impl State {
             .map_or_else(|| Uuid::new_v4().simple().to_string(), |(_, id)| id.clone());
         self.retry_message = Some((text.clone(), id.clone()));
         self.sending = true;
+        self.send_motion_until = None;
         self.error = None;
         let session = self.session.clone();
         let attachments = self.attachments.clone();
@@ -632,7 +660,7 @@ impl State {
                     "text": text, "message_id": id, "origin": crate::actions::origin_json(), "attachments":attachments
                 }))).await
             }.await;
-            handle.update(move |s, _| {
+            handle.update(move |s, tx| {
                 s.sending = false;
                 match result {
                     Ok(_) => {
@@ -642,6 +670,7 @@ impl State {
                         s.retry_message = None;
                         s.attachments.clear();
                         s.navigate(Page::Chat);
+                        s.show_accepted_send(tx);
                     }
                     Err(error) => s.error = Some(error),
                 }
@@ -684,6 +713,7 @@ impl State {
                     Ok(doc) => {
                         if let Some((resource, result)) = updated {
                             match result {
+                                Ok(doc) if resource == "onboarding" => s.apply_onboarding(doc, tx),
                                 Ok(doc) => s.store(resource, doc),
                                 Err(error) => s.error = Some(error),
                             }
@@ -1121,18 +1151,7 @@ async fn refresh_onboarding(api: Api, handle: AppHandle<State>) {
                 if s.has_newer_onboarding(started) || s.doc("onboarding") == &doc {
                     return false;
                 }
-                let before = s.doc("onboarding")["chatgpt"]["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let after = doc["chatgpt"]["status"].as_str().unwrap_or_default();
-                if !before.is_empty()
-                    && before != after
-                    && matches!(after, "waiting" | "connecting" | "connected" | "error")
-                {
-                    tx.animated();
-                }
-                s.store("onboarding", doc);
+                s.apply_onboarding(doc, tx);
                 true
             });
             tokio::time::sleep(Duration::from_millis(if active { 700 } else { 2000 })).await;
