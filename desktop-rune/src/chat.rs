@@ -23,7 +23,9 @@ const STOP: &str = "M5.75 5.75h8.5v8.5h-8.5z";
 pub(crate) const SEND_MOTION_SECONDS: f64 = 0.30;
 
 pub(crate) fn poll_send_motion(s: &mut State, now: f64) -> bool {
-    if s.send_motion_until.is_some_and(|deadline| now >= deadline) {
+    if s.send_motion_until.is_some_and(|deadline| {
+        now >= deadline || !s.draft.text.trim().is_empty() || !s.attachments.is_empty()
+    }) {
         s.send_motion_until = None;
         true
     } else {
@@ -197,13 +199,14 @@ fn typing_during_a_response_never_moves_stop_or_send() {
     assert!(rt.state.can_send());
 }
 
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     if let Some(view) = crate::artifacts::view(s, t) {
         return view;
     }
     if let Some(detail) = task_detail(s, t) {
         return detail;
     }
+    let compact = viewport_height < 620.0;
     let inline_capture = crate::computer_flow::chat_preview(s, t);
     let mut timeline = content(READING_WIDTH)
         .key("chat-reading-column")
@@ -373,6 +376,8 @@ pub fn view(s: &State, t: Theme) -> El {
                 t.secondary,
             )),
         );
+    } else if let Some(failure) = (!s.in_activity()).then(|| failed_run(s, t)).flatten() {
+        timeline = timeline.child(failure);
     } else if !s.snapshot.run_active
         && matches!(
             s.snapshot.status.as_str(),
@@ -388,6 +393,11 @@ pub fn view(s: &State, t: Theme) -> El {
             .key("session-status"),
         );
     }
+    if s.stream_error.is_some() {
+        timeline = timeline.child(
+            label("Reconnecting to this conversation…", META, t.secondary).key("chat-reconnecting"),
+        );
+    }
     // Keep the same composer mounted, including while a first send is pending.
     // It only docks once there is something in the conversation to read.
     let empty = !s.in_activity()
@@ -396,6 +406,7 @@ pub fn view(s: &State, t: Theme) -> El {
             s.snapshot.status.as_str(),
             "failed" | "cancelled" | "interrupted"
         )
+        && s.stream_error.is_none()
         && s.snapshot.transcript.is_empty()
         && s.activities.is_empty()
         && !s
@@ -450,7 +461,7 @@ pub fn view(s: &State, t: Theme) -> El {
         root = root.child(
             content(READING_WIDTH)
                 .pb(6.0)
-                .max_h(100.0)
+                .max_h(if compact { 54.0 } else { 100.0 })
                 .scroll(ScrollSpec::default())
                 .child(tasks),
         );
@@ -479,7 +490,7 @@ pub fn view(s: &State, t: Theme) -> El {
         }
         root
     } else {
-        root.child(composer(s, t)).child(
+        root.child(composer_with_size(s, t, compact)).child(
             col()
                 .key("chat-empty-space")
                 .grow(if empty { 1.0 } else { 0.0 })
@@ -1026,7 +1037,7 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
         ),
         Some("context_full") => (
             "The request was too large for the model",
-            "Shorten your message or start a new chat.",
+            "Shorten your request before sending it again.",
             false,
         ),
         Some("content_filter") => (
@@ -1052,7 +1063,7 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
                 tx.focus("manage-accounts", true);
             })
     } else {
-        inline("Back to message", t)
+        inline("Back to composer", t)
             .key("run-failure-recovery")
             .press_on_return()
             .on_press(|_: &mut State, tx: &mut Tx| tx.focus("draft", true))
@@ -1081,6 +1092,11 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
 }
 
 pub fn composer(s: &State, t: Theme) -> El {
+    // The artifact viewer always stacks its chrome over this same composer.
+    composer_with_size(s, t, true)
+}
+
+fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
     let active = s.snapshot.run_active;
     let paused = s.snapshot.queue_paused;
     let enabled = s.can_send();
@@ -1122,7 +1138,7 @@ pub fn composer(s: &State, t: Theme) -> El {
             col()
                 .key("staged-files")
                 .w_full()
-                .max_h(76.0)
+                .max_h(if compact { 68.0 } else { 76.0 })
                 .scroll(ScrollSpec::default())
                 .child(
                     row()
@@ -1161,15 +1177,26 @@ pub fn composer(s: &State, t: Theme) -> El {
                 ),
         );
     }
-    if let Some(failure) = failed_run(s, t) {
-        dock = dock.child(failure);
-    }
-    if s.stream_error.is_some() {
-        dock = dock.child(label(
-            "Reconnecting to this conversation…",
-            META,
-            t.secondary,
-        ));
+    if let Some(error) = &s.send_error {
+        dock = dock.child(
+            row()
+                .key("chat-send-error")
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    label(error, META, t.error)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate_fade()
+                        .help(error.clone()),
+                )
+                .child(
+                    ghost_icon("dismiss-send-error", "Dismiss send error", ICON_CLOSE, t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| s.send_error = None),
+                ),
+        );
     }
     let mut controls = row().items_center().gap(4.0).shrink_by(0.0);
     let queue = &s.snapshot.queued_messages;
@@ -1177,7 +1204,7 @@ pub fn composer(s: &State, t: Theme) -> El {
         dock = dock.child(
             col()
                 .w_full()
-                .max_h(110.0)
+                .max_h(if compact { 74.0 } else { 110.0 })
                 .scroll(ScrollSpec::default())
                 .child(
                     col()
@@ -1257,13 +1284,17 @@ pub fn composer(s: &State, t: Theme) -> El {
                     .on_press(State::pick_attachments),
             )
             .child(
-                auto_grow(crate::review_motion::surface(field, t), 1, 7)
-                    .max_h(160.0)
-                    .mb(4.5)
-                    .key("draft-viewport")
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(0.0),
+                auto_grow(
+                    crate::review_motion::surface(field, t),
+                    1,
+                    if compact { 5 } else { 7 },
+                )
+                .max_h(if compact { 106.0 } else { 160.0 })
+                .mb(4.5)
+                .key("draft-viewport")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
             )
             .child(controls.child(send)),
     )
@@ -1915,4 +1946,146 @@ pub fn preview_code(s: &mut State) {
         result: Some(("success".into(), "Read northwind.toml".into())),
     });
     s.draft = TextEdit::default();
+}
+
+#[test]
+fn stressed_chat_still_has_transcript_room_and_an_in_bounds_send() {
+    let path = std::env::temp_dir().join(format!("bud-chat-fixture-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let files = (0..5)
+        .map(|i| {
+            let name = format!(
+                "{i}-Séminaire_計測実験_النتائج_FinalReviewedTechnicalNotesForQuarterFour.txt"
+            );
+            let file = path.join(name);
+            std::fs::write(&file, "test fixture").unwrap();
+            file
+        })
+        .collect::<Vec<_>>();
+    for (w, h) in [(720., 510.), (1560., 900.)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_code(&mut s);
+                s.snapshot.pending_approvals.clear();
+                s.snapshot.queue_paused = true;
+                s.snapshot.status = "failed".into();
+                s.snapshot.queued_messages = (0..20).map(|i| json!({
+                    "message_id": format!("queued-{i}"),
+                    "text": "Wait until the last document finishes before starting this report. 📎"
+                })).collect();
+                s.snapshot.recent_runs.push(crate::state::RunOutcome {
+                    status: "failed".into(),
+                    kind: Some("context_full".into()),
+                });
+                s.snapshot.background_items = (0..8).map(|i| json!({
+                    "id":i,"title":"Import the research review from the project folder","status":"running"
+                })).collect();
+                s.stream_error = Some("isolated fake reconnect".into());
+                s.draft = TextEdit::new("Current draft explaining the next part of the report.\n".repeat(85));
+                s
+            })
+            .headless_runtime((w, h), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let [x, y, wi, he] = rt.presented("composer").unwrap().0;
+        rt.drop_files(files.clone(), Some((x + wi / 2., y + he / 2.)));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.attachments.len(), 5);
+        let [_, sy, _, sh] = rt.presented("send").unwrap().0;
+        let [_, _, _, th] = rt.presented("transcript").unwrap().0;
+        assert!(
+            sy + sh <= h - 8.,
+            "Send target down to {}, but window height is {h}",
+            sy + sh
+        );
+        assert!(
+            th >= 108.,
+            "Only {th} pt available to read the current conversation"
+        );
+    }
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            preview_empty(&mut s);
+            s.api = Some(api);
+            s.draft = TextEdit::new("First send");
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("send");
+    assert!(rt.state.sending);
+    rt.click("Settings");
+    assert!(rt.state.page == Page::Settings);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut connection = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("no message POST: {e}"),
+        }
+    };
+    connection
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(&connection);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(
+        line.trim(),
+        "POST /sessions/empty-conversation/messages HTTP/1.1"
+    );
+    let mut len = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["text"],
+        "First send"
+    );
+    connection
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rt.state.sending {
+        assert!(Instant::now() < deadline, "acknowledgement did not arrive");
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rt.state.page == Page::Settings,
+        "late send replaced the current view"
+    );
+    assert!(rt.state.draft.text.is_empty());
+    assert!(rt.state.send_motion_until.is_none());
+    rt.click("Chat");
+    assert!(rt.find("composer-send-flight").is_none());
 }

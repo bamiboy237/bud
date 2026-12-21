@@ -1178,6 +1178,7 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
             .child(
                 ghost_icon("artifact-back", "Close detail", ICON_CLOSE, t)
                     .radius(14.0)
+                    .press_on_return()
                     .on_press(change(|g| {
                         g.detail = None;
                     })),
@@ -1362,6 +1363,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
                 crate::theme::ICON_BACK,
                 t,
             )
+            .press_on_return()
             .on_press(leave),
         );
     let shell = col()

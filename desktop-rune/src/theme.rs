@@ -610,9 +610,18 @@ pub fn send_glyph(t: Theme, color: Color) -> El {
         .shrink_by(0.0)
 }
 
+// A mail action should never look like the chat composer’s paper plane.
+const ICON_SEND_MAIL: &str =
+    "M2.5 5h10v10h-10z M2.75 6.5l4.75 3.75 3-2.35 M11.75 10.0h6 M15.5 7.5l2.5 2.5-2.5 2.5";
+
 pub fn primary_send(key: impl Into<String>, title: &str, t: Theme, enabled: bool) -> El {
     let control = primary_icon_frame(key, title, t)
-        .child(send_glyph(t, t.on_primary))
+        .child(icon_sized(
+            ICON_SEND_MAIL,
+            t.icon.md,
+            t.icon.stroke,
+            t.on_primary,
+        ))
         .disabled(!enabled)
         .press_on_return();
     if enabled && !t.reduced_motion {

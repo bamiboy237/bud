@@ -822,6 +822,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 .child(space())
                 .child(
                     ghost_icon("refresh-browser", "Refresh browser", ICON_REFRESH, t)
+                        .press_on_return()
                         .disabled(flow.posting)
                         .on_press(refresh),
                 ),

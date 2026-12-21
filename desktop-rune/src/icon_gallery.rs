@@ -54,6 +54,10 @@ impl Preview {
         self.play();
     }
 
+    fn stop(&mut self) {
+        self.playing = false;
+    }
+
     pub fn play(&mut self) {
         self.replay = self.replay.wrapping_add(1);
         self.playing = true;
@@ -183,16 +187,23 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
         );
 
     let image = if model.playing && !t.reduced_motion {
-        selected.play(
-            72.,
-            t.ink,
-            AnimPlayback::play()
-                .once()
-                .speed(if is_slow { 0.5 } else { 1. })
-                .restart(model.replay),
-        )
+        selected
+            .play(
+                72.,
+                t.ink,
+                AnimPlayback::play()
+                    .once()
+                    .speed(if is_slow { 0.5 } else { 1. })
+                    .restart(model.replay),
+            )
+            .key("gallery-motion-clip")
+    } else if t.reduced_motion {
+        selected
+            .still(72., t.ink)
+            .key("gallery-motion-reduced")
+            .on_mount(|s: &mut State, _| s.icon_preview.stop())
     } else {
-        selected.still(72., t.ink)
+        selected.still(72., t.ink).key("gallery-motion-still")
     };
     let inspector = row()
         .key("gallery-icon-inspector")
@@ -236,8 +247,8 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                 .help("Toggle slow playback")
                 .on_press(move |s: &mut State| {
                     if !t.reduced_motion {
+                        // Rune preserves the current clip position when only speed changes.
                         s.icon_preview.slow = !s.icon_preview.slow;
-                        s.icon_preview.play();
                     }
                 }),
         )
@@ -254,6 +265,7 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
 
     col()
         .key("motion-icons")
+        .on_mount(|s: &mut State, _| s.icon_preview.stop())
         .w_full()
         .gap(8.)
         .child(inspector)
@@ -320,7 +332,10 @@ mod tests {
         let replay = rt.state.icon_preview.replay;
         rt.click("gallery-icon-speed");
         assert!(rt.state.icon_preview.slow);
-        assert_ne!(rt.state.icon_preview.replay, replay);
+        assert_eq!(
+            rt.state.icon_preview.replay, replay,
+            "speed does not restart playback"
+        );
         rt.set_system_reduced_motion(true);
         rt.frame(0.);
         let replay = rt.state.icon_preview.replay;

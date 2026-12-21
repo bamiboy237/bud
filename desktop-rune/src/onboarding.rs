@@ -60,6 +60,15 @@ fn setup_icon(s: &State, t: Theme, key: &str, title: &str, path: &str, primary: 
     focus_help(el.size(40.0, 36.0).press_on_return(), s, key)
 }
 
+fn key_choice(s: &State, t: Theme) -> El {
+    setup_icon(s, t, "Use an API key", "Use an API key", ICON_KEY, false)
+        .radius(t.radius.md)
+        .fill(t.card)
+        .border(1.0, t.rule)
+        .disabled(s.busy)
+        .on_press(open_providers)
+}
+
 #[derive(Default)]
 pub enum SetupStep {
     #[default]
@@ -89,7 +98,7 @@ pub fn view(s: &State, t: Theme, height: f32) -> El {
         }
         _ => (None, None),
     };
-    let top = ((height - 260.0) * 0.22).clamp(24.0, 96.0);
+    let top = ((height - 126.0) * 0.43).clamp(24.0, 330.0);
     let header = row()
         .key("setup-anchor")
         .w_full()
@@ -126,11 +135,7 @@ pub fn view(s: &State, t: Theme, height: f32) -> El {
             .child(label(title, TITLE, t.ink).wrap_anywhere())
             .child(setup_login_actions(s, t, login));
         if status == "error" {
-            state = state.child(
-                setup_icon(s, t, "Use an API key", "Use an API key", ICON_KEY, false)
-                    .disabled(s.busy)
-                    .on_press(open_providers),
-            );
+            state = state.child(key_choice(s, t));
         }
         if let Some(error) = &s.error {
             state = state.child(
@@ -169,18 +174,7 @@ pub fn view(s: &State, t: Theme, height: f32) -> El {
                                 .disabled(s.busy)
                                 .on_press(|s: &mut State| login_action(s, "start")),
                             )
-                            .child(
-                                setup_icon(
-                                    s,
-                                    t,
-                                    "Use an API key",
-                                    "Use an API key",
-                                    ICON_KEY,
-                                    false,
-                                )
-                                .disabled(s.busy)
-                                .on_press(open_providers),
-                            ),
+                            .child(key_choice(s, t)),
                     );
 
                 if let Some(error) = &s.error {
@@ -213,7 +207,7 @@ pub fn view(s: &State, t: Theme, height: f32) -> El {
                 .child(key_input(s, t, key, &doc["keys"][key], None)),
         }
     };
-    let pane = content(446.0)
+    let pane = content(252.0)
         .key("bud-setup")
         .pt(top)
         .gap(12.0)
@@ -272,6 +266,9 @@ fn open_providers(s: &mut State, tx: &mut Tx) {
 
 fn accounts(s: &State, t: Theme, doc: &Value) -> El {
     let close = |s: &mut State, tx: &mut Tx| {
+        if s.busy {
+            return;
+        }
         reset_step(s);
         s.onboarding_open = false;
         tx.focus("manage-accounts", true);
@@ -661,6 +658,9 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                         .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if s.busy {
+                                return;
+                            }
                             reset_step(s);
                             s.setup_step = SetupStep::Key(select.clone());
                             tx.focus(&select, tx.focus_visible());
@@ -715,6 +715,13 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
     let save_first_run = key.to_owned();
     let remove = key.to_owned();
     let cancel_focus = format!("select-{key}");
+    let cancel = move |s: &mut State, tx: &mut Tx| {
+        if !s.busy {
+            reset_step(s);
+            tx.focus(&cancel_focus, tx.focus_visible());
+        }
+    };
+    let cancel_on_escape = cancel.clone();
     let editor = input(s, key, if settings.is_some() { "API key" } else { "" }, t)
         .label(format!("{name} API key"))
         .w_full()
@@ -741,6 +748,13 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
     };
     col()
         .key(format!("key-form-{key}"))
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if settings.is_some() && !s.busy && event.key == rune::Key::Escape {
+                cancel_on_escape(s, tx);
+                return true;
+            }
+            false
+        })
         .instant_changes()
         .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .w_full()
@@ -792,10 +806,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                     )
                     .press_on_return()
                     .disabled(s.busy)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        reset_step(s);
-                        tx.focus(&cancel_focus, tx.focus_visible());
-                    }),
+                    .on_press(cancel),
                 )
                 .child(
                     ghost_icon(format!("save-{key}"), format!("Save {name} key"), CHECK, t)

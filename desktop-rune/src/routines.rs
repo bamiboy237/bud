@@ -24,6 +24,7 @@ const FIELDS: [&str; 8] = [
 ];
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ADVANCED: &str = "routine-advanced";
+const ROUTINE_COLUMN_WIDTH: f32 = 488.0;
 
 pub fn start_form(s: &mut State) {
     s.form_open = true;
@@ -65,6 +66,7 @@ fn choices(s: &State, key: &'static str, options: &[&'static str], t: Theme) -> 
             let active = s.field(key) == option;
             action(option, t)
                 .role("radio")
+                .press_on_return()
                 .checked(active)
                 .a11y_selected(active)
                 .px(11.0)
@@ -251,9 +253,12 @@ fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
         "pause"
     };
     let path = format!("routines/{id}/{endpoint}");
-    let control = control.disabled(s.busy).on_press(move |s: &mut State| {
-        s.mutate(Method::POST, &path, None, Some("routines"), |_, _, _| {});
-    });
+    let control = control
+        .press_on_return()
+        .disabled(s.busy)
+        .on_press(move |s: &mut State| {
+            s.mutate(Method::POST, &path, None, Some("routines"), |_, _, _| {});
+        });
     if running {
         return control;
     }
@@ -262,6 +267,7 @@ fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
     row().gap(8.0).items_center().child(control).child(
         action("Run now", t)
             .help("Run now")
+            .press_on_return()
             .size(28.0, 28.0)
             .center()
             .fill(t.card)
@@ -302,14 +308,13 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let mut body = col()
         .w_full()
-        .max_w(592.0)
+        .max_w(ROUTINE_COLUMN_WIDTH)
         .pt(WORKSPACE_TOP)
         .pb(16.0)
         .gap(8.0);
     if s.form_open {
         return crate::scroll_workspace(review_motion::reveal_without_exit(
-            body.max_w(488.0)
-                .key("routines-create")
+            body.key("routines-create")
                 .child(label("New routine", crate::theme::TITLE, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
@@ -418,7 +423,7 @@ fn back_interactively(s: &mut State, tx: &mut Tx) {
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     let mut body = col()
         .w_full()
-        .max_w(720.0)
+        .max_w(ROUTINE_COLUMN_WIDTH)
         .pt(WORKSPACE_TOP)
         .pb(16.0)
         .gap(8.0)
@@ -430,6 +435,7 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
             true
         });
     let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
+        .press_on_return()
         .size(28.0, 28.0)
         .on_press(back_interactively);
     let Some(routine) = routine else {
@@ -851,11 +857,11 @@ fn form(s: &State, t: Theme) -> El {
     col().w_full().gap(12.0)
         .child(field_row(FIELDS[0],"Name","Weekly research brief"))
         .child(col().gap(6.0).child(label("Instructions",LABEL,t.ink))
-            .child(input(s,FIELDS[1],"What should Bud do?",t).w_full().min_h(68.0)))
+            .child(input(s,FIELDS[1],"What should Bud do?",t).label("Instructions").w_full().min_h(68.0)))
         .child(options)
         .child(row().w_full().justify_end().items_center().gap(8.0)
             .child(ghost_icon("Cancel", "Cancel new routine", ICON_CLOSE, t).press_on_return().disabled(s.busy).on_press(cancel_form))
-            .child(button("Create",t,enabled).opacity(if enabled{1.0}else{0.42}).key("Create routine").label("Create routine").disabled(!enabled)
+            .child(button("Create",t,enabled).opacity(if enabled{1.0}else{0.42}).key("Create routine").label("Create routine").press_on_return().disabled(!enabled)
                 .on_press(|s:&mut State|{
                     let Some(cron)=schedule(s) else{return;};
                     let body=json!({"feed_id":s.primary_session,"title":s.field(FIELDS[0]),"prompt":s.field(FIELDS[1]),
@@ -920,8 +926,15 @@ fn repeat_controls_preserve_custom_input() {
     assert!(rt.find("routine-cron").is_none());
     rt.click("Daily");
     assert_eq!(schedule(&rt.state).as_deref(), Some("0 9 * * *"));
-    rt.click("Weekly");
-    rt.click("Fri");
+    for key in ["Weekly", "Fri"] {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.05);
+    }
     assert_eq!(schedule(&rt.state).as_deref(), Some("0 9 * * 5"));
     rt.click("Custom");
     rt.click("routine-cron");
@@ -941,6 +954,32 @@ fn repeat_controls_preserve_custom_input() {
     rt.frame(0.2);
     rt.click("Cancel");
     assert!(rt.find("New routine").is_some());
+}
+#[test]
+fn routine_sections_share_a_bounded_column_and_keyboard_back() {
+    for w in [720.0, 1120.0] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((w, 510.0), rune::Env::default());
+        rt.frame(0.);
+        let list = rt.presented("routine-index-list").unwrap().0;
+        assert!((list[2] - ROUTINE_COLUMN_WIDTH).abs() < 0.5);
+        rt.click("routine-open-daily");
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("routine-back"));
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("routine-index-list").is_some());
+    }
 }
 #[test]
 fn long_pending_title_keeps_its_keyboard_review_control_inside_the_compact_window() {

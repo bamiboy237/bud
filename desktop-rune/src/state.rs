@@ -248,6 +248,7 @@ pub struct State {
     onboarding_updated: Option<std::time::Instant>,
     pub error: Option<String>,
     pub stream_error: Option<String>,
+    pub(crate) send_error: Option<String>,
     pub busy: bool,
     pub sending: bool,
     pub(crate) send_motion_token: u64,
@@ -644,8 +645,9 @@ impl State {
         self.retry_message = Some((text.clone(), id.clone()));
         self.sending = true;
         self.send_motion_until = None;
-        self.error = None;
+        self.send_error = None;
         let session = self.session.clone();
+        let navigation_revision = self.navigation_revision;
         let attachments = self.attachments.clone();
         let original = self.draft.text.clone();
         tokio::spawn(async move {
@@ -669,10 +671,16 @@ impl State {
                         }
                         s.retry_message = None;
                         s.attachments.clear();
-                        s.navigate(Page::Chat);
-                        s.show_accepted_send(tx);
+                        // The acknowledgement may arrive long after the user navigated.
+                        // It updates delivery state without replacing the current view.
+                        if s.page == Page::Chat
+                            && !s.onboarding_open
+                            && s.navigation_revision == navigation_revision
+                        {
+                            s.show_accepted_send(tx);
+                        }
                     }
-                    Err(error) => s.error = Some(error),
+                    Err(error) => s.send_error = Some(error),
                 }
             });
         });

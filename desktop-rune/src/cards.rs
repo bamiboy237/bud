@@ -1226,14 +1226,18 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         .gap(8.0)
         .child(label("To", META, t.secondary).w(48.0).shrink_by(0.0))
         .child(
-            row().grow(1.0).min_w(0.0).items_center().child(
-                row()
-                    .min_w(0.0)
-                    .px(9.0)
-                    .py(2.0)
-                    .radius(t.radius.pill)
-                    .fill(t.well)
-                    .child(inline_draft_field(
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .px(9.0)
+                .py(2.0)
+                .radius(t.radius.pill)
+                .fill(t.well)
+                .clip_x()
+                .child(
+                    inline_draft_field(
                         s,
                         k_to.clone(),
                         &orig_to,
@@ -1241,29 +1245,62 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         META,
                         t,
                         true,
-                    )),
-            ),
+                    )
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .label("To")
+                    .help(cur_to.to_owned()),
+                ),
         );
     let copy_key = format!("copies-{id}");
+    // Long addresses in single-line editors can hide the destination domain.
+    // Show the full, wrapping address in the same disclosure as Cc and Bcc.
+    let long_to = cur_to.chars().count() > 36;
     let show_copies = full_preview(item) || s.flags.contains(&copy_key);
+    let disclosure = if long_to {
+        Some("Recipients")
+    } else {
+        cc_label.as_deref()
+    };
     if !full_preview(item)
-        && let Some(cc) = cc_label
+        && let Some(title) = disclosure
     {
-        to_line = to_line.child(crate::theme::inline(&cc, t).on_press(
-            move |st: &mut State, tx: &mut Tx| {
-                dispatch(
-                    st,
-                    tx,
-                    ComponentAction::ToggleFlag {
-                        key: copy_key.clone(),
-                    },
-                )
-            },
-        ));
+        to_line = to_line.child(
+            crate::theme::inline(title, t)
+                .shrink_by(0.0)
+                .expanded(show_copies)
+                .press_on_return()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::ToggleFlag {
+                            key: copy_key.clone(),
+                        },
+                    )
+                }),
+        );
     }
 
     let mut recipients = col().w_full().gap(6.0).child(to_line);
     if show_copies {
+        if long_to {
+            recipients = recipients.child(
+                row()
+                    .key(format!("envelope-to-full-{id}"))
+                    .w_full()
+                    .gap(8.0)
+                    .child(label("To", META, t.secondary).w(48.0).shrink_by(0.0))
+                    .child(
+                        label(cur_to, META, t.ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+            );
+        }
         for (name, key) in [("Cc", "cc"), ("Bcc", "bcc")] {
             let value = addresses(&item["args"][key]);
             if !value.is_empty() {
@@ -1304,7 +1341,11 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         t,
                         true,
                     )
-                    .grow(1.0),
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .help(cur_sub.to_owned()),
                 ),
         );
 
@@ -2350,5 +2391,72 @@ mod tests {
         rt.click("approval-comment-linear1");
         rt.frame(0.0);
         assert!(rt.find("always-allow-linear1").is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn long_address_respects_copy_toggle_and_wide_card_bounds() {
+    for width in [720.0, 839.0, 840.0, 960.0, 1440.0] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                crate::home::preview_dark(&mut s);
+                crate::ui_audit::apply(&mut s, "worst").unwrap();
+                s
+            })
+            .headless_runtime((width, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        if width < 840.0 {
+            rt.click("queue-approval:email-jordan");
+        }
+        let ([x, _, w, _], _) = rt.presented("draft-email-jordan-to").unwrap();
+        let ([copy_x, _, copy_w, _], _) = rt.presented("Recipients").unwrap();
+        let ([card_x, _, card_w, _], _) = rt.presented("approval-email-jordan").unwrap();
+        assert!(
+            w >= 80.0 && x + w <= copy_x - 3.0,
+            "recipient overlaps copies at {width}pt: addr {x}+{w}, copies {copy_x}+{copy_w}"
+        );
+        assert!(copy_x + copy_w <= card_x + card_w);
+        let address = rt.state.snapshot.pending_approvals[0]["args"]["to"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("To")
+                    && node.value() == Some(address.as_str()))
+        );
+        rt.update(|_, tx| tx.focus("draft-email-jordan-to", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        let edit = &rt.state.fields["draft-email-jordan-to"];
+        assert_eq!(
+            edit.text, address,
+            "keyboard navigation must not edit the address"
+        );
+        assert_eq!(
+            edit.focus,
+            address.len(),
+            "keyboard reaches the full domain"
+        );
+        rt.update(|_, tx| tx.focus("Recipients", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.flags.contains("copies-email-jordan"));
+        assert!(rt.find("envelope-to-full-email-jordan").is_some());
+        assert!(rt.find("email-send-email-jordan").is_some());
+        assert!(rt.state.error.is_none() && !rt.state.sending);
     }
 }

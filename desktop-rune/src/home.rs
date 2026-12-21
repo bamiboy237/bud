@@ -137,7 +137,6 @@ pub(crate) struct Receipt {
     label: &'static str,
     summary: String,
     completion: Option<(String, String)>,
-    compact_detail: bool,
     visible_at: Option<f64>,
     expires_at: f64,
 }
@@ -166,10 +165,12 @@ pub(crate) fn review_before_resolution(
     }
     let label = match event.kind.as_str() {
         "approval.granted" => "Approved",
+        // Depending on the projected event batch, either event can first
+        // carry the authoritative snapshot with the expired request removed.
+        "approval.expired" => "Expired",
+        "approval.denied" if event.data["expired"] == true => "Expired",
         "approval.denied"
-            if event.data["reason"].is_null()
-                && event.data["expired"] != true
-                && event.data["revision_message_id"].is_null() =>
+            if event.data["reason"].is_null() && event.data["revision_message_id"].is_null() =>
         {
             "Declined"
         }
@@ -215,7 +216,7 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
         .get(idx + 1)
         .or_else(|| idx.checked_sub(1).and_then(|prev| ids.get(prev)))
         .cloned();
-    let compact_detail = s.home_selected.as_deref() == Some(id);
+    let explicitly_selected = s.home_selected.as_deref() == Some(id);
     let queue = collect_queue(s, s.doc("home"));
     let item = queue.iter().find(|item| item.id == id);
     let summary = item.map_or_else(String::new, receipt_summary);
@@ -234,7 +235,7 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
             };
             Some((approval_id.to_owned(), copy))
         });
-    if compact_detail {
+    if explicitly_selected {
         s.home_selected = next;
         s.save_ui_state();
     }
@@ -251,7 +252,6 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
         label,
         summary,
         completion,
-        compact_detail,
         visible_at,
         expires_at,
     });
@@ -605,7 +605,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         .find(|item| Some(item.id.as_str()) == selected_id && item.kind != QueueKind::Routine);
     let receipt = s.home_receipt.as_ref();
     let detail = compact
-        && (receipt.is_some_and(|receipt| receipt.compact_detail)
+        && (receipt.is_some()
             || selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str())));
     // Reserve the review column at wide sizes even when nothing needs review.
     // A new approval must not re-center or narrow the queue under the pointer.
@@ -1770,4 +1770,101 @@ fn rapid_distinct_decisions_keep_only_one_receipt_and_do_not_leave_history() {
     }
     assert!(rt.find("home-resolution-receipt").is_none());
     assert!(rt.find("home-empty-chat").is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn wide_automatic_review_receipt_survives_a_narrow_resize() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((1120.0, 780.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.state.home_selected.is_none());
+    assert!(rt.find("approval-email-jordan").is_some());
+    rt.update(|s, tx| {
+        let remaining = Snapshot {
+            pending_approvals: s.snapshot.pending_approvals[1..].to_vec(),
+            ..Snapshot::default()
+        };
+        assert!(s.apply_live_event(
+            crate::api::Event {
+                kind: "approval.granted".into(),
+                data: json!({"approval_id": "email-jordan"}),
+                seq: 1,
+                live: false,
+            },
+            Some(remaining),
+            tx
+        ));
+    });
+    for _ in 0..25 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("home-resolution-receipt").is_some());
+    rt.set_viewport((720.0, 510.0), 1.0);
+    rt.frame(0.016);
+    assert!(rt.find("home-resolution-receipt").is_some());
+    assert!(rt.find("review-back").is_some());
+    assert!(rt.find("approval-email-jordan").is_none());
+    for _ in 0..140 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("home-resolution-receipt").is_none());
+    assert!(rt.find("queue-approval:launch-decisions").is_some());
+}
+
+#[cfg(test)]
+#[test]
+fn an_expiration_is_explained_without_preserving_any_review_actions() {
+    for (kind, data) in [
+        ("approval.expired", json!({"approval_id":"email-jordan"})),
+        (
+            "approval.denied",
+            json!({"approval_id":"email-jordan", "expired":true}),
+        ),
+    ] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("queue-approval:email-jordan");
+        assert!(rt.find("approval-email-jordan").is_some());
+        rt.update(|s, tx| {
+            let remaining = Snapshot {
+                pending_approvals: s.snapshot.pending_approvals[1..].to_vec(),
+                ..Snapshot::default()
+            };
+            assert!(s.apply_live_event(
+                crate::api::Event {
+                    kind: kind.into(),
+                    data,
+                    seq: 1,
+                    live: false,
+                },
+                Some(remaining),
+                tx
+            ));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("approval-email-jordan").is_none());
+        assert!(rt.find("email-deny-email-jordan").is_none());
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label()
+                .is_some_and(|label| label.starts_with("Expired: Email to "))
+        }));
+        for _ in 0..160 {
+            rt.frame(0.016);
+        }
+        assert!(rt.find("approval-launch-decisions").is_some());
+        assert!(rt.find("home-resolution-receipt").is_none());
+    }
 }

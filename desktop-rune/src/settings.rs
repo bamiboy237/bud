@@ -335,30 +335,36 @@ fn appearance(s: &State, t: Theme) -> El {
     let current = &s.doc("settings")["appearance"];
     let preset = current["theme"].as_str().unwrap_or("studio");
     let mode = current["mode"].as_str().unwrap_or("light");
+    let preference_row = |title, key, selected, options| {
+        row()
+            .w_full()
+            .items_center()
+            .gap(12.0)
+            .min_h(32.0)
+            .child(
+                label(title, LABEL, t.row_ink)
+                    .w(100.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            )
+            .child(
+                preference_options(title, key, selected, options, t)
+                    .key(format!("appearance-{key}"))
+                    .shrink_by(0.0),
+            )
+    };
     group([
-        pair(
+        preference_row(
             "Color mode",
-            "",
-            preference_options(
-                "Color mode",
-                "mode",
-                mode,
-                [("System", "system"), ("Light", "light"), ("Dark", "dark")],
-                t,
-            ),
-            t,
+            "mode",
+            mode,
+            [("System", "system"), ("Light", "light"), ("Dark", "dark")],
         ),
-        pair(
+        preference_row(
             "Theme",
-            "",
-            preference_options(
-                "Theme",
-                "theme",
-                preset,
-                [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
-                t,
-            ),
-            t,
+            "theme",
+            preset,
+            [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
         ),
     ])
     .max_w(424.0)
@@ -630,6 +636,65 @@ pub fn preview_memory(s: &mut State) {
 mod tests {
     use super::*;
     use rune::Env;
+
+    #[test]
+    fn connected_apps_escape_clears_unsaved_secret_and_returns_focus() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("select-COMPOSIO_API_KEY");
+        for key in [rune::Key::Text("not-a-live-key".into()), rune::Key::Escape] {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(rt.find("COMPOSIO_API_KEY").is_none());
+        assert!(rt.state.field("COMPOSIO_API_KEY").is_empty());
+        assert_eq!(rt.presented_focus_key(), Some("select-COMPOSIO_API_KEY"));
+    }
+
+    #[test]
+    fn provider_editor_cannot_open_while_an_account_action_is_pending() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s.busy = true;
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("select-COMPOSIO_API_KEY");
+        assert!(rt.find("COMPOSIO_API_KEY").is_none());
+    }
+
+    #[test]
+    fn appearance_uses_one_nearby_value_column_at_compact_and_wide_sizes() {
+        for width in [720.0, 1560.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_appearance(&mut s);
+                    s
+                })
+                .headless_runtime((width, 640.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let ([pane_x, _, pane_w, _], _) = rt.presented("appearance-tab").unwrap();
+            let ([mode_x, _, mode_w, _], _) = rt.presented("appearance-mode").unwrap();
+            let ([theme_x, _, theme_w, _], _) = rt.presented("appearance-theme").unwrap();
+            assert!((mode_x - theme_x).abs() < 0.5);
+            assert!((mode_x - pane_x - 112.).abs() < 0.5);
+            assert!(mode_x + mode_w.max(theme_w) <= pane_x + pane_w + 0.5);
+        }
+    }
 
     #[test]
     fn connected_apps_aligns_actions_and_keeps_the_key_editor_inside_its_column() {
