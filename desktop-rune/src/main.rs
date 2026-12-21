@@ -132,7 +132,6 @@ fn sidebar(s: &State, t: Theme) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
     let theme = Theme::new(appearance, cx.system_dark()).compact_workspace();
-    let account_setup = s.needs_onboarding || s.onboarding_open;
     let t = theme.accessibility(
         cx.system_reduced_motion(),
         cx.system_reduced_transparency(),
@@ -162,11 +161,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
             Page::Gallery => gallery::view(s, t, width).key("gallery-page"),
         }
-    };
-    let page = if !account_setup && !s.session.is_empty() && s.page != Page::Browser {
-        review_motion::reveal_without_exit(page, t)
-    } else {
-        page
     };
     let mut panel = col()
         .key("workspace")
@@ -289,6 +283,7 @@ fn spec() -> AppSpec<State> {
             ("home_refined_v3", home::preview),
             ("home-dark", home::preview_dark),
             ("chat", chat::preview),
+            ("chat-empty", chat::preview_empty),
             ("chat_refined_v3", chat::preview),
             ("chat_activity_expanded_v2", chat::preview_activity_expanded),
             ("review-working", |s| chat::preview_review(s, "working")),
@@ -975,6 +970,29 @@ mod tests {
         assert_eq!(rt.state.session, primary);
         assert_eq!(rt.state.draft.text, "Keep this draft across resize.");
         assert!(!rt.state.busy);
+    }
+
+    #[test]
+    fn first_approval_preserves_home_grid_and_preexisting_row_width() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                home::preview(&mut s);
+                s.snapshot.pending_approvals.clear();
+                s.docs.insert("home", serde_json::json!({}));
+                s
+            })
+            .headless_runtime((1120., 780.), Env::default());
+        rt.frame(0.);
+        let greeting = rt.presented("home-greeting").unwrap().0;
+        let queue = rt.presented("home-queue-pane").unwrap().0;
+        rt.update(|s, _| home::preview(s));
+        rt.frame(0.04);
+        let updated_greeting = rt.presented("home-greeting").unwrap().0;
+        let updated_queue = rt.presented("home-queue-pane").unwrap().0;
+        assert_eq!(greeting[0], updated_greeting[0]);
+        assert_eq!(queue, updated_queue);
+        assert!(rt.find("approval-email-jordan").is_some());
     }
 
     #[test]

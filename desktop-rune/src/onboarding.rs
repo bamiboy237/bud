@@ -663,7 +663,7 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                         .on_press(move |s: &mut State, tx: &mut Tx| {
                             reset_step(s);
                             s.setup_step = SetupStep::Key(select.clone());
-                            tx.focus(&select, true);
+                            tx.focus(&select, tx.focus_visible());
                         })
                     }),
             );
@@ -794,7 +794,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                     .disabled(s.busy)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         reset_step(s);
-                        tx.focus(&cancel_focus, true);
+                        tx.focus(&cancel_focus, tx.focus_visible());
                     }),
                 )
                 .child(

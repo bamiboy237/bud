@@ -3,7 +3,6 @@ use rune::{Color, El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
-    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
         BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action,
@@ -59,9 +58,9 @@ pub fn view(s: &State, t: Theme) -> El {
         Tab::General => general(s, t).key("general-tab"),
         Tab::Appearance => appearance(s, t).key("appearance-tab"),
         Tab::Permissions => permissions(s, t).key("permissions-tab"),
-        Tab::Integrations => subsection("Connected apps", integrations(s, t), t)
-            .key("integrations-tab")
-            .max_w(424.0),
+        Tab::Integrations => {
+            subsection("Connected apps", integrations(s, t), t).key("integrations-tab")
+        }
         Tab::Memory => memory(s, t).key("memory-tab"),
         Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
     };
@@ -75,10 +74,7 @@ pub fn view(s: &State, t: Theme) -> El {
             .pt(WORKSPACE_TOP)
             .child(col().w_full().shrink_by(0.0).items_start().child(tabs))
             .child(crate::scroll(
-                col()
-                    .w_full()
-                    .pt(16.0)
-                    .child(review_motion::reveal_without_exit(pane, t)),
+                col().w_full().pt(16.0).child(pane.max_w(424.0)),
             )),
     )
 }
@@ -138,6 +134,18 @@ fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
         .items_center()
         .child(left)
         .child(control.shrink_by(0.0))
+}
+
+// The label is the control, not a separate label with a tiny arrow hit area.
+fn navigation_row(key: &str, title: &str, t: Theme) -> El {
+    action(title, t)
+        .key(key.to_owned())
+        .press_on_return()
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .fill(t.well)
+        .child(label(title, LABEL, t.row_ink).max_w(408.0))
 }
 
 fn group(rows: impl IntoIterator<Item = El>) -> El {
@@ -251,22 +259,12 @@ fn general(s: &State, t: Theme) -> El {
             "Approvals & models",
             [
                 pair("Strict approvals", "", approval, t),
-                pair(
-                    "Model access",
-                    "",
-                    ghost_icon(
-                        "manage-accounts",
-                        "Manage accounts and API keys",
-                        crate::theme::ICON_FORWARD,
-                        t,
-                    )
-                    .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
+                navigation_row("manage-accounts", "Accounts and API keys", t).on_press(
+                    |s: &mut State, tx: &mut Tx| {
                         s.onboarding_open = true;
                         s.load("onboarding");
-                        tx.focus("account-access-done", true);
-                    }),
-                    t,
+                        tx.focus("account-access-done", tx.focus_visible());
+                    },
                 ),
             ],
             t,
@@ -278,37 +276,19 @@ fn permissions(s: &State, t: Theme) -> El {
     let pane = col().w_full().gap(16.0).child(section(
         "Connections",
         [
-            pair(
-                "Connected apps",
-                "",
-                ghost_icon(
-                    "permissions-integrations",
-                    "Manage connected apps",
-                    crate::theme::ICON_FORWARD,
-                    t,
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
+            navigation_row("permissions-integrations", "Connected apps", t).on_press(
+                |s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Integrations);
                     tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
-                }),
-                t,
+                },
             ),
-            pair(
-                "Computers",
-                "",
-                ghost_icon(
-                    "permissions-computers",
-                    "View paired computers",
-                    crate::theme::ICON_FORWARD,
-                    t,
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
+            navigation_row("permissions-computers", "Computers", t).on_press(
+                |s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Computers);
                     tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
-                }),
-                t,
+                },
             ),
         ],
         t,
@@ -422,69 +402,77 @@ fn integrations(s: &State, t: Theme) -> El {
     }
     let doc = s.doc("connections");
     let mut pane = col().key("connected-apps-content").w_full().gap(12.0);
-    if doc.is_null() {
-        pane = pane.child(loading(s, "connections", t));
-    } else {
-        let rows = [("gmail", "Gmail"), ("calendar", "Google Calendar")].map(|(toolkit, name)| {
-            let status = string(&doc["statuses"], toolkit);
-            let control = if status == "ACTIVE" {
-                label("Connected", META, t.good)
-            } else if matches!(status, "" | "UNAVAILABLE") {
-                label("Unavailable", META, t.secondary)
-            } else {
-                let resume = status == "CONNECT_REQUESTED";
-                let verb = if resume { "Continue" } else { "Connect" };
-                ghost_icon(
-                    format!("connect-{toolkit}"),
-                    format!("{verb} {name} sign-in"),
-                    crate::theme::ICON_OPEN,
-                    t,
-                )
-                .press_on_return()
-                .disabled(s.busy)
-                .on_press(move |s: &mut State| {
-                    if s.busy {
-                        return;
-                    }
-                    s.mutate(
-                        Method::POST,
-                        format!("connections/{toolkit}/connect"),
-                        Some(json!({"resume":resume, "refresh":resume})),
-                        None,
-                        |s, doc, tx| {
-                            crate::onboarding::open_link(s, tx, string(&doc, "url"));
-                            s.load("connections");
-                        },
-                    )
-                })
-            };
-            pair(
-                name,
-                if status == "CONNECT_REQUESTED" {
-                    "Waiting for sign-in"
+    let rows = [("gmail", "Gmail"), ("calendar", "Google Calendar")].map(|(toolkit, name)| {
+        let status = string(&doc["statuses"], toolkit);
+        let control = if doc.is_null() {
+            label(
+                if s.error.is_some() {
+                    "Unavailable"
                 } else {
-                    ""
+                    "Checking…"
                 },
-                control,
+                META,
+                t.secondary,
+            )
+        } else if status == "ACTIVE" {
+            label("Connected", META, t.good)
+        } else if matches!(status, "" | "UNAVAILABLE") {
+            label("Unavailable", META, t.secondary)
+        } else {
+            let resume = status == "CONNECT_REQUESTED";
+            let verb = if resume { "Continue" } else { "Connect" };
+            ghost_icon(
+                format!("connect-{toolkit}"),
+                format!("{verb} {name} sign-in"),
+                crate::theme::ICON_OPEN,
                 t,
             )
-        });
-        pane = pane
-            .child(
-                row()
-                    .items_center()
-                    .w_full()
-                    .child(label("Accounts", META, t.secondary).grow(1.0))
-                    .child(refresh("connections", t)),
-            )
-            .child(group(rows));
-        if doc["restart_required"] == true {
-            pane = pane.child(paragraph(
-                "Restart Bud to use the updated accounts.",
-                t.secondary,
-            ));
-        }
+            .press_on_return()
+            .disabled(s.busy)
+            .on_press(move |s: &mut State| {
+                if s.busy {
+                    return;
+                }
+                s.mutate(
+                    Method::POST,
+                    format!("connections/{toolkit}/connect"),
+                    Some(json!({"resume":resume, "refresh":resume})),
+                    None,
+                    |s, doc, tx| {
+                        crate::onboarding::open_link(s, tx, string(&doc, "url"));
+                        s.load("connections");
+                    },
+                )
+            })
+        };
+        pair(
+            name,
+            if status == "CONNECT_REQUESTED" {
+                "Waiting for sign-in"
+            } else {
+                ""
+            },
+            control,
+            t,
+        )
+        .min_h(42.0)
+    });
+    pane = pane
+        .child(
+            row()
+                .items_center()
+                .w_full()
+                .child(label("Accounts", META, t.secondary).grow(1.0))
+                .child(refresh("connections", t)),
+        )
+        .child(group(rows));
+    if doc["restart_required"] == true {
+        pane = pane.child(paragraph(
+            "Restart Bud to use the updated accounts.",
+            t.secondary,
+        ));
     }
+
     pane.child(crate::onboarding::providers(s, t, "integration"))
 }
 
@@ -520,15 +508,16 @@ fn memory(s: &State, t: Theme) -> El {
             Some(note)
         });
     let notes = group(rows);
+    if seen.is_empty() {
+        return col().w_full().child(
+            label("No memories used in this conversation.", BODY, t.secondary).key("memory-empty"),
+        );
+    }
     col()
         .w_full()
         .gap(8.0)
         .child(label("Used in this conversation", ROW_TITLE, t.ink))
-        .child(if seen.is_empty() {
-            label("No memories used.", BODY, t.secondary).key("memory-empty")
-        } else {
-            notes
-        })
+        .child(notes)
 }
 
 fn computers(s: &State, t: Theme) -> El {
@@ -673,6 +662,58 @@ mod tests {
     }
 
     #[test]
+    fn connection_refresh_does_not_shift_keys_or_change_hit_locations() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                let _ = s.docs.remove("connections");
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        let key = rt.presented("select-COMPOSIO_API_KEY").unwrap().0;
+        let refresh = rt.presented("refresh-connections").unwrap().0;
+        rt.update(|s, _| {
+            s.docs.insert(
+                "connections",
+                json!({"statuses":{
+                    "gmail":"ACTIVE","calendar":"CONNECT_REQUESTED"
+                }}),
+            );
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.presented("select-COMPOSIO_API_KEY").unwrap().0, key);
+        assert_eq!(rt.presented("refresh-connections").unwrap().0, refresh);
+        assert!(rt.find("connect-calendar").is_some());
+    }
+
+    #[test]
+    fn connection_key_form_survives_rapid_tab_switching() {
+        for reduced_motion in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_integrations(&mut s);
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(reduced_motion);
+            rt.frame(0.);
+            for i in 0..5 {
+                rt.click("select-COMPOSIO_API_KEY");
+                rt.frame(i as f64 * 0.025 + 0.008);
+                assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+                rt.click("Cancel");
+                rt.click("Appearance");
+                assert!(rt.find("COMPOSIO_API_KEY").is_none());
+                rt.click("Permissions");
+                rt.click("permissions-integrations");
+            }
+            assert!(rt.find("select-COMPOSIO_API_KEY").is_some());
+        }
+    }
+    #[test]
     fn subsection_navigation_preserves_keyboard_focus_at_minimum_width() {
         let mut rt = crate::app()
             .init(|| {
@@ -716,12 +757,12 @@ mod tests {
             rt.frame(0.0);
             let ([left, _, width, _], _) = rt.presented("settings-grid").unwrap();
             let ([row_x, y, _, h], _) = rt.presented("Strict approvals").unwrap();
-            let ([_, following, _, next_h], _) = rt.presented("Model access").unwrap();
+            let ([_, following, _, next_h], _) = rt.presented("manage-accounts").unwrap();
             let ([_, _, hit_w, hit_h], _) = rt.presented("manage-accounts").unwrap();
             assert!((left - row_x).abs() < 0.5 && (width - 592.0).abs() < 0.5);
             assert!((h - 32.0).abs() < 0.5 && (next_h - 32.0).abs() < 0.5);
             assert!((following - y - h - 4.0).abs() < 0.5);
-            assert_eq!((hit_w, hit_h), (32.0, 32.0));
+            assert!((hit_w - 424.0).abs() < 0.5 && (hit_h - 32.0).abs() < 0.5);
             rt.click("Appearance");
             rt.click("Dark");
             assert!(rt.find("settings-tabs").is_some());

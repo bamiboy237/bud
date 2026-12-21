@@ -136,6 +136,67 @@ fn chat_reading_and_composing_share_a_column_with_long_content() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn first_chat_stays_centered_while_typing_and_docks_after_first_turn() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    let y = |rt: &rune::Runtime<State>| rt.presented("composer-dock").unwrap().0[1];
+    let initial = y(&rt);
+    assert!(
+        (190.0..300.0).contains(&initial),
+        "first composer y: {initial}"
+    );
+    rt.click("draft");
+    rt.key(rune::KeyEvent {
+        key: Key::Text("Hello Bud".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.01);
+    assert_eq!(rt.state.draft.text, "Hello Bud");
+    assert!((y(&rt) - initial).abs() < 0.5);
+    rt.update(|s, _| {
+        s.snapshot.transcript =
+            serde_json::from_value(json!([{"role":"user","text":"Hello Bud"}])).unwrap();
+    });
+    rt.settle_all();
+    rt.frame(0.65);
+    assert!(y(&rt) > 400.0);
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+}
+
+#[cfg(test)]
+#[test]
+fn typing_during_a_response_never_moves_stop_or_send() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.run_active = true;
+            s.snapshot.pending_approvals.clear();
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    let stop = rt.presented("Stop").unwrap().0;
+    let send = rt.presented("send").unwrap().0;
+    rt.click("draft");
+    rt.key(rune::KeyEvent {
+        key: Key::Text("A follow-up".into()),
+        mods: Default::default(),
+    });
+    rt.frame(0.08);
+    assert_eq!(rt.presented("Stop").unwrap().0, stop);
+    assert_eq!(rt.presented("send").unwrap().0, send);
+    assert!(rt.state.can_send());
+}
+
 pub fn view(s: &State, t: Theme) -> El {
     if let Some(view) = crate::artifacts::view(s, t) {
         return view;
@@ -326,7 +387,16 @@ pub fn view(s: &State, t: Theme) -> El {
             )
             .key("session-status"),
         );
-    } else if s.snapshot.transcript.is_empty()
+    }
+    // Keep the same composer mounted, including while a first send is pending.
+    // It only docks once there is something in the conversation to read.
+    let empty = !s.in_activity()
+        && !s.snapshot.run_active
+        && !matches!(
+            s.snapshot.status.as_str(),
+            "failed" | "cancelled" | "interrupted"
+        )
+        && s.snapshot.transcript.is_empty()
         && s.activities.is_empty()
         && !s
             .snapshot
@@ -337,13 +407,8 @@ pub fn view(s: &State, t: Theme) -> El {
         && s.snapshot.pending_approvals.is_empty()
         && s.snapshot.pending_setup.is_empty()
         && s.snapshot.queued_messages.is_empty()
-    {
-        timeline = timeline.child(
-            label("Start a conversation", BODY, t.secondary)
-                .key("empty")
-                .pt(32.0),
-        );
-    }
+        && s.snapshot.tasks.is_empty()
+        && s.snapshot.background_items.is_empty();
 
     let mut root = col().w_full().min_h(0.0).grow(1.0).items_center();
     if s.in_activity() {
@@ -414,7 +479,13 @@ pub fn view(s: &State, t: Theme) -> El {
         }
         root
     } else {
-        root.child(composer(s, t))
+        root.child(composer(s, t)).child(
+            col()
+                .key("chat-empty-space")
+                .grow(if empty { 1.0 } else { 0.0 })
+                .h(0.0)
+                .a11y_hidden(),
+        )
     }
 }
 
@@ -1194,13 +1265,7 @@ pub fn composer(s: &State, t: Theme) -> El {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(
-                if active && s.draft.text.trim().is_empty() && s.attachments.is_empty() {
-                    controls
-                } else {
-                    controls.child(send)
-                },
-            ),
+            .child(controls.child(send)),
     )
 }
 
@@ -1508,6 +1573,12 @@ pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
         spans.push(Span::new(start, end).color(color));
     }
     spans
+}
+
+pub fn preview_empty(s: &mut State) {
+    s.page = Page::Chat;
+    s.session = "empty-conversation".into();
+    s.primary_session = s.session.clone();
 }
 
 pub fn preview(s: &mut State) {

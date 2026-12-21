@@ -7,8 +7,8 @@ use crate::{
     review_motion,
     state::{State, items, string},
     theme::{
-        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, WORKSPACE_TOP, action, button, card,
-        ghost_icon, icon, inline, input, label, paragraph, space, toggle,
+        BODY, ICON_BACK, ICON_CLOSE, ICON_PLUS, ICON_SLIDERS, LABEL, META, Theme, WORKSPACE_TOP,
+        action, button, card, ghost_icon, icon, inline, input, label, paragraph, space, toggle,
     },
 };
 
@@ -308,7 +308,8 @@ pub fn view(s: &State, t: Theme) -> El {
         .gap(8.0);
     if s.form_open {
         return crate::scroll_workspace(review_motion::reveal_without_exit(
-            body.key("routines-create")
+            body.max_w(488.0)
+                .key("routines-create")
                 .child(label("New routine", crate::theme::TITLE, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
@@ -656,13 +657,6 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
             )
             .key("View report")
             .expanded(selected)
-            .child(
-                icon(crate::theme::CHEVRON, t.secondary).rotate(if selected {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                }),
-            )
             .disabled(s.busy)
             .on_press(move |s: &mut State| {
                 if selected {
@@ -816,43 +810,51 @@ fn form(s: &State, t: Theme) -> El {
         }
     }
     options = options.child(
-        inline("Advanced", t)
-            .key(ADVANCED)
-            .expanded(advanced)
-            .child(
-                icon(crate::theme::CHEVRON, t.secondary).rotate(if advanced {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                }),
+        ghost_icon(
+            ADVANCED,
+            if advanced {
+                "Hide advanced settings"
+            } else {
+                "Advanced settings"
+            },
+            ICON_SLIDERS,
+            t,
+        )
+        .expanded(advanced)
+        .fill(if advanced {
+            t.hover
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .press_on_return()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            crate::actions::dispatch(
+                s,
+                tx,
+                crate::actions::ComponentAction::ToggleFlag {
+                    key: ADVANCED.into(),
+                },
             )
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                crate::actions::dispatch(
-                    s,
-                    tx,
-                    crate::actions::ComponentAction::ToggleFlag {
-                        key: ADVANCED.into(),
-                    },
-                )
-            }),
+        }),
     );
     if advanced {
-        options = options.child(
+        options = options.child(review_motion::reveal_without_exit(
             row()
                 .key("advanced-fields")
                 .w_full()
                 .gap(8.0)
                 .child(field_row(FIELDS[3], "Time zone", "UTC"))
                 .child(field_row(FIELDS[4], "Skill", "research")),
-        );
+            t,
+        ));
     }
-    card(t).padding(10.0).gap(8.0)
+    col().w_full().gap(12.0)
         .child(field_row(FIELDS[0],"Name","Weekly research brief"))
         .child(col().gap(6.0).child(label("Instructions",LABEL,t.ink))
             .child(input(s,FIELDS[1],"What should Bud do?",t).w_full().min_h(68.0)))
         .child(options)
         .child(row().w_full().justify_end().items_center().gap(8.0)
-            .child(inline("Cancel",t).disabled(s.busy).on_press(cancel_form))
+            .child(ghost_icon("Cancel", "Cancel new routine", ICON_CLOSE, t).press_on_return().disabled(s.busy).on_press(cancel_form))
             .child(button("Create",t,enabled).opacity(if enabled{1.0}else{0.42}).key("Create routine").label("Create routine").disabled(!enabled)
                 .on_press(|s:&mut State|{
                     let Some(cron)=schedule(s) else{return;};

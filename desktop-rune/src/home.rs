@@ -607,7 +607,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     let detail = compact
         && (receipt.is_some_and(|receipt| receipt.compact_detail)
             || selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str())));
-    let split = !compact && (selection.is_some() || receipt.is_some());
+    // Reserve the review column at wide sizes even when nothing needs review.
+    // A new approval must not re-center or narrow the queue under the pointer.
+    let split = !compact;
     let advancing = receipt.is_some();
     let attention_count = active_queue.iter().filter(|item| !item.is_update()).count();
     let mut left_col = col().key("home-left").min_w(0.0).gap(12.0);
@@ -691,9 +693,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             let queued = action(&item.text, t)
                 .key(format!("queue-{}", item.id))
                 .w_full()
-                .min_h(38.0)
+                .min_h(36.0)
                 .px(8.0)
-                .py(6.0)
+                .py(5.0)
                 .gap(8.0)
                 .radius(8.0)
                 .fill(if active {
@@ -708,7 +710,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .child(
                     label(
                         &item.text,
-                        if active { ROW_TITLE } else { HOME_DETAIL_TEXT },
+                        HOME_DETAIL_TEXT,
                         if active { t.ink } else { t.row_ink },
                     )
                     .grow(1.0)
@@ -965,7 +967,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             panel
         })
         .w_full()
-        .max_w(if compact { 560.0 } else { HOME_WIDTH })
+        .max_w(560.0)
     } else {
         col()
             .w_full()

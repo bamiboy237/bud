@@ -436,6 +436,8 @@ pub fn capture_settings_send(path: &Path) -> Result<(), Box<dyn Error>> {
                 });
             }
             215 => click(&mut rt, "New routine")?,
+            226 => click(&mut rt, "routine-advanced")?,
+            233 => click(&mut rt, "routine-advanced")?,
             245 => rt.update(|s, tx| {
                 crate::navigate_ui(s, tx, crate::state::Page::Chat);
                 s.snapshot = Default::default();
@@ -443,6 +445,10 @@ pub fn capture_settings_send(path: &Path) -> Result<(), Box<dyn Error>> {
             }),
             294 => rt.update(|s, tx| {
                 s.draft = rune::TextEdit::default();
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"user","text":"Checking Bud"}
+                ]))
+                .expect("valid fixture transcript");
                 s.show_accepted_send(tx);
             }),
             _ => (),
