@@ -2607,10 +2607,6 @@ fn markdown_tables_render_cells_within_the_conversation() {
 
 fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -> El {
     let t = t.log();
-    let t = Theme {
-        muted: t.secondary,
-        ..t
-    };
     let lang = language.split_whitespace().next().unwrap_or("Text");
     let code = source.trim_end_matches('\n');
     let body = label(code, META.mono().lh(18.0), t.prose)
@@ -2634,7 +2630,7 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
                 .pr(5.0)
                 .h(29.0)
                 .child(
-                    label(lang, META.mono(), t.muted)
+                    label(lang, META.mono(), t.secondary)
                         .min_w(0.0)
                         .grow(1.0)
                         .truncate_fade()
@@ -2679,7 +2675,9 @@ pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
                 || (hash_comments && ch == '#')
             {
                 while chars.next_if(|(_, ch)| *ch != '\n').is_some() {}
-                t.muted
+                // Comments can carry instructions and important context.
+                // Use readable secondary ink on both the code plate and file viewer.
+                t.secondary
             } else if matches!(ch, '"' | '\'' | '`') {
                 while let Some((_, next)) = chars.next_if(|(_, next)| *next != '\n') {
                     if next == ch {
@@ -2757,6 +2755,24 @@ pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
         spans.push(Span::new(start, end).color(color));
     }
     spans
+}
+
+#[test]
+fn meaningful_code_metadata_and_comments_are_readable_in_all_palettes() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let theme = Theme::new(&json!({"theme":preset,"mode":mode}), false);
+            for (surface, background) in [(theme.log(), theme.code), (theme, theme.card)] {
+                let foreground = surface.secondary;
+                let (fg, bg) = (foreground.luminance(), background.luminance());
+                let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(contrast >= 4.5, "{preset} {mode}: {contrast}");
+                let spans = highlight("# important comment", "python", surface);
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].color, Some(foreground));
+            }
+        }
+    }
 }
 
 pub fn preview_empty(s: &mut State) {
