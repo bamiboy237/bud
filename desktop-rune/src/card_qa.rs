@@ -652,10 +652,10 @@ fn replacement_clears_answer_input_not_the_unrelated_request_or_composer() {
         next[1]["args"] = json!({"question":"New question"});
         snapshot_change(s, tx, next);
     });
-    assert!(rt.state.fields.get("custom-answer-mode").is_none());
-    assert!(rt.state.fields.get("custom-answer-changed").is_none());
-    assert!(rt.state.fields.get("answer-changed-0").is_none());
-    assert!(rt.state.choices.get("answer-changed-0").is_none());
+    assert!(!rt.state.fields.contains_key("custom-answer-mode"));
+    assert!(!rt.state.fields.contains_key("custom-answer-changed"));
+    assert!(!rt.state.fields.contains_key("answer-changed-0"));
+    assert!(!rt.state.choices.contains_key("answer-changed-0"));
     assert_eq!(rt.state.field("answer-unchanged-0"), "Keep this");
     rt.update(|s, tx| {
         let next = vec![s.snapshot.pending_approvals[0].clone()];
