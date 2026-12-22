@@ -1,6 +1,8 @@
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use reqwest::Method;
-use rune::{El, Key, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input};
+use rune::{
+    El, Key, Link, LinkPaint, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -246,9 +248,13 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     let inline_capture = crate::computer_flow::chat_preview(s, t);
     let mut timeline = content(READING_WIDTH)
         .key("chat-reading-column")
-        .pt(t.space.xxl + 4.0)
-        .pb(14.0)
-        .gap(14.0);
+        .pt(if compact {
+            t.space.xl
+        } else {
+            t.space.xxl + 4.0
+        })
+        .pb(t.space.xl)
+        .gap(t.space.sm);
     let mut activities = s.activities.as_slice();
     let mut review_slot = review_lane(s, t);
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
@@ -270,27 +276,45 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
             timeline =
                 timeline.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
         }
+        // Keep short consecutive messages close without compressing the exchange
+        // between the owner and Bud. Attachments belong to the same turn.
+        let role_changed = index > 0 && s.snapshot.transcript[index - 1].role != turn.role;
+        let turn_margin = if role_changed { t.space.xl } else { 0.0 };
         let mut block = if turn.role == "user" {
             if let Some(activity) = cards::activity(s, group, t) {
                 timeline = timeline.child(activity);
             }
-            col().key(key).w_full().items_end().gap(6.0).child(
-                label(&turn.text, BODY, t.ink)
-                    .key("user-bubble")
-                    .max_w(540.0)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .px(11.0)
-                    .py(7.0)
-                    .radius(11.0)
-                    .fill(t.user_bubble),
-            )
+            col()
+                .key(key)
+                .w_full()
+                .items_end()
+                .gap(t.space.xs)
+                .mt(turn_margin)
+                .children(turn.attachments.iter().map(|file| attachment(file, t)))
+                .children((!turn.text.is_empty()).then(|| {
+                    label(&turn.text, BODY, t.ink)
+                        .key("user-bubble")
+                        .max_w(520.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(16.0)
+                        .fill(t.user_bubble)
+                }))
         } else {
-            let mut block = col().key(key.clone()).w_full().gap(8.0);
+            let mut block = col()
+                .key(key.clone())
+                .w_full()
+                .gap(t.space.sm)
+                .mt(turn_margin);
             if let Some(activity) = cards::activity(s, group, t) {
                 block = block.child(activity);
             }
-            block = block.child(markdown(s, &key, &turn.text, t));
+            if !turn.text.is_empty() {
+                block = block.child(markdown(s, &key, &turn.text, t));
+            }
             if let Some(drafts) = s
                 .snapshot
                 .transcript
@@ -322,8 +346,8 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
             }
             block
         };
-        for file in &turn.attachments {
-            block = block.child(attachment(file, t));
+        if turn.role != "user" {
+            block = block.children(turn.attachments.iter().map(|file| attachment(file, t)));
         }
         timeline = timeline.child(block);
         if turn.seq.is_some()
@@ -364,7 +388,7 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
                 col()
                     .w_full()
                     .key(format!("review-{approval}"))
-                    .max_w(400.0)
+                    .max_w(520.0)
                     .child(cards::approval(s, card, t)),
             );
         }
@@ -457,17 +481,70 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
                 .child(label("Activity", LABEL, t.ink)),
         );
     }
-    root = root.child(
-        col()
-            .key("transcript")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .items_center()
-            .scroll(ScrollSpec::stick_bottom())
-            .child(timeline),
-    );
+    let tail_flag = format!("chat-tail-away:{}", s.session);
+    let scroll_flag = tail_flag.clone();
+    // The native viewport reports only threshold crossings, not every scroll
+    // frame. Pin the jump control over the transcript instead of stealing
+    // height from it or moving the composer when it appears.
+    let mut scroll_area = col()
+        .key("transcript-area")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(
+            col()
+                .key("transcript")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(20.0)
+                .on_scroll_tail_gap_if(48.0, move |s: &mut State, away| {
+                    if away {
+                        s.flags.insert(scroll_flag.clone())
+                    } else {
+                        s.flags.remove(&scroll_flag)
+                    }
+                })
+                .child(timeline),
+        );
+    if s.flags.contains(&tail_flag) {
+        scroll_area = scroll_area.child(
+            row()
+                .key("chat-tail-control")
+                .pin(Some(0.0), None, Some(0.0), Some(6.0))
+                .center()
+                .child(
+                    crate::theme::catalog_ghost_icon(
+                        "chat-jump-latest",
+                        "Jump to latest message",
+                        "arrow-down",
+                        t,
+                    )
+                    .radius(16.0)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .shadow(
+                        t.elevation.card_y,
+                        t.elevation.card_blur,
+                        t.elevation.card_shadow,
+                    )
+                    .wheel_passes_below()
+                    .press_on_return()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.scroll_to_bottom("transcript");
+                        if !s.in_activity() && tx.by_keys() {
+                            tx.focus("draft", true);
+                        }
+                    }),
+                ),
+        );
+    }
+    root = root.child(scroll_area);
     if !s.in_activity()
         && let Some(tasks) = task_bar(s, t)
     {
@@ -513,12 +590,15 @@ fn attachment(file: &Value, t: Theme) -> El {
     action(&format!("Open {name}"), t)
         .key(format!("attachment-{id}"))
         .max_w(420.0)
-        .gap(6.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(t.radius.sm)
+        .min_w(0.0)
+        .min_h(32.0)
+        .gap(t.space.sm)
+        .px(t.space.md)
+        .radius(t.radius.md)
         .fill(t.well)
-        .child(icon(ICON_FILE, t.secondary))
+        .help(format!("Open {name}"))
+        .press_on_return()
+        .child(icon(ICON_FILE, t.secondary).shrink_by(0.0))
         .child(label(&name, META, t.prose).min_w(0.0).truncate_fade())
         .on_press(move |s: &mut State| s.open_attachment(&id, &name))
 }
@@ -829,7 +909,7 @@ fn review_lane(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let mut lane =
-        crate::review_motion::surface(col().key("review-lane").w_full().max_w(400.0).gap(6.0), t);
+        crate::review_motion::surface(col().key("review-lane").w_full().max_w(520.0).gap(6.0), t);
     if !pending.is_empty() {
         let approval = if pending.len() > 1 {
             cards::review_queue(s, &pending, t)
@@ -897,7 +977,7 @@ fn receipt_group(s: &State, turn: &str, receipts: &[&Value], t: Theme) -> El {
     }
     let mut group = crate::theme::card(t)
         .key("receipt-group")
-        .max_w(400.0)
+        .max_w(520.0)
         .padding(6.0)
         .gap(2.0)
         .child(
@@ -993,7 +1073,7 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
             .any(|step| matches!(step.step, ReviewStep::Pending | ReviewStep::Executing));
     let mut result = crate::theme::card(t)
         .key("review-execution")
-        .max_w(400.0)
+        .max_w(520.0)
         .padding(10.0)
         .gap(4.0)
         .child(label(
@@ -1491,37 +1571,144 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
         )
 }
 
+// The same inline model is used by prose paragraphs and table cells. A styled
+// link must also be a real pointer/keyboard target, not a dead underline.
+#[derive(Default)]
+struct MarkdownInline {
+    text: String,
+    spans: Vec<Span>,
+    links: Vec<Link>,
+}
+
+impl MarkdownInline {
+    fn render(self, style: rune::tok::TextStyle, color: rune::Color) -> El {
+        let mut node = label(self.text, style, color)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .spans(self.spans)
+            .selectable(true);
+        if !self.links.is_empty() {
+            for link in self.links {
+                node = node.link(link);
+            }
+            node = node.on_link(|s: &mut State, destination, tx: &mut Tx| {
+                // Never interpret a generated URL as a tool invocation or load
+                // it automatically. Rune only receives it after user activation.
+                if tx
+                    .open_url_redacted_then(destination, |s: &mut State, result, _| {
+                        if result.is_err() {
+                            s.error = Some("Couldn’t open this link.".into());
+                        }
+                    })
+                    .is_err()
+                {
+                    s.error = Some("Couldn’t open this link.".into());
+                }
+            });
+        }
+        node
+    }
+}
+
+fn markdown_web_url(value: &str) -> Option<String> {
+    if value.len() > 8192
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+struct MarkdownList {
+    next: Option<u64>,
+    marker: Option<String>,
+    marker_width: f32,
+}
+
+fn flush_markdown(
+    blocks: &mut Vec<El>,
+    block: &mut MarkdownInline,
+    heading: Option<HeadingLevel>,
+    lists: &mut [MarkdownList],
+    quote_depth: usize,
+    t: Theme,
+) {
+    if block.text.is_empty() {
+        return;
+    }
+    let heading_style = match heading {
+        Some(HeadingLevel::H1 | HeadingLevel::H2) => crate::theme::TITLE,
+        Some(_) => crate::theme::CARD_HEAD,
+        None => BODY,
+    };
+    let ink = if heading.is_some() {
+        t.row_ink
+    } else {
+        t.prose
+    };
+    let mut text = std::mem::take(block).render(heading_style, ink).w_full();
+    if let Some(level) = heading {
+        text = text.role("heading").level(level as u32);
+    }
+    let indent = lists.len().saturating_sub(1).min(6) as f32 * 16.0;
+    if let Some(list) = lists.last_mut() {
+        let marker = list.marker.take().unwrap_or_default();
+        // Wrapped lines and additional paragraphs stay aligned with their
+        // own content, never with the bullet or outer list.
+        text = row()
+            .w_full()
+            .items_start()
+            .pl(indent)
+            .gap(4.0)
+            .child(
+                label(marker, BODY, t.secondary)
+                    .w(list.marker_width)
+                    .shrink_by(0.0)
+                    .align(rune::Align::End)
+                    .selectable(true),
+            )
+            .child(text.w(0.0).grow(1.0));
+    }
+    if quote_depth > 0 {
+        text = row()
+            .w_full()
+            .pl(quote_depth.saturating_sub(1).min(3) as f32 * 12.0)
+            .gap(10.0)
+            .child(rune::el().w(2.0).shrink_by(0.0).self_stretch().fill(t.rule))
+            .child(text.w(0.0).grow(1.0));
+    }
+    blocks.push(text.key(format!("markdown-block-{}", blocks.len())).mt(
+        if heading.is_some() && !blocks.is_empty() {
+            8.0
+        } else {
+            0.0
+        },
+    ));
+}
+
 pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
-    let mut block = String::new();
-    let mut spans = Vec::new();
+    let mut block = MarkdownInline::default();
     let mut blocks = Vec::new();
     let mut code = None;
-    let mut heading = false;
-    let mut inline = Vec::new();
-    let mut lists = Vec::new();
+    let mut heading = None;
+    let mut quote_depth: usize = 0;
+    let mut styles = Vec::new();
+    let mut link_starts = Vec::new();
+    let mut lists: Vec<MarkdownList> = Vec::new();
     let mut table: Option<MarkdownTable> = None;
-    let flush = |blocks: &mut Vec<El>, block: &mut String, spans: &mut Vec<Span>, heading| {
-        if !block.is_empty() {
-            blocks.push(
-                label(
-                    std::mem::take(block),
-                    if heading { LABEL } else { BODY },
-                    if heading { t.row_ink } else { t.prose },
-                )
-                .w_full()
-                .wrap_anywhere()
-                .spans(std::mem::take(spans))
-                .selectable(true),
-            );
-        }
-    };
     for event in Parser::new_ext(
         source,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
     ) {
         match event {
             Event::Start(Tag::Table(alignments)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 table = Some(MarkdownTable {
                     alignments,
                     rows: Vec::new(),
@@ -1530,9 +1717,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
             }
             Event::End(TagEnd::TableCell) => {
                 if let Some(table) = &mut table {
-                    table
-                        .row
-                        .push((std::mem::take(&mut block), std::mem::take(&mut spans)));
+                    table.row.push(std::mem::take(&mut block));
                 }
             }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
@@ -1547,7 +1732,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 code = Some(match kind {
                     CodeBlockKind::Fenced(language) => language.into_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -1556,69 +1741,115 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
             Event::End(TagEnd::CodeBlock) => {
                 let language = code.take().unwrap_or_default();
                 let id = format!("code-{key}-{}", blocks.len());
-                blocks.push(code_block(s, id, &language, std::mem::take(&mut block), t));
+                blocks.push(code_block(
+                    s,
+                    id,
+                    &language,
+                    std::mem::take(&mut block).text,
+                    t,
+                ));
             }
-            Event::Start(Tag::Heading { .. }) => heading = true,
+            Event::Start(Tag::Heading { level, .. }) => heading = Some(level),
             Event::End(TagEnd::Heading(_)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
-                heading = false;
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                heading = None;
             }
-            Event::Start(Tag::List(first)) => lists.push(first),
-            Event::Start(Tag::Item) => match lists.last_mut() {
-                Some(Some(number)) => {
-                    block.push_str(&format!("{number}. "));
-                    *number += 1;
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                quote_depth = quote_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::List(first)) => {
+                // Tight Markdown lists do not emit End(Paragraph) before a
+                // nested list, so flush the parent item before changing depth.
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                lists.push(MarkdownList {
+                    next: first,
+                    marker: None,
+                    marker_width: 16.0,
+                });
+            }
+            Event::Start(Tag::Item) => {
+                if let Some(list) = lists.last_mut() {
+                    let marker = if let Some(number) = &mut list.next {
+                        let label = format!("{number}.");
+                        *number = number.saturating_add(1);
+                        label
+                    } else {
+                        "•".into()
+                    };
+                    list.marker_width = list.marker_width.max(marker.chars().count() as f32 * 7.5);
+                    list.marker = Some(marker);
                 }
-                _ => block.push_str("•  "),
-            },
+            }
             Event::End(TagEnd::List(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 lists.pop();
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
-                flush(&mut blocks, &mut block, &mut spans, heading)
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
             }
-            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Link { .. }) => {
-                inline.push(block.len())
-            }
-            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Link)) => {
-                if let Some(start) = inline.pop() {
-                    let span = Span::new(start, block.len());
-                    spans.push(match kind {
+            Event::Start(Tag::Strong | Tag::Emphasis) => styles.push(block.text.len()),
+            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis)) => {
+                if let Some(start) = styles.pop() {
+                    let span = Span::new(start, block.text.len());
+                    block.spans.push(match kind {
                         TagEnd::Strong => span.weight(MARKDOWN_WEIGHT).color(t.emphasis),
-                        TagEnd::Emphasis => span.italic(),
-                        _ => Span {
-                            underline: Some(t.accent),
-                            ..span.color(t.accent)
-                        },
+                        _ => span.italic(),
                     });
                 }
             }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                link_starts.push((block.text.len(), markdown_web_url(&dest_url)));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, Some(destination))) = link_starts.pop()
+                    && start < block.text.len()
+                {
+                    block.spans.push(Span {
+                        underline: Some(t.accent),
+                        ..Span::new(start, block.text.len()).color(t.accent)
+                    });
+                    block.links.push(
+                        Link::new(start..block.text.len(), destination.clone())
+                            .href(destination.clone())
+                            .help(destination)
+                            .hover(LinkPaint::new().underline(t.accent)),
+                    );
+                }
+            }
             Event::Code(value) => {
-                let start = block.len();
-                block.push_str(&value);
-                spans.push(Span {
+                let start = block.text.len();
+                block.text.push_str(&value);
+                block.spans.push(Span {
                     bg: Some(t.fill),
                     bg_pad: 2.0,
-                    ..Span::new(start, block.len()).mono()
+                    ..Span::new(start, block.text.len()).mono()
                 });
             }
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => {
-                block.push_str(&value)
+                block.text.push_str(&value)
             }
-            Event::SoftBreak => block.push(' '),
-            Event::HardBreak => block.push('\n'),
-            Event::Rule => blocks.push(crate::theme::hairline(t)),
+            Event::SoftBreak => block.text.push(' '),
+            Event::HardBreak => block.text.push('\n'),
+            Event::Rule => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                blocks.push(crate::theme::hairline(t));
+            }
             _ => {}
         }
     }
-    flush(&mut blocks, &mut block, &mut spans, heading);
-    col().w_full().gap(7.0).children(blocks)
+    flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+    col().w_full().gap(t.space.sm).children(blocks)
 }
 
 struct MarkdownTable {
     alignments: Vec<pulldown_cmark::Alignment>,
-    rows: Vec<Vec<(String, Vec<Span>)>>,
-    row: Vec<(String, Vec<Span>)>,
+    rows: Vec<Vec<MarkdownInline>>,
+    row: Vec<MarkdownInline>,
 }
 
 impl MarkdownTable {
@@ -1635,14 +1866,14 @@ impl MarkdownTable {
                 .w_full()
                 .items_start();
             let cell_count = cells.len();
-            for (column, (text, spans)) in cells.into_iter().enumerate() {
+            for (column, text) in cells.into_iter().enumerate() {
                 let align = match self.alignments.get(column) {
                     Some(pulldown_cmark::Alignment::Center) => rune::Align::Center,
                     Some(pulldown_cmark::Alignment::Right) => rune::Align::End,
                     _ => rune::Align::Start,
                 };
                 line = line.child(
-                    label(text, if header { LABEL } else { BODY }, t.prose)
+                    text.render(if header { LABEL } else { BODY }, t.prose)
                         .key(format!("table-cell-{column}"))
                         .role(if header { "columnheader" } else { "cell" })
                         .row_index(index + 1)
@@ -1651,9 +1882,6 @@ impl MarkdownTable {
                         .w(0.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .wrap_anywhere()
-                        .spans(spans)
-                        .selectable(true)
                         .pl(if column == 0 { 0.0 } else { 8.0 })
                         .pr(if column + 1 == cell_count { 0.0 } else { 8.0 })
                         .py(7.0),
@@ -1680,6 +1908,162 @@ impl MarkdownTable {
                 .scroll_edge_fade(16.0)
                 .child(table.min_w(min_width))
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_jump_resumes_following_without_reflow_or_stealing_the_reader() {
+    for reduce in [false, true] {
+        for (w, h) in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"user","text":"Summarize the project."},
+                        {"role":"assistant","text":"A project status paragraph, with a useful detail to read and understand.\n\n".repeat(30)}
+                    ])).unwrap();
+                    s
+                })
+                .headless_runtime((w, h), rune::Env::default());
+            rt.set_system_reduced_motion(reduce);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let dock = rt.presented("composer-dock").unwrap().0;
+            let transcript = rt.presented("transcript").unwrap().0;
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            rt.update(|_, tx| tx.scroll_to_instant("transcript", 0.0, 0.0));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let ([x, y, width, height], _) = rt.presented("chat-jump-latest").unwrap();
+            assert!((x + width / 2.0 - transcript[0] - transcript[2] / 2.0).abs() < 1.0);
+            assert!(y + height <= dock[1] + 0.5);
+            assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+            assert_eq!(rt.presented("transcript").unwrap().0, transcript);
+
+            let reading = rt.scroll_offset_f64("transcript").unwrap().1;
+            rt.update(|s, _| {
+                s.stream
+                    .push(("current".into(), "Another update. ".repeat(40)));
+            });
+            rt.frame(1.0 / 60.0);
+            assert!((rt.scroll_offset_f64("transcript").unwrap().1 - reading).abs() < 1.0);
+            rt.click("chat-jump-latest");
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            rt.update(|s, _| {
+                s.stream[0].1.push_str(&"More live text. ".repeat(300));
+            });
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_only_messages_have_no_empty_bubble_and_keep_long_names_accessible() {
+    let filename = format!("Quarterly-研究-{}.pdf", "x".repeat(120));
+    let expected_title = format!("Open {filename}");
+    let id = "12345678901234567890123456789012";
+    let mut rt = crate::app()
+        .init(move || {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"user","seq":2,"text":"","attachments":[{"id":id,"name":filename}]},
+                {"role":"user","seq":3,"text":"One more file","attachments":[{"id":"12345678901234567890123456789034","name":"second.pdf"}]},
+                {"role":"assistant","seq":4,"text":"Ready."}
+            ])).unwrap();
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("turn-2/user-bubble").is_none());
+    let [x, _, w, _] = rt.presented(&format!("attachment-{id}")).unwrap().0;
+    let [left, _, width, _] = rt.presented("composer-dock").unwrap().0;
+    assert!(x >= left && x + w <= left + width);
+    let [_, file_y, _, file_h] = rt
+        .presented("attachment-12345678901234567890123456789034")
+        .unwrap()
+        .0;
+    let [_, bubble_y, _, _] = rt.presented("turn-3/user-bubble").unwrap().0;
+    assert!(file_y + file_h <= bubble_y);
+    assert_eq!(rt.scroll_max_f64("transcript").unwrap().0, 0.0);
+    let tree = rt.accessibility_tree();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(expected_title.as_str()))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn markdown_preserves_nested_lists_and_actually_opens_safe_links() {
+    const URL: &str = "https://example.com/report";
+    const TABLE_URL: &str = "https://example.com/table";
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"assistant","text":format!(
+                    "# Project notes\n\nA [report]({URL}) and [unsafe](javascript:alert(1)).\n\n- First item\n  - Nested detail\n- Second item\n\n> Source quotation\n\n| Document | Link |\n|---|---|\n| Handoff | [Table report]({TABLE_URL}) |"
+                )}
+            ])).unwrap();
+            s
+        })
+        .headless_runtime((1120., 780.), rune::Env::default());
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for text in [
+        "Project notes",
+        "First item",
+        "Nested detail",
+        "Second item",
+        "Source quotation",
+    ] {
+        assert!(
+            elements
+                .iter()
+                .any(|node| node.text.as_deref() == Some(text)),
+            "{text}"
+        );
+    }
+    let heading = rt.presented("markdown-block-0").unwrap().0;
+    let paragraph = rt.presented("markdown-block-1").unwrap().0;
+    assert!(
+        heading[3] > paragraph[3],
+        "heading should be visually primary"
+    );
+    assert!(rt.find("javascript:alert(1)").is_none());
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "rendering must not open links"
+    );
+    rt.click(URL);
+    assert_eq!(rt.take_url_requests(), [URL]);
+    rt.click(TABLE_URL);
+    assert_eq!(rt.take_url_requests(), [TABLE_URL]);
+    for unsafe_url in [
+        "file:///etc/passwd",
+        "data:text/html,foo",
+        "javascript:alert(1)",
+        "https://a:b@example.com",
+        "https://exa mple.test",
+        "https://example.com/\\test",
+    ] {
+        assert!(markdown_web_url(unsafe_url).is_none(), "{unsafe_url}");
     }
 }
 
