@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     actions::{ComponentAction, answer_path, dispatch, origin_json},
     state::{Page, State, Turn, items, string},
-    theme::{CHECK, Theme, action, button, card, icon, icon_sized, input, label, paragraph},
+    theme::{CHECK, Theme, action, card, icon_sized, input, label, paragraph},
 };
 
 const MAX_QUESTIONS: usize = 10;
@@ -142,6 +142,7 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         && s.snapshot.pending_approvals.len() == 1
         && questions[0].context.is_none();
     let custom_active = custom_answer_id(s) == Some(id);
+    let locked = s.busy || s.approval_in_flight.is_some();
     let mut answers = Vec::with_capacity(questions.len());
     let mut body = col().key(format!("approval-{id}")).w_full().gap(8.0);
     let mut standalone_multiple = None;
@@ -150,11 +151,15 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         let selected = s.choices.get(&key).map_or(&[][..], Vec::as_slice);
         let custom =
             (selected.is_empty() && !s.field(&key).is_empty()).then(|| s.field(&key).to_owned());
-        let mut group = col().w_full().gap(6.0).child(
-            label(question.question, PROMPT, t.ink)
-                .w_full()
-                .wrap_anywhere(),
-        );
+        let mut group = col()
+            .key(format!("question-{id}-{index}"))
+            .w_full()
+            .gap(6.0)
+            .child(
+                label(question.question, PROMPT, t.ink)
+                    .w_full()
+                    .wrap_anywhere(),
+            );
         if let Some(context) = question.context {
             group = group.child(
                 paragraph(context, t.secondary)
@@ -172,11 +177,20 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                 let edit = edit.clone();
                 chips = chips.child(
                     action(&option, t)
-                        .h(28.0)
+                        .min_h(28.0)
+                        .max_w(320.0)
+                        .min_w(0.0)
                         .px(8.0)
+                        .py(4.0)
+                        .press_on_return()
+                        .disabled(locked)
                         .fill(t.fill)
                         .radius(8.0)
-                        .child(label(&option, TextStyle::new(13.5, 400.0).lh(18.0), t.ink))
+                        .child(
+                            label(&option, TextStyle::new(13.5, 400.0).lh(18.0), t.ink)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        )
                         .on_press(move |st: &mut State, tx: &mut Tx| {
                             if st.field(&edit).trim().is_empty() {
                                 st.fields.insert(edit.clone(), TextEdit::new(&option));
@@ -193,23 +207,25 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         }
         let mut options = card(t)
             .key(format!("{key}-options"))
-            .max_w(if multi { 360.0 } else { 336.0 })
-            .radius(13.0)
-            .padding(if multi { 8.0 } else { 6.0 })
+            .w_full()
+            .max_w(400.0)
+            .radius(t.radius.card)
+            .padding(6.0)
             .gap(2.0);
         for (option_index, option) in question.options.into_iter().enumerate() {
             let value = option.label;
             let picked = selected.contains(&value);
             let key = key.clone();
-            let mut content = col().grow(1.0).min_w(0.0).gap(2.0).child(
-                label(
-                    &value,
-                    TextStyle::new(14.5, if picked { 500.0 } else { 400.0 }).lh(20.0),
-                    t.ink,
-                )
-                .wrap_anywhere(),
-            );
-            if let Some(description) = option.description.filter(|text| !text.trim().is_empty()) {
+            let mut content = col()
+                .key(format!("{key}-option-copy-{option_index}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(label(&value, TextStyle::new(14.5, 500.0).lh(20.0), t.ink).wrap_anywhere());
+            if let Some(description) = option
+                .description
+                .filter(|text| !text.trim().is_empty() && text.trim() != value.trim())
+            {
                 content = content.child(paragraph(description, t.secondary));
             }
             let commit = standalone && !multi;
@@ -220,41 +236,39 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                 action(&value, t)
                     .key(format!("{key}-option-{option_index}"))
                     .role(if multi { "checkbox" } else { "radio" })
-                    .disabled(s.busy)
-                    .a11y_selected(picked)
-                    .label(if picked {
-                        format!("{value}, selected")
-                    } else {
-                        value.clone()
-                    })
+                    .disabled(locked)
+                    .checked(picked)
+                    .label(value.clone())
+                    .press_on_return()
                     .w_full()
-                    .min_h(if multi { 38.0 } else { 40.0 })
+                    .min_h(36.0)
                     .px(8.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .radius(8.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .items_start()
+                    .radius(t.radius.sm)
                     .fill(if picked && !multi {
                         t.selected
                     } else {
                         Color::TRANSPARENT
                     })
-                    .children(if multi {
-                        let mut check = el().size(16.0, 16.0).shrink_by(0.0).center().radius(5.0);
-                        if picked {
-                            check = check.fill(t.primary).child(crate::review_motion::reveal_without_exit(
-                                icon_sized(CHECK, 11.0, 1.8, t.on_primary).key("choice-confirmed"), t
-                            ));
-                        } else {
-                            check = check.border(1.0, t.muted);
-                        }
-                        vec![check, content]
-                    } else if picked {
-                        vec![content, crate::review_motion::reveal_without_exit(
-                            icon(CHECK, t.primary).key("choice-confirmed"), t
-                        )]
-                    } else {
-                        vec![content]
-                    })
+                    .child(
+                        row().key("choice-indicator").size(16.0, 20.0).shrink_by(0.0).center().child({
+                            let mut indicator = el().size(16.0, 16.0).center().radius(if multi { 4.0 } else { 8.0 });
+                            if picked {
+                                indicator = indicator.fill(t.primary);
+                                let mark = if multi {
+                                    icon_sized(CHECK, 11.0, 1.8, t.on_primary)
+                                } else {
+                                    el().size(7.0, 7.0).radius(3.5).fill(t.on_primary)
+                                };
+                                indicator = indicator.child(crate::review_motion::reveal_without_exit(mark.key("choice-confirmed"), t));
+                            } else {
+                                indicator = indicator.border(1.0, t.secondary);
+                            }
+                            indicator
+                        })
+                    ).child(content)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if commit {
                             if !s.busy && s.session == session && s.snapshot.pending_approvals.contains(&request) {
@@ -339,10 +353,10 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
     let session = s.session.clone();
     let id = id.to_owned();
     let payload = json!({"answers": answers, "origin": origin_json()});
-    let enabled = complete && !s.busy;
-    let footer = row().w_full().max_w(360.0).justify_end().child(
-        button("Continue", t, true)
-            .opacity(if enabled { 1.0 } else { 0.55 })
+    let enabled = complete && !locked;
+    let footer = row().w_full().max_w(400.0).justify_end().child(
+        crate::cards::approval_button("Continue", t, enabled)
+            .press_on_return()
             .key(format!("answer-submit-{id}"))
             .disabled(!enabled)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -620,5 +634,49 @@ mod tests {
         assert!(answer_path(&state, "preview", "decision").is_none());
         state.snapshot.pending_approvals.clear();
         assert!(answer_path(&state, "preview", "decision").is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn long_option_selection_keeps_label_geometry_and_focus_stable() {
+    for size in [(720., 510.), (1120., 780.)] {
+        let mut rt = crate::app().init(|| {
+            let mut s=State::default();
+            preview_chat(&mut s,"Choose recipient","Which account?");
+            preview_question(&mut s,"long-choice",json!({
+                "header":"Account","question":"Which account?",
+                "context":"The recipient and account are separate.",
+                "options":[{"label":"a".repeat(65),"description":"Use this account to send email."},{"label":"Another account"}]
+            }));
+            s
+        }).headless_runtime(size,rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let key = "answer-long-choice-0-option-copy-0";
+        let before = rt.presented(key).unwrap().0;
+        rt.window_focus(true);
+        rt.update(|_, tx| tx.focus("answer-long-choice-0-option-0", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        let after = rt.presented(key).unwrap().0;
+        assert_eq!(
+            rt.state.choices["answer-long-choice-0"],
+            vec!["a".repeat(65)]
+        );
+        assert!(
+            (before[0] - after[0]).abs() < 1.
+                && (before[2] - after[2]).abs() < 1.
+                && (before[3] - after[3]).abs() < 1.
+        );
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("answer-long-choice-0-option-0")
+        );
+        assert!(!rt.state.busy);
     }
 }

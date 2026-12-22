@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{
     actions::{ComponentAction, answer_path, dispatch, origin_json},
-    cards::{approve_reviewed, can_approve, review_details, reviewable},
+    cards::{approval_button, approve_reviewed, can_approve, review_details, reviewable},
     schema::{PhotoEntry, bounded, safe_rel_path},
     state::{State, items, string},
     theme::{
@@ -25,9 +25,10 @@ fn heading(symbol: El, title: &str, t: Theme) -> El {
 fn panel(id: &str, t: Theme) -> El {
     card(t)
         .key(format!("approval-{id}"))
-        .max_w(400.0)
-        .radius(13.0)
-        .gap(7.0)
+        .w_full()
+        .max_w(520.0)
+        .radius(t.radius.card)
+        .gap(8.0)
 }
 
 fn warm(light: &str, dark: rune::Color, t: Theme) -> rune::Color {
@@ -101,8 +102,8 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> Option<El> {
             };
             let date = DateTime::parse_from_rfc3339(string(args, start)).ok();
             let mut body = panel(string(item, "approval_id"), t)
-                .max_w(380.0)
-                .padding(10.0)
+                .max_w(420.0)
+                .padding(12.0)
                 .child(
                     row()
                         .w_full()
@@ -160,7 +161,7 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> Option<El> {
                 item,
                 "Allow once",
                 "Don’t allow",
-                true,
+                None,
                 t,
             )))
         }
@@ -282,7 +283,8 @@ fn contact(s: &State, item: &Value, t: Theme) -> Option<El> {
 fn answer_button(el: El, s: &State, item: &Value, answer: Value) -> El {
     let session = s.session.clone();
     let request = item.clone();
-    el.disabled(s.busy)
+    el.disabled(s.busy || s.approval_in_flight.is_some())
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st.busy && st.session == session && st.snapshot.pending_approvals.contains(&request)
             {
@@ -299,16 +301,27 @@ fn answer_button(el: El, s: &State, item: &Value, answer: Value) -> El {
         })
 }
 
-fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool, t: Theme) -> El {
+fn decision_buttons(
+    s: &State,
+    item: &Value,
+    yes: &str,
+    no: &str,
+    extra: Option<El>,
+    t: Theme,
+) -> El {
     let id = string(item, "approval_id");
     let request = item.clone();
     let session = s.session.clone();
     let cancel = inline(no, t)
         .h(28.0)
         .key(format!("decision-cancel-{id}"))
-        .disabled(s.busy)
+        .disabled(s.busy || s.approval_in_flight.is_some())
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
-            if !st.busy && st.session == session && st.snapshot.pending_approvals.contains(&request)
+            if !st.busy
+                && st.approval_in_flight.is_none()
+                && st.session == session
+                && st.snapshot.pending_approvals.contains(&request)
             {
                 dispatch(
                     st,
@@ -322,10 +335,10 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
         });
     let session = s.session.clone();
     let request = item.clone();
-    let confirm = button(yes, t, true)
+    let confirm = approval_button(yes, t, can_approve(s, item))
         .h(28.0)
         .key(format!("decision-confirm-{id}"))
-        .disabled(!can_approve(s, item))
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st
                 .flags
@@ -334,20 +347,18 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
                 approve_reviewed(st, tx, &session, &request, false);
             }
         });
-    if stacked {
-        return col()
-            .w_full()
-            .gap(6.0)
-            .child(confirm.w_full())
-            .child(cancel.w_full().center());
-    }
-    row()
+    let mut actions = row()
+        .key(format!("decision-actions-{id}"))
         .w_full()
         .flex_wrap()
-        .justify_end()
-        .gap(8.0)
-        .child(cancel)
-        .child(confirm)
+        .items_center()
+        .gap(8.0);
+    if let Some(extra) = extra {
+        actions = actions.child(extra).child(crate::theme::space());
+    } else {
+        actions = actions.justify_end();
+    }
+    actions.child(cancel).child(confirm)
 }
 
 fn event_time(start: &str, end: &str) -> Option<String> {
@@ -406,11 +417,11 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .collect::<Option<Vec<_>>>()?;
     let header = row()
         .w_full()
-        .px(10.0)
-        .py(6.0)
+        .px(12.0)
+        .py(8.0)
         .items_center()
-        .gap(7.0)
-        .fill(warm("#FAF8F4", t.well, t))
+        .gap(8.0)
+        .fill(t.well)
         .child(calendar_tile(
             DateTime::parse_from_rfc3339(string(args, start)).ok(),
             t,
@@ -435,7 +446,7 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .w_full()
         .gap(4.0)
         .child(
-            label(name, LABEL, t.ink)
+            label(name, CARD_HEAD, t.ink)
                 .w_full()
                 .wrap_anywhere()
                 .selectable(true),
@@ -474,9 +485,19 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                 .selectable(true),
         );
     }
-    if !attendees.is_empty() {
-        event_details = event_details
-            .child(paragraph(format!("Guests: {}", attendees.join(", ")), t.ink).selectable(true));
+    event_details = event_details.child(
+        paragraph(
+            if attendees.is_empty() {
+                "No guests".to_owned()
+            } else {
+                format!("Guests: {}", attendees.join(", "))
+            },
+            t.ink,
+        )
+        .selectable(true),
+    );
+    if let Some(description) = args["description"].as_str().filter(|text| !text.is_empty()) {
+        event_details = event_details.child(paragraph(description, t.prose).selectable(true));
     }
     if !simulated {
         let updates = match args["send_updates"].as_str()? {
@@ -488,17 +509,12 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         event_details = event_details.child(label(updates, META, t.secondary).wrap_anywhere());
     }
     let shell = panel(id, t)
-        .max_w(404.0)
+        .max_w(480.0)
         .gap(0.0)
-        .clip_rounded(13.0)
+        .clip_rounded(t.radius.card)
         .child(header);
     let body = review_details(
-        col()
-            .w_full()
-            .padding(10.0)
-            .gap(6.0)
-            .child(event_details)
-            .child(hairline(t)),
+        col().w_full().padding(12.0).gap(8.0).child(event_details),
         item,
         t,
     );
@@ -507,24 +523,22 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
     if !s.flags.contains(&change) && s.field(&field).is_empty() {
         return Some(
             shell.child(
-                body.child(
-                    row().child(
+                body.child(decision_buttons(
+                    s,
+                    item,
+                    "Add to Calendar",
+                    "Cancel",
+                    Some(
                         inline("Change time", t)
-                            .h(32.0)
+                            .h(28.0)
                             .key(change.clone())
-                            .disabled(s.busy)
+                            .press_on_return()
+                            .disabled(s.busy || s.approval_in_flight.is_some())
                             .on_press(move |st: &mut State, tx: &mut Tx| {
                                 st.flags.insert(change.clone());
                                 tx.focus(field.clone(), false);
                             }),
                     ),
-                )
-                .child(decision_buttons(
-                    s,
-                    item,
-                    "Add to Calendar",
-                    "Cancel",
-                    false,
                     t,
                 )),
             ),
@@ -561,31 +575,37 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                         }),
                     )
                     .child(
-                        button("Request new time", t, true)
-                            .key(format!("time-submit-{id}"))
-                            .disabled(s.busy || s.field(&field).is_empty())
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                let value = st.field(&field);
-                                if !value.is_empty()
-                                    && !st.busy
-                                    && st.session == session
-                                    && st.snapshot.pending_approvals.contains(&request)
-                                {
-                                    let text = format!(
-                                        "Please propose a different time for this event: {value}"
-                                    );
-                                    dispatch(
-                                        st,
-                                        tx,
-                                        ComponentAction::ReviseAction {
-                                            session: session.clone(),
-                                            approval_id: string(&request, "approval_id").to_owned(),
-                                            text,
-                                            clear_keys: vec![change.clone(), field.clone()],
-                                        },
-                                    );
-                                }
-                            }),
+                        approval_button(
+                            "Request new time",
+                            t,
+                            !s.busy
+                                && s.approval_in_flight.is_none()
+                                && !s.field(&field).is_empty(),
+                        )
+                        .key(format!("time-submit-{id}"))
+                        .press_on_return()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            let value = st.field(&field);
+                            if !value.is_empty()
+                                && !st.busy
+                                && st.session == session
+                                && st.snapshot.pending_approvals.contains(&request)
+                            {
+                                let text = format!(
+                                    "Please propose a different time for this event: {value}"
+                                );
+                                dispatch(
+                                    st,
+                                    tx,
+                                    ComponentAction::ReviseAction {
+                                        session: session.clone(),
+                                        approval_id: string(&request, "approval_id").to_owned(),
+                                        text,
+                                        clear_keys: vec![change.clone(), field.clone()],
+                                    },
+                                );
+                            }
+                        }),
                     ),
             ),
         ),

@@ -191,12 +191,13 @@ fn sidebar(s: &State, t: Theme) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
     let theme = Theme::new(appearance, cx.system_dark()).compact_workspace();
-    let t = theme.accessibility(
+    let mut t = theme.accessibility(
         cx.system_reduced_motion(),
         cx.system_reduced_transparency(),
         cx.system_increased_contrast(),
     );
     let (width, height) = cx.window_size();
+    t.short_viewport = height < 600.0;
     let page = if s.session.is_empty() {
         col()
             .key("connection")

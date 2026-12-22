@@ -1,7 +1,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use rune::{
-    El, TextEdit, Tx, auto_grow, col, row, text_input,
+    El, ScrollSpec, TextEdit, Tx, auto_grow, col, row, text_input,
     tok::{TextStyle, motion},
 };
 use serde_json::Value;
@@ -865,17 +865,45 @@ pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
     body
 }
 
-fn exact_review(id: &str, fields: Vec<ReviewField>, t: Theme) -> El {
+fn exact_review(id: &str, mut fields: Vec<ReviewField>, t: Theme) -> El {
+    // Start with the destination, then the revision/evidence, then the payload.
+    // Sorting only workspace fields preserves other tool-specific review order.
+    if fields.iter().any(|(name, _)| *name == "Workspace file") {
+        fields.sort_by_key(|(name, _)| match *name {
+            "Workspace file" => 0,
+            "Required file revision" => 1,
+            _ => 2,
+        });
+    }
     col()
         .key(format!("full-preview-{id}"))
         .w_full()
         .gap(8.0)
         .children(fields.into_iter().map(|(name, value)| {
+            let exact = paragraph(value, t.prose).selectable(true);
+            let content = if name == "Exact file content" {
+                col()
+                    .key(format!("file-content-{id}"))
+                    .w_full()
+                    .max_h(if t.short_viewport { 128.0 } else { 240.0 })
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(6.0)
+                    .radius(t.radius.sm)
+                    .fill(t.well)
+                    .px(8.0)
+                    .py(6.0)
+                    .child(exact)
+            } else {
+                exact
+            };
             col()
+                .key(format!("field-{id}-{name}"))
                 .w_full()
                 .gap(2.0)
                 .child(label(name, META, t.secondary))
-                .child(paragraph(value, t.prose).wrap_anywhere().selectable(true))
+                .child(content)
         }))
 }
 
@@ -1230,16 +1258,20 @@ fn mail_field(
     }
     // Long content scrolls within the body rather than stretching the
     // transcript or clipping the caret beneath a fixed-height editor.
-    auto_grow(field_input.min_h(72.0).py(8.0).wrap_anywhere(), 3, 12)
-        .key(format!("draft-{id}-body-viewport"))
-        .w_full()
-        .min_h(72.0)
-        .min_w(0.0)
-        .radius(t.radius.md)
-        .fill(surface)
-        .border(1.0, t.rule)
-        .clip_rounded(t.radius.md)
-        .focus_within_ring(1.0, 0.0, t.interaction.focus_ring)
+    auto_grow(
+        field_input.min_h(72.0).py(8.0).wrap_anywhere(),
+        3,
+        if t.short_viewport { 6 } else { 12 },
+    )
+    .key(format!("draft-{id}-body-viewport"))
+    .w_full()
+    .min_h(72.0)
+    .min_w(0.0)
+    .radius(t.radius.md)
+    .fill(surface)
+    .border(1.0, t.rule)
+    .clip_rounded(t.radius.md)
+    .focus_within_ring(1.0, 0.0, t.interaction.focus_ring)
 }
 
 pub fn previous_draft(s: &State, item: &Value, t: Theme) -> El {
@@ -1305,7 +1337,7 @@ struct ApprovalIntent {
 
 // Keep the same dimensions and contrast treatment as the disabled Send plane
 // when a text-labelled decision must remain explicit (e.g. high-risk confirmation).
-fn approval_button(title: &str, t: Theme, enabled: bool) -> El {
+pub(crate) fn approval_button(title: &str, t: Theme, enabled: bool) -> El {
     let palette = if enabled {
         t
     } else {
@@ -1947,43 +1979,53 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     let remember = grantable && s.flags.contains(&rem_key);
     let rev_open = s.flags.contains(&rev_open_key);
 
-    let mut body = col()
+    let locked = s.busy || s.approval_in_flight.is_some();
+    let mut header = row()
+        .key(format!("approval-heading-{id}"))
         .w_full()
-        .px(if home { 8.0 } else { 10.0 })
-        .py(if home { 6.0 } else { 8.0 })
-        .gap(6.0)
+        .gap(8.0)
+        .items_center()
+        .child(catalog_icon(
+            "lock",
+            t.icon.md,
+            if require_preview { t.warn } else { t.secondary },
+        ))
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(catalog_icon(
-                    "lock",
-                    t.icon.md,
-                    if require_preview { t.warn } else { t.secondary },
-                ))
-                .child(
-                    label(&heading, if home { ROW_TITLE } else { CARD_HEAD }, t.ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                ),
+            label(&heading, if home { ROW_TITLE } else { CARD_HEAD }, t.ink)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
         );
-
-    if let Some(ref_str) = item["reference"]
+    if let Some(reference) = item["reference"]
         .as_str()
         .and_then(source_name)
         .filter(|_| reviewable(item) || matches!(tool, "move_event" | "update_linear_issue"))
     {
-        body = body.child(label(ref_str, META, t.secondary).wrap_anywhere());
+        // Real task labels can also be used to identify the request in chat.
+        // Keep them accessible but subordinate to the action title.
+        header = header.child(
+            label(format!("Task {reference}"), META, t.secondary)
+                .max_w(112.0)
+                .wrap_anywhere()
+                .selectable(true)
+                .help(format!("Approval reference: {reference}")),
+        );
     }
+    let mut body = col()
+        .w_full()
+        .padding(if home { 10.0 } else { 12.0 })
+        .gap(8.0)
+        .child(header);
 
     let mut has_diff = false;
     let preview_rows = items(&item["preview"]["rows"]);
     if require_preview {
-        body = body.child(hairline(t));
+        body = body.child(hairline(t).key(format!("approval-divider-{id}")));
     } else if matches!(tool, "move_event" | "update_linear_issue") && !preview_rows.is_empty() {
-        let mut grid = col().w_full().gap(if home { 6.0 } else { 9.0 });
+        let mut grid = col()
+            .key(format!("approval-diff-{id}"))
+            .w_full()
+            .gap(if home { 6.0 } else { 9.0 });
         for entry in preview_rows {
             let (Some(lbl), Some(before), Some(after)) = (
                 source_name(string(entry, "label")),
@@ -2053,38 +2095,46 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
             rev_input_key.clone(),
             rev_open_key.clone(),
         );
-        let mut drawer = col().w_full().gap(10.0).pt(4.0).child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(
-                    input(
-                        s,
-                        rev_input_key.clone(),
-                        "Comment or tell Bud what to adjust…",
-                        t,
+        let mut drawer = col()
+            .key(format!("approval-note-{id}"))
+            .w_full()
+            .gap(8.0)
+            .pt(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        input(
+                            s,
+                            rev_input_key.clone(),
+                            "Comment or tell Bud what to adjust…",
+                            t,
+                        )
+                        .w(0.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .single_line()
+                        .read_only(locked),
                     )
-                    .grow(1.0)
-                    .single_line(),
-                )
-                .child(
-                    button("Send note", t, !rev_txt.is_empty())
-                        .disabled(s.busy || rev_txt.is_empty())
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            dispatch(
-                                st,
-                                tx,
-                                ComponentAction::ReviseAction {
-                                    session: s_rev.clone(),
-                                    approval_id: id_rev.clone(),
-                                    text: rev_txt.clone(),
-                                    clear_keys: vec![r_key.clone(), r_open.clone()],
-                                },
-                            );
-                        }),
-                ),
-        );
+                    .child(
+                        approval_button("Send note", t, !locked && !rev_txt.is_empty())
+                            .press_on_return()
+                            .on_press(move |st: &mut State, tx: &mut Tx| {
+                                dispatch(
+                                    st,
+                                    tx,
+                                    ComponentAction::ReviseAction {
+                                        session: s_rev.clone(),
+                                        approval_id: id_rev.clone(),
+                                        text: rev_txt.clone(),
+                                        clear_keys: vec![r_key.clone(), r_open.clone()],
+                                    },
+                                );
+                            }),
+                    ),
+            );
         if grantable {
             let rk = rem_key.clone();
             drawer = drawer.child(
@@ -2100,7 +2150,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                     .child(
                         toggle("Always allow", remember, t)
                             .key(format!("always-allow-{id}"))
-                            .disabled(!reviewable(item))
+                            .disabled(locked || !reviewable(item))
                             .on_press(move |st: &mut State, tx: &mut Tx| {
                                 dispatch(st, tx, ComponentAction::ToggleFlag { key: rk.clone() });
                             }),
@@ -2153,11 +2203,11 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
     };
     body = body.child(
         row()
+            .key(format!("approval-actions-{id}"))
             .w_full()
             .pt(2.0)
             .gap(4.0)
             .items_center()
-            .child(approve)
             .child(
                 catalog_ghost_icon(
                     format!("approval-comment-{id}"),
@@ -2165,6 +2215,8 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                     "message-square",
                     t,
                 )
+                .press_on_return()
+                .disabled(locked)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     toggle_note(st, tx, &ro, &rev_input_key);
                 }),
@@ -2177,6 +2229,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                     t,
                 )
                 .press_on_return()
+                .disabled(locked)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
@@ -2190,7 +2243,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
             .child(
                 catalog_ghost_icon(format!("approval-deny-{id}"), "Decline", "x", t)
                     .press_on_return()
-                    .disabled(s.busy)
+                    .disabled(locked)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
@@ -2201,13 +2254,15 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                             },
                         );
                     }),
-            ),
+            )
+            .child(space().key(format!("approval-action-spacer-{id}")))
+            .child(approve),
     );
     card(t)
         .key(format!("approval-{id}"))
         .w_full()
         .clip_rounded(t.radius.card)
-        .max_w(400.0)
+        .max_w(520.0)
         .child(body)
 }
 
@@ -2829,7 +2884,8 @@ fn mail_form_uses_aligned_fields_and_keeps_long_body_bounded() {
                     (w - sw).abs() < 1.0 && (w - bw).abs() < 1.0,
                     "{theme}/{mode}: field widths differ"
                 );
-                assert!(h >= 32. && sh >= 32. && (72. ..=264.).contains(&bh));
+                let cap = if height < 600. { 132. } else { 264. };
+                assert!(h >= 32. && sh >= 32. && (72. ..=cap).contains(&bh));
                 assert!(sy >= y + h + 16. && by >= sy + sh + 16.);
                 assert!(x > 0. && x + w < width);
                 let viewport = "draft-fixture-send-body-viewport";
@@ -3030,4 +3086,110 @@ fn collapsed_review_describes_edited_destination_not_original_title() {
             .any(|(_, node)| { node.label() == Some("Send email") && node.is_disabled() })
     );
     assert!(!rt.state.busy && !rt.state.sending);
+}
+
+#[cfg(test)]
+#[test]
+fn file_review_shows_destination_before_bounded_exact_payload_and_keeps_decision_reachable() {
+    for (width, height) in [(720., 510.), (1120., 780.)] {
+        for mode in ["light", "dark"] {
+            let content = "Draft for approval.\n";
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    crate::questions::preview_chat(&mut s, "Review file", "Create report.md.");
+                    s.docs.get_mut("settings").unwrap()["appearance"] =
+                        serde_json::json!({"theme":"studio","mode":mode});
+                    s.snapshot.pending_approvals = vec![serde_json::json!({
+                        "approval_id":"file-proof","tool":"workspace_create","reference":"1-A",
+                        "title":"Create workspace file",
+                        "args":{"path":"report.md","content":content},
+                        "review":{"require_full_preview":true}
+                    })];
+                    s
+                })
+                .headless_runtime((width, height), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let [_, path_y, _, path_h] = rt.presented("field-file-proof-Workspace file").unwrap().0;
+            let [_, body_y, _, body_h] = rt.presented("file-content-file-proof").unwrap().0;
+            let [approve_x, approve_y, approve_w, approve_h] =
+                rt.presented("approval-ok-file-proof").unwrap().0;
+            let [deny_x, _, _, _] = rt.presented("approval-deny-file-proof").unwrap().0;
+            assert!(path_y >= 0. && path_y + path_h <= body_y);
+            assert!(body_y + body_h <= approve_y && approve_y + approve_h < height);
+            assert!(deny_x < approve_x && approve_x + approve_w <= width);
+            assert_eq!(
+                rt.state.snapshot.pending_approvals[0]["args"]["content"],
+                content
+            );
+            if let Ok(dir) = std::env::var("BUD_REVIEW_PROOF_DIR") {
+                let size = (width as u32 * 2, height as u32 * 2);
+                rt.set_viewport((width, height), 2.0);
+                let pixels = crate::cpu_frame(&mut rt, size).unwrap();
+                rune::render::write_png(
+                    &std::path::Path::new(&dir).join(format!("file-{mode}-{width}.png")),
+                    size.0,
+                    size.1,
+                    &pixels,
+                )
+                .unwrap();
+            }
+            let long =
+                "A line of exact content with a URL https://example.invalid/path.\n".repeat(30);
+            rt.update(|s, _| {
+                s.snapshot.pending_approvals[0]["args"]["content"] = serde_json::json!(long)
+            });
+            rt.frame(0.0);
+            rt.update(|_, tx| tx.scroll_into_view("file-content-file-proof"));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let [x, y, w, h] = rt.presented("file-content-file-proof").unwrap().0;
+            assert!(h <= if height < 600. { 128. } else { 240. });
+            assert_eq!(rt.scroll_at_bottom("file-content-file-proof"), Some(false));
+            rt.wheel(x + w / 2., y + h / 2., -20_000.);
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.scroll_at_bottom("file-content-file-proof"), Some(true));
+            assert_eq!(
+                rt.state.snapshot.pending_approvals[0]["args"]["content"],
+                long
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn standalone_mail_header_body_and_send_fit_in_short_window() {
+    for mode in ["light", "dark"] {
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                crate::chat::preview(&mut s);
+                s.docs.get_mut("settings").unwrap()["appearance"] =
+                    serde_json::json!({"mode":mode,"theme":"studio"});
+                s
+            })
+            .headless_runtime((720., 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [_, hy, _, hh] = rt
+            .presented("email-header-preview")
+            .expect("standalone mail header visible")
+            .0;
+        let [_, by, _, bh] = rt.presented("draft-preview-body-viewport").unwrap().0;
+        let [_, sy, _, sh] = rt.presented("email-send-preview").unwrap().0;
+        let [_, cy, _, _] = rt.presented("draft-viewport").unwrap().0;
+        assert!(
+            hy >= 0.0 && hy + hh < by && by + bh <= sy && sy + sh < cy,
+            "header, exact-body viewport, send and composer must fit simultaneously (header={hy}, body={by}/{bh}, send={sy}/{sh}, composer={cy})"
+        );
+    }
 }
