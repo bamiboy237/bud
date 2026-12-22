@@ -860,15 +860,21 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
             let configured = spec["configured"] == true;
             let select = key.to_owned();
             let edit = matches!(&s.setup_step, SetupStep::Key(selected) if selected == key);
+            let provider_row = row()
+                .key("provider-label-and-action")
+                .w_full()
+                .min_h(if group == "integration" { 56.0 } else { 44.0 })
+                .px(16.0)
+                .py(6.0)
+                .gap(8.0)
+                .items_center();
+            let provider_row = if group == "integration" {
+                provider_row.radius(8.0).hover_fill(t.hover)
+            } else {
+                provider_row
+            };
             let mut provider = col().key(format!("provider-{key}")).w_full().child(
-                row()
-                    .key("provider-label-and-action")
-                    .w_full()
-                    .min_h(if group == "integration" { 56.0 } else { 44.0 })
-                    .px(16.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .items_center()
+                provider_row
                     .child({
                         let context = string(spec, "description");
                         let mut text = col().grow(1.0).min_w(0.0).gap(1.0).child(
@@ -933,16 +939,16 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
             rows.push(provider);
         }
     }
-    settings::section(
-        if group == "model" {
-            "API keys"
-        } else {
-            "Integration keys"
-        },
-        rows,
-        t,
-    )
-    .key(format!("{group}-key-list"))
+    let list = if group == "integration" {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(label("Integration keys", DETAIL, t.secondary).px(16.0))
+            .child(col().key("integration-key-body").w_full().children(rows))
+    } else {
+        settings::section("API keys", rows, t)
+    };
+    list.key(format!("{group}-key-list"))
 }
 
 fn can_remove_key(s: &State, key: &str) -> bool {

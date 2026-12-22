@@ -1014,6 +1014,70 @@ mod tests {
     }
 
     #[test]
+    fn integration_key_rows_share_app_resting_surface_and_keep_hover_and_editor() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            for dark in [false, true] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        crate::settings::gate_preview(&mut s, "integrations", dark);
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let body = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("integration-key-body"))
+                    .unwrap();
+                assert_eq!(body.fill, rune::Color::TRANSPARENT);
+                assert!(body.border_color.is_none());
+                assert!(!elements.iter().any(|e| {
+                    e.path.contains("integration-key-list")
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("settings-divider-"))
+                }));
+                let provider = elements
+                    .iter()
+                    .find(|e| {
+                        e.key.as_deref() == Some("provider-label-and-action")
+                            && e.path.contains("provider-COMPOSIO_API_KEY")
+                    })
+                    .unwrap();
+                let gmail = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("app-row-gmail"))
+                    .unwrap();
+                assert_eq!(provider.fill, gmail.fill);
+                assert_eq!(provider.radius, gmail.radius);
+                let ([app_x, _, app_w, _], _) = rt.presented("connect-gmail").unwrap();
+                let ([provider_x, _, provider_w, _], _) =
+                    rt.presented("select-COMPOSIO_API_KEY").unwrap();
+                assert!((app_x + app_w - provider_x - provider_w).abs() < 1.0);
+                let (x, y) = rt.find("select-COMPOSIO_API_KEY").unwrap();
+                rt.pointer_move(x, y);
+                rt.frame(0.0);
+                rt.settle_all();
+                let elements = rt.elements();
+                let hovered = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("select-COMPOSIO_API_KEY"))
+                    .unwrap();
+                assert!(
+                    hovered.hover > 0.0 || hovered.fill != rune::Color::TRANSPARENT,
+                    "the action lost its hover state"
+                );
+                rt.click("select-COMPOSIO_API_KEY");
+                rt.frame(0.0);
+                assert!(rt.find("key-form-COMPOSIO_API_KEY").is_some());
+                assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+            }
+        }
+    }
+
+    #[test]
     fn source_disclosure_keeps_the_hit_targets_stable_and_cancel_restores_focus() {
         for reduced in [false, true] {
             let mut rt = runtime();
