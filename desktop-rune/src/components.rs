@@ -1043,20 +1043,39 @@ impl RenderCtx<'_> {
                     .border(1.0, if picked { t.accent } else { t.rule })
                     .child(
                         row()
+                            .key(format!("{group_key}-placeholder-{idx}"))
                             .w_full()
                             .h(58.0)
+                            .min_w(0.0)
                             .radius(t.radius.md)
+                            .clip_rounded(t.radius.md)
                             .fill(t.card)
-                            .center()
+                            .items_center()
+                            .px(8.0)
                             .gap(6.0)
                             .child(catalog_icon("image", t.icon.md, t.secondary))
-                            .child(label(
-                                photo.metadata.as_deref().unwrap_or(&photo.path),
-                                MICRO,
-                                t.muted,
-                            )),
+                            .child(
+                                label(
+                                    photo.metadata.as_deref().unwrap_or(&photo.path),
+                                    MICRO,
+                                    t.secondary,
+                                )
+                                .key(format!("{group_key}-metadata-{idx}"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate_fade()
+                                .help_when_truncated(
+                                    photo.metadata.as_deref().unwrap_or(&photo.path),
+                                ),
+                            ),
                     )
-                    .child(label(&photo.title, LABEL, t.ink).truncate_fade());
+                    .child(
+                        label(&photo.title, LABEL, t.ink)
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate_fade()
+                            .help_when_truncated(&photo.title),
+                    );
                 if let Some(cap) = photo.caption.as_deref() {
                     tile = tile.child(label(cap, META, t.secondary).w_full().wrap_anywhere());
                 }
@@ -1709,5 +1728,61 @@ mod tests {
             .headless_runtime((720.0, 510.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("surface-fallback").is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn photo_selection_metadata_cannot_bleed_past_tile_after_returning_from_review() {
+    let path = format!("Saturday/{}.jpg", "a".repeat(150));
+    for size in [(720., 510.), (1120., 780.)] {
+        let long = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                crate::decisions::preview_photo_review(&mut s);
+                s.snapshot.surfaces[0]["root"]["items"][0]["path"] = serde_json::json!(long);
+                s.snapshot.surfaces[0]["root"]["items"][0]["title"] = serde_json::json!(
+                    "Very long international research conference photo from an overnight experiment"
+                );
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.click("share-preview-saturday-photos-1-back");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let group = "saturday-photos-1";
+        rt.update(|_, tx| tx.scroll_into_view(format!("{group}-item-0")));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [x, _, w, _] = rt.presented(&format!("{group}-placeholder-0")).unwrap().0;
+        let [mx, _, mw, _] = rt.presented(&format!("{group}-metadata-0")).unwrap().0;
+        assert!(
+            mx >= x && mx + mw <= x + w + 0.5,
+            "metadata escaped its tile: {mx}/{mw} vs {x}/{w}"
+        );
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(format!("Open {path}").as_str()))
+        );
+        if let Ok(dir) = std::env::var("BUD_PHOTO_PROOF_DIR") {
+            rt.set_viewport(size, 2.0);
+            let dims = (size.0 as u32 * 2, size.1 as u32 * 2);
+            let pixels = crate::cpu_frame(&mut rt, dims).unwrap();
+            rune::render::write_png(
+                &std::path::Path::new(&dir).join(format!("photo-selection-worst-{}.png", size.0)),
+                dims.0,
+                dims.1,
+                &pixels,
+            )
+            .unwrap();
+        }
     }
 }
