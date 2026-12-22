@@ -86,3 +86,25 @@ Each directory contains raw RGBA frames and a `capture.json` manifest with frame
 size, rate, and timed checkpoints. Encode the frames with those dimensions and
 rate, for example `ffmpeg -f rawvideo -pixel_format rgba -video_size 750x632
 -framerate 24 -i frames.rgba -c:v libx264 -pix_fmt yuv420p review.mp4`.
+
+## Motion icons
+
+Open the spark icon in the Component Gallery, or launch the `gallery-icons`
+fixture. Search by icon name or use, choose an icon, and replay at 1× or 0.5×.
+Only the selected icon animates. Reduce Motion keeps the glyphs still.
+The catalog is local and does not execute the source gallery's JavaScript.
+
+To rebuild the supplied pose data from its original archive:
+
+```sh
+python3 scripts/import-icon-motion.py "/path/to/Icons in motion (Copy).zip"
+```
+
+Generate the slow native gallery and production controls walkthrough:
+
+```sh
+cargo run --locked -- --demo-icon-motion /tmp/bud-icons-demo
+ffmpeg -f rawvideo -pixel_format rgba -video_size 960x600 -framerate 24 \
+  -i /tmp/bud-icons-demo/frames.rgba -c:v libx264 -pix_fmt yuv420p \
+  -movflags +faststart /tmp/bud-icons-demo.mp4
+```

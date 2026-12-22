@@ -11,9 +11,8 @@ use crate::{
     state::{State, string},
     theme::{
         CARD_HEAD, CHECK, ICON_ALERT, ICON_CHECK_CIRCLE, ICON_IMAGE, ICON_LOCK, ICON_REFRESH,
-        ICON_UNDO, ICON_USER, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, action, badge,
-        button, card, dither_backdrop, dot, hairline, icon, inline, label, paragraph,
-        section_header, space,
+        ICON_USER, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, action, badge, button, card,
+        dither_backdrop, dot, hairline, icon, inline, label, paragraph, section_header, space,
     },
 };
 
@@ -1334,7 +1333,7 @@ pub fn receipt_card(s: &State, receipt: &Value, t: Theme) -> El {
                 .key(format!("receipt-{id}-undo"))
                 .label(format!("Revoke always-allow for {tool}"))
                 .disabled(s.busy)
-                .child(icon(ICON_UNDO, t.secondary).size(t.icon.sm, t.icon.sm))
+                .press_on_return()
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,

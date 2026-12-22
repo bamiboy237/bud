@@ -10,11 +10,34 @@ use crate::{
     state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
         EMAIL_BODY as BODY, ICON_CLOSE, ICON_COMPOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META,
-        Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, space,
+        Theme, action, content, dot, ghost_icon, hairline, icon, inline, label, send_glyph, space,
     },
 };
 
-const SEND: &str = "M10 15V5 M5.5 9.5 10 5l4.5 4.5";
+const PLAY: &str = "M6.75 4.75l8.5 5.25-8.5 5.25z";
+const PAUSE: &str = "M7 5v10 M13 5v10";
+const STOP: &str = "M5.75 5.75h8.5v8.5h-8.5z";
+
+fn composer_send(key: &str, title: &str, enabled: bool, sending: bool, t: Theme) -> El {
+    let glyph = send_glyph(t, if enabled { t.on_primary } else { t.secondary });
+    action(title, t)
+        .key(key.to_owned())
+        .help(title.to_owned())
+        .press_on_return()
+        .disabled(!enabled)
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .radius(16.0)
+        .center()
+        .fill(if enabled { t.primary } else { t.send_idle })
+        .hover_fill(t.primary.alpha(0.87))
+        .press_fill(t.primary.alpha(0.76))
+        .child(if sending {
+            crate::review_motion::running(glyph, t)
+        } else {
+            glyph
+        })
+}
 
 pub fn view(s: &State, t: Theme) -> El {
     if let Some(view) = crate::artifacts::view(s, t) {
@@ -794,8 +817,9 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
                 ))
                 .child(space())
                 .child(if running {
-                    crate::theme::button("Stop", t, false)
+                    ghost_icon("review-stop", "Stop remaining work", STOP, t)
                         .help("Stop remaining work. Completed actions are not undone.")
+                        .press_on_return()
                         .disabled(s.busy)
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             dispatch(s, tx, ComponentAction::StopSession)
@@ -913,19 +937,7 @@ pub fn composer(s: &State, t: Theme) -> El {
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| s.send_message());
-    let send = action("Send", t)
-        .key("send")
-        .help("Send")
-        .disabled(!enabled)
-        .size(32.0, 32.0)
-        .shrink_by(0.0)
-        .radius(16.0)
-        .center()
-        .fill(if enabled { t.primary } else { t.send_idle })
-        .hover_fill(t.primary.alpha(0.87))
-        .press_fill(t.primary.alpha(0.76))
-        .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
-        .on_press(State::send_message);
+    let send = composer_send("send", "Send", enabled, s.sending, t).on_press(State::send_message);
     let mut dock =
         crate::review_motion::surface(content(690.0).key("composer-dock").pb(13.0).gap(6.0), t);
     if !s.attachments.is_empty() {
@@ -1000,24 +1012,29 @@ pub fn composer(s: &State, t: Theme) -> El {
     }
     if paused || !queue.is_empty() {
         controls = controls.child(
-            inline(if paused { "Resume" } else { "Pause" }, t)
-                .help(if paused {
+            ghost_icon(
+                "queue-playback",
+                if paused {
                     "Resume queued messages"
                 } else {
                     "Pause queued messages"
-                })
-                .disabled(s.busy)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        if paused {
-                            ComponentAction::ResumeQueue
-                        } else {
-                            ComponentAction::PauseQueue
-                        },
-                    )
-                }),
+                },
+                if paused { PLAY } else { PAUSE },
+                t,
+            )
+            .press_on_return()
+            .disabled(s.busy)
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    if paused {
+                        ComponentAction::ResumeQueue
+                    } else {
+                        ComponentAction::PauseQueue
+                    },
+                )
+            }),
         );
     }
     let has_review_stop = s
@@ -1026,15 +1043,10 @@ pub fn composer(s: &State, t: Theme) -> El {
         .any(|step| matches!(step.step, ReviewStep::Pending | ReviewStep::Executing));
     if active && !has_review_stop {
         controls = controls.child(
-            action("Stop", t)
-                .help("Stop")
+            ghost_icon("Stop", "Stop current response", STOP, t)
+                .press_on_return()
                 .size(32.0, 32.0)
                 .radius(16.0)
-                .center()
-                .fill(t.primary)
-                .hover_fill(t.primary.alpha(0.87))
-                .press_fill(t.primary.alpha(0.76))
-                .child(rune::el().size(12.0, 12.0).radius(3.0).fill(t.on_primary))
                 .disabled(s.busy)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     dispatch(s, tx, ComponentAction::StopSession)
@@ -1141,20 +1153,9 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             .on_press(cancel),
         )
         .child(auto_grow(field, 1, 5).mb(4.5).w(0.0).grow(1.0).min_w(0.0))
-        .child(
-            controls.child(
-                action("Send answer", t)
-                    .key("send-custom-answer")
-                    .help("Send answer")
-                    .size(32.0, 32.0)
-                    .radius(16.0)
-                    .center()
-                    .fill(if enabled { t.primary } else { t.send_idle })
-                    .child(icon(SEND, if enabled { t.on_primary } else { t.secondary }))
-                    .disabled(!enabled)
-                    .on_press(submit),
-            ),
-        )
+        .child(controls.child(
+            composer_send("send-custom-answer", "Send answer", enabled, false, t).on_press(submit),
+        ))
 }
 
 pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
@@ -1657,6 +1658,37 @@ fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
     assert!(rt.find("email-send-preview").is_none());
     assert!(rt.find("email-revise-preview").is_some());
 }
+#[test]
+fn composer_icon_controls_keep_accessible_names_and_fixed_targets() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.run_active = true;
+            s.snapshot.queue_paused = true;
+            s.draft = TextEdit::new("A follow-up");
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    let tree = rt.accessibility_tree();
+    for name in ["Send", "Resume queued messages", "Stop current response"] {
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(name)),
+            "{name}"
+        );
+    }
+    for key in ["send", "queue-playback", "Stop"] {
+        let ([_, _, width, height], _) = rt.presented(key).expect(key);
+        assert_eq!((width, height), (32.0, 32.0), "{key}");
+    }
+    rt.update(|s, _| s.snapshot.queue_paused = false);
+    rt.frame(0.0);
+    assert!(rt.find("queue-playback").is_none());
+}
+
 #[test]
 fn child_question_has_only_a_scoped_answer_and_does_not_touch_the_primary_draft() {
     let mut rt = crate::app()

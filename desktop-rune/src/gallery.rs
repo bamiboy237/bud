@@ -13,6 +13,7 @@ use crate::{
 pub fn view(s: &State, t: Theme, width: f32) -> El {
     let narrow = width < 680.0;
     let states_mode = s.flags.contains("gallery-states");
+    let icons_mode = s.flags.contains(crate::icon_gallery::MODE);
     let sun = "M10 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9Z M10 2v1 M10 17v1 M2 10h1 M17 10h1 M4.4 4.4l.8.8 M14.8 14.8l.8.8 M4.4 15.6l.8-.8 M14.8 5.2l.8-.8";
     let moon = "M16.5 12A7 7 0 1 1 8 3.5a7 7 0 1 0 8.5 8.5Z";
 
@@ -26,7 +27,9 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(label(
-                    if states_mode {
+                    if icons_mode {
+                        "Component Gallery · Motion Icons"
+                    } else if states_mode {
                         "Component Gallery · State Matrix"
                     } else {
                         "Component Gallery · Personal Assistant Primitives"
@@ -37,7 +40,11 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                 .w_full()
                 .wrap_anywhere())
                 .child(label(
-                    "Schema v2 primitives, 8-state work lifecycle, authorization boundaries, and Stitch design tokens.",
+                    if icons_mode {
+                        "Choose an icon to play its motion."
+                    } else {
+                        "Schema v2 primitives, 8-state work lifecycle, authorization boundaries, and Stitch design tokens."
+                    },
                     META,
                     t.secondary,
                 )
@@ -45,10 +52,14 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                 .wrap_anywhere()),
         )
         .child(
-            inline(if states_mode { "Show Primitives" } else { "Show States" }, t)
+            inline(if icons_mode || states_mode { "Show Primitives" } else { "Show States" }, t)
                 .key("gallery-toggle-mode")
                 .shrink_by(0.0)
                 .on_press(|st: &mut State, tx: &mut Tx| {
+                    if st.flags.remove(crate::icon_gallery::MODE) {
+                        st.flags.remove("gallery-states");
+                        return;
+                    }
                     dispatch(
                         st,
                         tx,
@@ -56,6 +67,13 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                             key: "gallery-states".into(),
                         },
                     );
+                }),
+        )
+        .child(
+            ghost_icon("gallery-toggle-icons", "Motion icons", crate::icon_gallery::SPARK, t)
+                .press_on_return()
+                .on_press(|st: &mut State| {
+                    if !st.flags.remove(crate::icon_gallery::MODE) { st.flags.insert(crate::icon_gallery::MODE.into()); }
                 }),
         )
         .child(
@@ -77,10 +95,12 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
                 }),
         );
 
-    let columns = if states_mode {
-        states_columns(s, t, narrow)
+    let columns = if icons_mode {
+        crate::icon_gallery::view(s, t, width)
+    } else if states_mode {
+        states_columns(s, t, narrow).key("gallery-state-matrix")
     } else {
-        showcase_columns(s, t, narrow)
+        showcase_columns(s, t, narrow).key("gallery-primitives")
     };
 
     crate::scroll(
