@@ -31,6 +31,8 @@ pub struct MotionIcon {
     pub parts: Vec<String>,
     pub period_ms: u32,
     pub frames: Vec<Vec<Pose>>,
+    #[serde(default)]
+    settings_stroke: bool,
     #[serde(skip)]
     still: OnceLock<OwnedIcon>,
     #[serde(skip)]
@@ -51,6 +53,11 @@ pub fn catalog() -> &'static Catalog {
 }
 
 pub fn lookup(name: &str) -> Option<&'static MotionIcon> {
+    production(name).or_else(|| catalog_lookup(name))
+}
+
+// The gallery uses the original source stroke at its larger preview sizes.
+pub(crate) fn catalog_lookup(name: &str) -> Option<&'static MotionIcon> {
     let icons = &catalog().icons;
     icons
         .binary_search_by(|icon| icon.name.as_str().cmp(name))
@@ -58,10 +65,94 @@ pub fn lookup(name: &str) -> Option<&'static MotionIcon> {
         .map(|i| &icons[i])
 }
 
+fn production(name: &str) -> Option<&'static MotionIcon> {
+    static CLIPS: OnceLock<Vec<MotionIcon>> = OnceLock::new();
+    CLIPS
+        .get_or_init(|| {
+            serde_json::from_str(include_str!(
+                "../assets/icons-in-motion/production-motion.json"
+            ))
+            .expect("valid settings motion data")
+        })
+        .iter()
+        .find(|clip| clip.name == name)
+}
+
+#[cfg(test)]
+#[test]
+fn settings_lookup_uses_the_original_catalog_geometry_and_poses() {
+    for name in [
+        "sliders-horizontal",
+        "plus",
+        "key",
+        "pencil",
+        "chevron-right",
+        "chevron-left",
+        "x",
+        "external-link",
+        "refresh-cw",
+        "log-in",
+        "log-out",
+        "check",
+        "monitor",
+        "sun",
+        "moon",
+        "trash-2",
+        "chevron-down",
+        "search",
+        "arrow-up",
+        "save",
+        "eye",
+        "eye-off",
+        "plug",
+        "unplug",
+        "rotate-ccw",
+        "arrow-left",
+        "circle-check",
+        "circle-x",
+        "circle-exclamation-point",
+        "copy",
+        "house",
+        "message-square",
+        "bell",
+        "paperclip",
+        "mail",
+        "calendar",
+        "clock-3",
+        "file-text",
+        "folder-open",
+        "image",
+        "undo-2",
+        "play",
+        "pause",
+        "square",
+        "ellipsis",
+        "lock",
+        "shield-check",
+        "maximize-2",
+        "arrow-down",
+        "folder",
+        "bookmark",
+        "bookmark-check",
+        "columns-2",
+    ] {
+        let compact = lookup(name).unwrap();
+        let original = catalog_lookup(name).unwrap();
+        assert_eq!(compact.parts, original.parts);
+        assert_eq!(compact.frames, original.frames);
+        assert_eq!(compact.period_ms, original.period_ms);
+        assert!(compact.settings_stroke);
+    }
+}
+
 impl MotionIcon {
     pub fn still(&self, size: f32, color: Color) -> El {
         let icon = self.still.get_or_init(|| {
-            let mut svg = String::from(HEAD);
+            let mut svg = if self.settings_stroke {
+                HEAD.replace("1.65", "2.25")
+            } else {
+                HEAD.to_owned()
+            };
             self.parts.iter().for_each(|part| svg.push_str(part));
             svg.push_str("</svg>");
             OwnedIcon::svg(self.name.as_str(), svg)
@@ -91,7 +182,11 @@ impl MotionIcon {
     }
 
     fn compile_part(&self, index: usize, part: &str) -> OwnedIcon {
-        let mut svg = String::from(HEAD);
+        let mut svg = if self.settings_stroke {
+            HEAD.replace("1.65", "2.25")
+        } else {
+            HEAD.to_owned()
+        };
         let poses: Vec<_> = self
             .frames
             .iter()

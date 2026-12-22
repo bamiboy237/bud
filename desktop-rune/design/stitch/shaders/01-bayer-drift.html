@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>01 · Bayer Drift — Bud Shader Exploration</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      border-radius: 9999px;
+      background: #DDD9CC;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 9999px;
+      background: #5F5F52;
+      cursor: pointer;
+      border: 1.5px solid #FEFCFA;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">01 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Bayer Drift</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Ambient Backdrop · Empty States &amp; Onboarding</span>
+        </div>
+      </div>
+
+      <!-- Interactive Controls -->
+      <div class="flex items-center gap-3 shrink-0">
+        <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-light-surface-container border border-light-outline-variant/60">
+          <label for="speedRange" class="font-label text-label-sm text-light-on-surface-variant">Drift</label>
+          <input id="speedRange" type="range" min="0.2" max="1.6" step="0.1" value="0.6" class="w-20" />
+          <span id="speedVal" class="font-mono text-mono-md text-light-on-surface w-8 text-right tabular-nums">0.6×</span>
+        </div>
+
+        <button id="centerCalmBtn" type="button" aria-pressed="true" class="h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-primary-container text-light-on-primary-container font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-primary"></span>
+          <span>Center Calm: On</span>
+        </button>
+
+        <button id="reduceMotionBtn" type="button" aria-pressed="false" class="h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-outline-variant"></span>
+          <span>Reduce Motion</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dual Appearance Preview Stage -->
+    <section class="grid grid-cols-2 gap-4 flex-1 min-h-0">
+
+      <!-- Light Appearance -->
+      <div class="relative rounded-lg border border-light-outline-variant/70 bg-light-surface overflow-hidden flex flex-col">
+        <canvas id="canvasLight" class="absolute inset-0 w-full h-full block"></canvas>
+
+        <!-- Appearance Tag -->
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-light-outline-variant/40 bg-light-surface-container/75 backdrop-blur-md">
+          <div class="flex items-center gap-2">
+            <span class="flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-window-close"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-window-minimize"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-window-zoom"></span>
+            </span>
+            <span class="font-label text-label-sm text-light-on-surface-variant ml-1">Bud — Home</span>
+          </div>
+          <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface/80 px-2 py-0.5 rounded border border-light-outline-variant/50">Light · #FEFCFA</span>
+        </div>
+
+        <!-- Centered Empty State Context -->
+        <div class="relative z-10 flex-1 flex flex-col items-center justify-center px-10 text-center">
+          <div class="w-9 h-9 rounded-lg bg-light-surface-container border border-light-outline-variant/60 flex items-center justify-center mb-3">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="6.5" stroke="#5F5F52" stroke-width="1.4" fill="#5F5F52" fill-opacity="0.12" />
+              <path d="M7.5 10.2L9.2 11.9L12.7 8.3" stroke="#5F5F52" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+          <h2 class="font-headline text-headline-md text-light-on-surface text-balance">All caught up for Tuesday</h2>
+          <p class="font-body text-body-md text-light-on-surface-variant mt-1 max-w-[300px] text-pretty">No pending approvals or scheduled routines. Ask Bud when you’re ready to start.</p>
+          <div class="mt-4 w-full max-w-[320px] h-9 rounded-md bg-light-surface-container-lowest/90 border border-light-outline-variant/70 px-3 flex items-center justify-between">
+            <span class="font-body text-body-sm text-light-on-surface-variant">Ask Bud anything…</span>
+            <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface-container px-1.5 py-0.5 rounded border border-light-outline-variant/50">⌘K</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dark Appearance -->
+      <div class="relative rounded-lg border border-dark-outline-variant/70 bg-dark-surface overflow-hidden flex flex-col">
+        <canvas id="canvasDark" class="absolute inset-0 w-full h-full block"></canvas>
+
+        <!-- Appearance Tag -->
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-dark-outline-variant/50 bg-dark-surface-container/75 backdrop-blur-md">
+          <div class="flex items-center gap-2">
+            <span class="flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-window-close/85"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-window-minimize/85"></span>
+              <span class="w-2.5 h-2.5 rounded-full bg-window-zoom/85"></span>
+            </span>
+            <span class="font-label text-label-sm text-dark-on-surface-variant ml-1">Bud — Home</span>
+          </div>
+          <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface/80 px-2 py-0.5 rounded border border-dark-outline-variant/60">Dark · #0F0E0C</span>
+        </div>
+
+        <!-- Centered Empty State Context -->
+        <div class="relative z-10 flex-1 flex flex-col items-center justify-center px-10 text-center">
+          <div class="w-9 h-9 rounded-lg bg-dark-surface-container border border-dark-outline-variant/70 flex items-center justify-center mb-3">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="6.5" stroke="#C8C7B7" stroke-width="1.4" fill="#C8C7B7" fill-opacity="0.12" />
+              <path d="M7.5 10.2L9.2 11.9L12.7 8.3" stroke="#C8C7B7" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </div>
+          <h2 class="font-headline text-headline-md text-dark-on-surface text-balance">All caught up for Tuesday</h2>
+          <p class="font-body text-body-md text-dark-on-surface-variant mt-1 max-w-[300px] text-pretty">No pending approvals or scheduled routines. Ask Bud when you’re ready to start.</p>
+          <div class="mt-4 w-full max-w-[320px] h-9 rounded-md bg-dark-surface-container/90 border border-dark-outline-variant/70 px-3 flex items-center justify-between">
+            <span class="font-body text-body-sm text-dark-on-surface-variant">Ask Bud anything…</span>
+            <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface-container-highest px-1.5 py-0.5 rounded border border-dark-outline-variant/60">⌘K</span>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Usage Note Footer -->
+    <footer class="grid grid-cols-3 gap-3 shrink-0">
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Where in Bud</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Home caught-up state, empty Routines view, and first-run macOS onboarding backdrop. Center-masked so text stays crisp.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Motion Trigger</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Ultra-slow ambient time uniform (~0.04 rad/s) driving an 8×8 Bayer ordered-dither wave field along outer margins.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Reduce Motion Fallback</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Freezes phase at t = 0.0 into a quiet, static 8×8 ordered-dither architectural grain with zero frame updates.</p>
+      </div>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const BAYER_8X8 = [
+         0, 32,  8, 40,  2, 34, 10, 42,
+        48, 16, 56, 24, 50, 18, 58, 26,
+        12, 44,  4, 36, 14, 46,  6, 38,
+        60, 28, 52, 20, 62, 30, 54, 22,
+         3, 35, 11, 43,  1, 33,  9, 41,
+        51, 19, 59, 27, 49, 17, 57, 25,
+        15, 47,  7, 39, 13, 45,  5, 37,
+        63, 31, 55, 23, 61, 29, 53, 21
+      ];
+
+      const canvasLight = document.getElementById('canvasLight');
+      const canvasDark = document.getElementById('canvasDark');
+      const speedRange = document.getElementById('speedRange');
+      const speedVal = document.getElementById('speedVal');
+      const centerCalmBtn = document.getElementById('centerCalmBtn');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+
+      let speed = 0.6;
+      let centerCalm = true;
+      let reduceMotion = false;
+      let phase = 1.4;
+      let lastTime = performance.now();
+
+      function setupCanvas(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const scale = 0.5; // crisp 2px dither cells
+        canvas.width = Math.max(1, Math.floor(rect.width * scale));
+        canvas.height = Math.max(1, Math.floor(rect.height * scale));
+      }
+
+      function renderBayer(canvas, isDark, t) {
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        const img = ctx.createImageData(w, h);
+        const data = img.data;
+
+        const bg = isDark ? [15, 14, 12] : [254, 252, 250];
+        const fg = isDark ? [94, 92, 82] : [168, 164, 152];
+
+        for (let y = 0; y < h; y++) {
+          const ny = y / h;
+          const cy = ny - 0.52;
+          const by = (y & 7) << 3;
+          for (let x = 0; x < w; x++) {
+            const nx = x / w;
+            const cx = nx - 0.5;
+
+            // Multi-octave calm organic wave field
+            const w1 = Math.sin(nx * 4.2 + t * 0.55 + Math.cos(ny * 3.1 - t * 0.35));
+            const w2 = Math.cos(ny * 5.0 - t * 0.42 + Math.sin(nx * 2.8 + t * 0.28));
+            const w3 = Math.sin((nx + ny) * 3.4 + t * 0.3);
+            let field = (w1 * 0.45 + w2 * 0.35 + w3 * 0.2) * 0.5 + 0.5;
+
+            // Radial center-calm mask
+            if (centerCalm) {
+              const dist = Math.sqrt(cx * cx * 1.15 + cy * cy * 1.45);
+              const mask = Math.min(1, Math.max(0, (dist - 0.14) / 0.44));
+              field *= (0.12 + 0.88 * mask * mask);
+            } else {
+              field *= 0.82;
+            }
+
+            // Quantize through 8x8 Bayer threshold
+            const threshold = (BAYER_8X8[by + (x & 7)] + 0.5) / 64;
+            const lit = field * 0.62 > threshold ? 1 : 0;
+
+            const idx = (y * w + x) << 2;
+            if (lit) {
+              const mix = isDark ? 0.38 : 0.34;
+              data[idx]     = bg[0] + (fg[0] - bg[0]) * mix;
+              data[idx + 1] = bg[1] + (fg[1] - bg[1]) * mix;
+              data[idx + 2] = bg[2] + (fg[2] - bg[2]) * mix;
+              data[idx + 3] = 255;
+            } else {
+              data[idx]     = bg[0];
+              data[idx + 1] = bg[1];
+              data[idx + 2] = bg[2];
+              data[idx + 3] = 255;
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        if (!reduceMotion) {
+          phase += dt * speed * 0.8;
+        }
+        renderBayer(canvasLight, false, phase);
+        renderBayer(canvasDark, true, phase);
+        requestAnimationFrame(tick);
+      }
+
+      speedRange.addEventListener('input', (e) => {
+        speed = parseFloat(e.target.value);
+        speedVal.textContent = speed.toFixed(1) + '×';
+      });
+
+      centerCalmBtn.addEventListener('click', () => {
+        centerCalm = !centerCalm;
+        centerCalmBtn.setAttribute('aria-pressed', String(centerCalm));
+        centerCalmBtn.className = centerCalm
+          ? 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-primary-container text-light-on-primary-container font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change'
+          : 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change';
+        centerCalmBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${centerCalm ? 'bg-light-primary' : 'bg-light-outline-variant'}"></span><span>Center Calm: ${centerCalm ? 'On' : 'Off'}</span>`;
+      });
+
+      reduceMotionBtn.addEventListener('click', () => {
+        reduceMotion = !reduceMotion;
+        reduceMotionBtn.setAttribute('aria-pressed', String(reduceMotion));
+        reduceMotionBtn.className = reduceMotion
+          ? 'h-[30px] px-2.5 rounded-md border border-light-primary bg-light-primary text-light-on-primary font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change'
+          : 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change';
+        reduceMotionBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${reduceMotion ? 'bg-light-on-primary' : 'bg-light-outline-variant'}"></span><span>${reduceMotion ? 'Reduce Motion: Static' : 'Reduce Motion'}</span>`;
+      });
+
+      setupCanvas(canvasLight);
+      setupCanvas(canvasDark);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

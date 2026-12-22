@@ -15,6 +15,9 @@ from bud.composio.connection import Connections, safe_errors
 
 MAX_CANDIDATES = 6
 MAX_QUERY = 200
+_LOGO_URL = re.compile(
+    r"https://(?:logos\.composio\.dev/api/[A-Za-z0-9_-]{1,100}|assets\.composio\.dev/logos/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119})"
+)
 
 
 @dataclass(frozen=True)
@@ -73,3 +76,44 @@ def _words(query: str) -> list[str]:
         key=len,
         reverse=True,
     )
+
+
+def catalog(connections: Connections, query: str = "") -> list[dict]:
+    """List the provider's current catalog, never guessed or hard-coded app entries."""
+    query = query.strip()
+    if len(query) > MAX_QUERY:
+        raise ValueError("Search is too long.")
+    with safe_errors("Could not load Composio’s catalog."):
+        client = connections.client()
+        items = (
+            client.client.toolkits.list(search=query, limit=24)
+            if query
+            else client.client.toolkits.list(limit=24, sort_by="usage")
+        ).items
+    connected = set(connections.accounts())
+    rows = []
+    seen = set()
+    for item in items:
+        slug = getattr(item, "slug", "")
+        if not valid_toolkit(slug) or slug in seen:
+            continue
+        seen.add(slug)
+        meta = getattr(item, "meta", None)
+        rows.append(
+            {
+                "toolkit": slug,
+                "name": getattr(item, "name", slug),
+                "description": (getattr(meta, "description", "") or "")[:200],
+                "logo_url": _catalog_logo(slug, getattr(meta, "logo", None)),
+                "connected": slug in connected,
+            }
+        )
+    return rows
+
+
+def _catalog_logo(slug: str, value: object) -> str:
+    """Only Composio's own public logo services; never arbitrary provider URLs."""
+    if isinstance(value, str) and _LOGO_URL.fullmatch(value):
+        return value
+    # The current Composio toolkit documentation uses this public slug endpoint.
+    return f"https://logos.composio.dev/api/{slug.lower()}"

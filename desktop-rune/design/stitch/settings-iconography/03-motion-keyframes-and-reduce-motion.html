@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>03 · Single-Shot Motion Keyframes &amp; Reduce Motion</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    svg * { transform-box: fill-box; transform-origin: center; }
+
+    /* Single-shot motion keyframes (150-220ms) */
+    @keyframes kf-draw { from { stroke-dashoffset: 32; } to { stroke-dashoffset: 0; } }
+    @keyframes kf-lid { 0% { transform: translateY(0) rotate(0deg); } 45% { transform: translateY(-2.5px) rotate(-14deg); } 100% { transform: translateY(0) rotate(0deg); } }
+    @keyframes kf-scribble { 0% { transform: rotate(0deg) translateX(0); } 40% { transform: rotate(-10deg) translateX(2px); } 100% { transform: rotate(0deg) translateX(0); } }
+    @keyframes kf-spin-quarter { 0% { transform: rotate(0deg); } 50% { transform: rotate(90deg); } 100% { transform: rotate(0deg); } }
+    @keyframes kf-spin-full { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes kf-nudge-left { 0% { transform: translateX(0); } 45% { transform: translateX(-2.5px); } 100% { transform: translateX(0); } }
+    @keyframes kf-nudge-right { 0% { transform: translateX(0); } 45% { transform: translateX(2.5px); } 100% { transform: translateX(0); } }
+    @keyframes kf-wobble { 0% { transform: rotate(0deg); } 30% { transform: rotate(-8deg); } 65% { transform: rotate(6deg); } 100% { transform: rotate(0deg); } }
+    @keyframes kf-key-turn { 0% { transform: translateX(0) rotate(0deg); } 45% { transform: translateX(-2px) rotate(-16deg); } 100% { transform: translateX(0) rotate(0deg); } }
+    @keyframes kf-blink { 0%, 100% { transform: scaleY(1); } 45% { transform: scaleY(0.15); } }
+
+    .anim-draw path { stroke-dasharray: 32; animation: kf-draw 180ms cubic-bezier(0.2, 0, 0, 1) forwards; }
+    .anim-lid .lid { animation: kf-lid 200ms cubic-bezier(0.2, 0, 0, 1); }
+    .anim-scribble { animation: kf-scribble 190ms cubic-bezier(0.2, 0, 0, 1); }
+    .anim-quarter { animation: kf-spin-quarter 160ms ease-out; }
+    .anim-spin { animation: kf-spin-full 220ms cubic-bezier(0.2, 0, 0, 1); }
+    .anim-left { animation: kf-nudge-left 150ms ease-out; }
+    .anim-right { animation: kf-nudge-right 150ms ease-out; }
+    .anim-wobble { animation: kf-wobble 180ms ease-out; }
+    .anim-key { animation: kf-key-turn 200ms cubic-bezier(0.2, 0, 0, 1); }
+    .anim-blink { animation: kf-blink 170ms ease-out; }
+
+    .reduce-motion * { animation: none !important; transition: none !important; }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main id="rootMain" class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-5 gap-3 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-4 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">ICON 03 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Single-Shot Motion Keyframes</h1>
+          <span class="text-body-sm text-light-on-surface-variant">150–220ms · Zero loops at rest · Click any row to trigger</span>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <button id="triggerAllBtn" type="button" class="h-8 px-3 rounded-md bg-light-primary text-light-on-primary font-label text-label-sm">Trigger All</button>
+        <button id="reduceMotionBtn" type="button" aria-pressed="false" class="h-8 px-3 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant font-label text-label-sm flex items-center gap-1.5">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-outline-variant"></span>
+          <span>Reduce Motion: Off</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 2-Column Motion Keyframe Tracks (10 core Settings actions) -->
+    <section id="motionGrid" class="grid grid-cols-2 gap-2.5 flex-1 min-h-0">
+      <!-- Populated by inline script -->
+    </section>
+
+    <!-- Explicit Server-Confirmation & Pending Rules -->
+    <footer class="grid grid-cols-2 gap-3 shrink-0">
+      <div class="rounded-lg bg-light-surface-container border border-success/35 px-3.5 py-2.5 flex items-start gap-2.5">
+        <svg class="w-4 h-4 text-success mt-0.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></svg>
+        <div>
+          <div class="font-label text-label-md text-light-on-surface">Confirmed-Only Rule (<span class="font-mono">check</span> / <span class="font-mono">circle-check</span>)</div>
+          <p class="text-[12px] text-light-on-surface-variant">Never display <span class="font-mono">check</span> or <span class="font-mono">circle-check</span> success motion optimistically before the server confirms the save or connection.</p>
+        </div>
+      </div>
+
+      <div class="rounded-lg bg-light-surface-container border border-warning/35 px-3.5 py-2.5 flex items-start gap-2.5">
+        <svg class="w-4 h-4 text-warning mt-0.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>
+        <div>
+          <div class="font-label text-label-md text-light-on-surface">Pending Sync Rule (<span class="font-mono">refresh-cw</span> / <span class="font-mono">rotate-ccw</span>)</div>
+          <p class="text-[12px] text-light-on-surface-variant">Keep <span class="font-mono">refresh-cw</span> in a clean pending state until the backend answers, then resolve to <span class="font-mono">circle-check</span> or <span class="font-mono">circle-x</span>.</p>
+        </div>
+      </div>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const ITEMS = [
+        {
+          id: 'check', role: 'Save (inline confirm)', ms: '180ms', anim: 'anim-draw',
+          track: ['0%: offset 32', '50%: offset 12', '100%: offset 0'],
+          note: 'Server-confirmed only',
+          svg: '<path d="M20 6 9 17l-5-5"/>'
+        },
+        {
+          id: 'save', role: 'Save (explicit)', ms: '210ms', anim: 'anim-draw',
+          track: ['0%: stroke 0%', '60%: body', '100%: latch'],
+          note: 'Server-confirmed only',
+          svg: '<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/>'
+        },
+        {
+          id: 'trash-2', role: 'Remove', ms: '200ms', anim: 'anim-lid',
+          track: ['0%: 0°', '45%: -2.5px/-14°', '100%: 0°'],
+          note: 'Destructive hover/click',
+          svg: '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><g class="lid"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></g>'
+        },
+        {
+          id: 'pencil', role: 'Edit', ms: '190ms', anim: 'anim-scribble',
+          track: ['0%: 0°', '40%: -10°/+2px', '100%: 0°'],
+          note: 'Inline edit trigger',
+          svg: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>'
+        },
+        {
+          id: 'x', role: 'Cancel / Close', ms: '160ms', anim: 'anim-quarter',
+          track: ['0%: 0°', '50%: 90°', '100%: 0°'],
+          note: 'Quarter-turn dismiss',
+          svg: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>'
+        },
+        {
+          id: 'eye', role: 'Reveal / Hide key', ms: '170ms', anim: 'anim-blink',
+          track: ['0%: scaleY 1', '45%: scaleY 0.15', '100%: scaleY 1'],
+          note: 'Single blink on toggle',
+          svg: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>'
+        },
+        {
+          id: 'key', role: 'API Key', ms: '200ms', anim: 'anim-key',
+          track: ['0%: 0°', '45%: -2px/-16°', '100%: 0°'],
+          note: 'Key slide & turn',
+          svg: '<path d="m2 21 9.6-9.6"/><path d="m7.5 15.5 2.3 2.3a1 1 0 0 1 0 1.4l-2.1 2.1a1 1 0 0 1-1.4 0L4 19"/><circle cx="15.5" cy="7.5" r="5.5"/>'
+        },
+        {
+          id: 'refresh-cw', role: 'Reconnect / Retry', ms: '220ms', anim: 'anim-spin',
+          track: ['0%: 0°', '50%: 180°', '100%: 360°'],
+          note: 'Pending until backend',
+          svg: '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>'
+        },
+        {
+          id: 'chevron-right', role: 'Back / Drill-in', ms: '150ms', anim: 'anim-right',
+          track: ['0%: 0px', '45%: +2.5px', '100%: 0px'],
+          note: 'Directional nudge',
+          svg: '<path d="m9 18 6-6-6-6"/>'
+        },
+        {
+          id: 'circle-exclamation-point', role: 'Alert / Error', ms: '180ms', anim: 'anim-wobble',
+          track: ['0%: 0°', '30%: -8° / 65%: +6°', '100%: 0°'],
+          note: 'Wobbles, then steadies',
+          svg: '<circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/>'
+        }
+      ];
+
+      const rootMain = document.getElementById('rootMain');
+      const motionGrid = document.getElementById('motionGrid');
+      const triggerAllBtn = document.getElementById('triggerAllBtn');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+
+      let reduceMotion = false;
+
+      function triggerRow(rowEl, animClass) {
+        if (reduceMotion) return;
+        const svg = rowEl.querySelector('svg');
+        svg.classList.remove(animClass);
+        void svg.getBoundingClientRect();
+        svg.classList.add(animClass);
+      }
+
+      ITEMS.forEach((item) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'motion-row rounded-lg bg-light-surface-container-low hover:bg-light-surface-container border border-light-outline-variant/65 px-3 py-2 flex items-center justify-between gap-3 text-left transition-colors duration-state-change';
+        row.dataset.anim = item.anim;
+        row.innerHTML = `
+          <div class="flex items-center gap-3 min-w-0">
+            <span class="w-8 h-8 rounded-md bg-light-surface-container-lowest border border-light-outline-variant/60 flex items-center justify-center text-light-on-surface shrink-0">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${item.svg}</svg>
+            </span>
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <span class="font-mono text-[12px] font-semibold text-light-on-surface">${item.id}</span>
+                <span class="text-[12px] text-light-on-surface-variant truncate">${item.role}</span>
+              </div>
+              <div class="flex items-center gap-1.5 mt-1">
+                ${item.track.map((step) => `<span class="font-mono text-[10px] text-light-on-surface-variant bg-light-surface-container-lowest px-1.5 py-0.5 rounded border border-light-outline-variant/40">${step}</span>`).join('')}
+              </div>
+            </div>
+          </div>
+          <div class="flex flex-col items-end shrink-0">
+            <span class="font-mono text-[11px] font-medium text-light-primary">${item.ms}</span>
+            <span class="text-[10px] text-light-on-surface-variant mt-0.5">${item.note}</span>
+          </div>
+        `;
+        row.addEventListener('click', () => triggerRow(row, item.anim));
+        motionGrid.appendChild(row);
+      });
+
+      triggerAllBtn.addEventListener('click', () => {
+        document.querySelectorAll('.motion-row').forEach((row) => {
+          triggerRow(row, row.dataset.anim);
+        });
+      });
+
+      reduceMotionBtn.addEventListener('click', () => {
+        reduceMotion = !reduceMotion;
+        reduceMotionBtn.setAttribute('aria-pressed', String(reduceMotion));
+        rootMain.classList.toggle('reduce-motion', reduceMotion);
+        reduceMotionBtn.className = reduceMotion
+          ? 'h-8 px-3 rounded-md border border-light-primary bg-light-primary text-light-on-primary font-label text-label-sm flex items-center gap-1.5'
+          : 'h-8 px-3 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant font-label text-label-sm flex items-center gap-1.5';
+        reduceMotionBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${reduceMotion ? 'bg-light-on-primary' : 'bg-light-outline-variant'}"></span><span>Reduce Motion: ${reduceMotion ? 'Static (0ms)' : 'Off'}</span>`;
+      });
+    })();
+  </script>
+</body>
+</html>

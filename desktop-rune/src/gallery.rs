@@ -111,6 +111,7 @@ pub fn view(s: &State, t: Theme, width: f32) -> El {
             .pt(14.0)
             .gap(8.0)
             .child(header)
+            .children((!icons_mode && !states_mode).then(|| crate::backdrop::gallery(s, t)))
             .child(columns),
     )
 }

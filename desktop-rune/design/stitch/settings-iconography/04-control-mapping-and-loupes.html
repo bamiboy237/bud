@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>04 · Control Mapping &amp; Zoomed-In Before/After Loupes</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-5 gap-3 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-4 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">ICON 04 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Control Mapping &amp; Before/After Loupes</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Settings icons &amp; 32pt hit targets ONLY · Zero changes to layout, spacing, or colors</span>
+        </div>
+      </div>
+      <span class="font-mono text-mono-md text-light-on-surface-variant px-2.5 py-1 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">2× Macro Loupes</span>
+    </header>
+
+    <!-- Main Split: Mapping Table (Left 6) + 2x Macro Before/After Loupes (Right 6) -->
+    <section class="grid grid-cols-12 gap-4 flex-1 min-h-0">
+
+      <!-- Left 6 cols: Control Mapping Table -->
+      <div class="col-span-6 rounded-lg bg-light-surface-container-low border border-light-outline-variant/70 p-3 flex flex-col justify-between min-h-0">
+        <div class="flex items-center justify-between mb-1.5 shrink-0">
+          <h2 class="font-title text-title-md text-light-on-surface">Settings Control Mapping</h2>
+          <span class="font-mono text-[11px] text-light-on-surface-variant">Icon-Only vs. Text Preserved</span>
+        </div>
+
+        <div class="flex flex-col gap-1.5 flex-1 justify-between text-[12px]">
+          <!-- General -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/55 p-2.5">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-label text-label-md text-light-on-surface">General</span>
+              <span class="font-mono text-[10px] text-light-primary bg-light-primary-container px-1.5 py-0.5 rounded">Icon-Only (32pt)</span>
+            </div>
+            <div class="flex items-center justify-between text-light-on-surface-variant">
+              <span>Owner name inline confirm · Edit · Cancel</span>
+              <span class="font-mono text-[11px] text-light-on-surface">check · pencil · x</span>
+            </div>
+          </div>
+
+          <!-- Accounts & API keys -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/55 p-2.5">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-label text-label-md text-light-on-surface">Accounts &amp; API keys</span>
+              <span class="font-mono text-[10px] text-light-error bg-light-error-container px-1.5 py-0.5 rounded">Text Preserved for Destructive</span>
+            </div>
+            <div class="flex items-center justify-between text-light-on-surface-variant">
+              <span>Reveal/Hide/Save (icon-only) · Remove/Sign out (text + icon)</span>
+              <span class="font-mono text-[11px] text-light-on-surface">eye · key · trash-2 · log-out</span>
+            </div>
+          </div>
+
+          <!-- Connected apps -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/55 p-2.5">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-label text-label-md text-light-on-surface">Connected apps</span>
+              <span class="font-mono text-[10px] text-light-on-surface-variant bg-light-surface-container px-1.5 py-0.5 rounded">OAuth &amp; Disconnect Keep Text</span>
+            </div>
+            <div class="flex items-center justify-between text-light-on-surface-variant">
+              <span>24pt static logos · Retry/Sync (icon) · Authorize/Disconnect (text)</span>
+              <span class="font-mono text-[11px] text-light-on-surface">plug · rotate-ccw · unplug</span>
+            </div>
+          </div>
+
+          <!-- Appearance -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/55 p-2.5">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-label text-label-md text-light-on-surface">Appearance</span>
+              <span class="font-mono text-[10px] text-light-primary bg-light-primary-container px-1.5 py-0.5 rounded">Rail &amp; Selection</span>
+            </div>
+            <div class="flex items-center justify-between text-light-on-surface-variant">
+              <span>Settings rail glyph · Active theme check · Drill-in</span>
+              <span class="font-mono text-[11px] text-light-on-surface">sliders-horizontal · check · chevron-right</span>
+            </div>
+          </div>
+
+          <!-- Memory -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/55 p-2.5">
+            <div class="flex items-center justify-between mb-1">
+              <span class="font-label text-label-md text-light-on-surface">Memory</span>
+              <span class="font-mono text-[10px] text-light-error bg-light-error-container px-1.5 py-0.5 rounded">Text Preserved for Delete</span>
+            </div>
+            <div class="flex items-center justify-between text-light-on-surface-variant">
+              <span>Filter memories (search) · Clear entry (text + trash-2)</span>
+              <span class="font-mono text-[11px] text-light-on-surface">search · plus · trash-2</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right 6 cols: 2x Macro Before / After Loupes -->
+      <div class="col-span-6 rounded-lg bg-light-surface-container-low border border-light-outline-variant/70 p-3 flex flex-col justify-between min-h-0">
+        <div class="flex items-center justify-between mb-1.5 shrink-0">
+          <h2 class="font-title text-title-md text-light-on-surface">2× Macro Before / After Loupes</h2>
+          <span class="font-mono text-[11px] text-light-on-surface-variant">Anchored to Settings</span>
+        </div>
+
+        <div class="flex flex-col gap-2.5 flex-1 justify-between">
+
+          <!-- Loupe 1: Owner Name Save -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/60 p-2.5">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="font-label text-label-sm text-light-on-surface">1. Owner Name Save (General)</span>
+              <span class="font-mono text-[10px] text-light-on-surface-variant">28px text/generic → 32×32pt verified check</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div class="rounded bg-light-surface-container p-2 border border-light-outline-variant/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-light-on-surface-variant">BEFORE</span>
+                <div class="flex items-center gap-1.5">
+                  <span class="px-2 py-1 rounded bg-light-surface-container-lowest border border-light-outline-variant text-[12px] text-light-on-surface">Alex</span>
+                  <span class="px-2 py-1 rounded border border-light-outline-variant bg-light-surface-container-lowest text-[11px] text-light-on-surface-variant">Save</span>
+                </div>
+              </div>
+              <div class="rounded bg-light-surface-container p-2 border border-success/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-success font-semibold">AFTER</span>
+                <div class="flex items-center gap-1.5">
+                  <span class="px-2 py-1 rounded bg-light-surface-container-lowest border border-light-outline-variant text-[12px] text-light-on-surface">Alex</span>
+                  <span class="w-8 h-8 rounded border border-light-outline-variant bg-light-surface-container-lowest flex items-center justify-center text-light-on-surface">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Loupe 2: API Key Inline Controls -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/60 p-2.5">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="font-label text-label-sm text-light-on-surface">2. API Key Row (Accounts &amp; API keys)</span>
+              <span class="font-mono text-[10px] text-light-on-surface-variant">eye + check (icon-only) · Remove keeps text</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div class="rounded bg-light-surface-container p-2 border border-light-outline-variant/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-light-on-surface-variant">BEFORE</span>
+                <div class="flex items-center gap-1.5 text-[11px] text-light-on-surface-variant">
+                  <span class="font-mono">sk-••••8a</span>
+                  <span>Show</span>
+                  <span>Save</span>
+                  <span class="text-light-error">Remove</span>
+                </div>
+              </div>
+              <div class="rounded bg-light-surface-container p-2 border border-success/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-success font-semibold">AFTER</span>
+                <div class="flex items-center gap-1">
+                  <span class="w-8 h-8 rounded hover:bg-light-surface-container-high flex items-center justify-center text-light-on-surface">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>
+                  </span>
+                  <span class="w-8 h-8 rounded border border-light-outline-variant bg-light-surface-container-lowest flex items-center justify-center text-light-on-surface">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                  </span>
+                  <span class="h-8 px-2 rounded flex items-center gap-1 text-[11px] font-medium text-light-error bg-light-error-container/50">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                    <span>Remove</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Loupe 3: Connected Apps Retry & Disconnect -->
+          <div class="rounded-md bg-light-surface-container-lowest border border-light-outline-variant/60 p-2.5">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="font-label text-label-sm text-light-on-surface">3. Connected Apps Retry (Gmail · 24pt Static Logo)</span>
+              <span class="font-mono text-[10px] text-light-on-surface-variant">rotate-ccw (icon) · Disconnect keeps text</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div class="rounded bg-light-surface-container p-2 border border-light-outline-variant/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-light-on-surface-variant">BEFORE</span>
+                <div class="flex items-center gap-1.5 text-[11px] text-light-on-surface-variant">
+                  <span>Gmail · Sync error</span>
+                  <span class="underline">Retry</span>
+                </div>
+              </div>
+              <div class="rounded bg-light-surface-container p-2 border border-success/40 flex items-center justify-between">
+                <span class="font-mono text-[10px] text-success font-semibold">AFTER</span>
+                <div class="flex items-center gap-1.5">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none"><rect x="2" y="4" width="20" height="16" rx="3" fill="#fff" stroke="#E5E7EB"/><path d="M4 7v10h3V11l5 3.8L17 11v6h3V7l-8 6-8-6Z" fill="#EA4335"/></svg>
+                  <span class="w-8 h-8 rounded bg-light-surface-container-lowest border border-light-outline-variant flex items-center justify-center text-light-on-surface">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                  </span>
+                  <span class="h-8 px-2 rounded flex items-center gap-1 text-[11px] text-light-on-surface-variant border border-light-outline-variant/60">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m19 5 3-3"/><path d="m2 22 3-3"/><path d="M6.3 20.3a2.4 2.4 0 0 0 3.4 0L12 18l-6-6-2.3 2.3a2.4 2.4 0 0 0 0 3.4Z"/><path d="M7.5 13.5 10 11"/><path d="M10.5 16.5 13 14"/><path d="m12 6 6 6 2.3-2.3a2.4 2.4 0 0 0 0-3.4l-2.6-2.6a2.4 2.4 0 0 0-3.4 0Z"/></svg>
+                    <span>Disconnect</span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Footer -->
+    <footer class="flex items-center justify-between text-body-sm text-light-on-surface-variant pt-1 border-t border-light-outline-variant/40 shrink-0">
+      <span><strong>Rule:</strong> Replace redundant words (`Save`, `Edit`, `Show`) with 32×32pt verified icons; preserve explicit text for destructive, disconnect, and OAuth actions.</span>
+      <span class="font-mono text-mono-md">Layout · Spacing · Colors Unchanged</span>
+    </footer>
+
+  </main>
+</body>
+</html>

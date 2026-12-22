@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>04 · Voice Field — Bud Shader Exploration</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      height: 4px;
+      border-radius: 9999px;
+      background: #DDD9CC;
+      outline: none;
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 12px;
+      height: 12px;
+      border-radius: 9999px;
+      background: #5F5F52;
+      cursor: pointer;
+      border: 1.5px solid #FEFCFA;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">04 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Voice Field</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Living State · Voice Listening &amp; Speaking</span>
+        </div>
+      </div>
+
+      <!-- Interactive Controls -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="flex items-center rounded-md bg-light-surface-container border border-light-outline-variant/60 p-0.5">
+          <button data-voice="rest" class="voice-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">At Rest</button>
+          <button data-voice="listening" class="voice-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50">Listening</button>
+          <button data-voice="speaking" class="voice-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">Speaking</button>
+        </div>
+
+        <div class="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-light-surface-container border border-light-outline-variant/60">
+          <label for="ampRange" class="font-label text-label-sm text-light-on-surface-variant">Gain</label>
+          <input id="ampRange" type="range" min="0.2" max="1.0" step="0.05" value="0.7" class="w-20" />
+        </div>
+
+        <button id="reduceMotionBtn" type="button" aria-pressed="false" class="h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-outline-variant"></span>
+          <span>Reduce Motion</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dual Appearance Preview Stage -->
+    <section class="grid grid-cols-2 gap-4 flex-1 min-h-0">
+
+      <!-- Light Appearance -->
+      <div class="relative rounded-lg border border-light-outline-variant/70 bg-light-surface overflow-hidden flex flex-col">
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-light-outline-variant/40 bg-light-surface-container/75">
+          <span class="font-label text-label-sm text-light-on-surface-variant">Voice Overlay · Dot-Matrix Contour</span>
+          <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface px-2 py-0.5 rounded border border-light-outline-variant/50">Light · #FEFCFA</span>
+        </div>
+
+        <div class="flex-1 flex flex-col items-center justify-center p-6 gap-4">
+          <canvas id="canvasLight" class="w-full h-[260px] rounded-md"></canvas>
+          <div class="rounded-full bg-light-surface-container border border-light-outline-variant/70 px-4 py-1.5 flex items-center gap-2.5">
+            <span id="dotLight" class="w-2 h-2 rounded-full bg-light-tertiary"></span>
+            <span id="captionLight" class="font-body text-body-sm text-light-on-surface">Listening for your request…</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dark Appearance -->
+      <div class="relative rounded-lg border border-dark-outline-variant/70 bg-dark-surface overflow-hidden flex flex-col">
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-dark-outline-variant/50 bg-dark-surface-container/75">
+          <span class="font-label text-label-sm text-dark-on-surface-variant">Voice Overlay · Dot-Matrix Contour</span>
+          <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface px-2 py-0.5 rounded border border-dark-outline-variant/60">Dark · #0F0E0C</span>
+        </div>
+
+        <div class="flex-1 flex flex-col items-center justify-center p-6 gap-4">
+          <canvas id="canvasDark" class="w-full h-[260px] rounded-md"></canvas>
+          <div class="rounded-full bg-dark-surface-container border border-dark-outline-variant/70 px-4 py-1.5 flex items-center gap-2.5">
+            <span id="dotDark" class="w-2 h-2 rounded-full bg-dark-primary"></span>
+            <span id="captionDark" class="font-body text-body-sm text-dark-on-surface">Listening for your request…</span>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Usage Note Footer -->
+    <footer class="grid grid-cols-3 gap-3 shrink-0">
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Where in Bud</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Voice-first HUD, hands-free dictation, and Bud spoken replies across macOS desktop overlays.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Motion Trigger</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Real-time microphone RMS / TTS amplitude modulates dot radii and wave contour, damping smoothly back to stillness.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Reduce Motion Fallback</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Holds a calm, symmetric resting dot-matrix lattice with a clear text status pill (“Listening” / “Speaking” / “Ready”).</p>
+      </div>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const canvasLight = document.getElementById('canvasLight');
+      const canvasDark = document.getElementById('canvasDark');
+      const captionLight = document.getElementById('captionLight');
+      const captionDark = document.getElementById('captionDark');
+      const voiceBtns = document.querySelectorAll('.voice-btn');
+      const ampRange = document.getElementById('ampRange');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+
+      let voiceMode = 'listening';
+      let gain = 0.7;
+      let reduceMotion = false;
+      let time = 0;
+      let currentAmp = 0.45;
+      let lastTime = performance.now();
+
+      function setup(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+        canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      }
+
+      function drawVoiceField(canvas, isDark, t, amp) {
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+
+        const cols = 38;
+        const rows = 15;
+        const padX = w * 0.08;
+        const padY = h * 0.14;
+        const stepX = (w - padX * 2) / (cols - 1);
+        const stepY = (h - padY * 2) / (rows - 1);
+
+        const baseRGB = isDark ? '200, 199, 183' : '95, 95, 82';
+        const accentRGB = isDark ? '233, 229, 218' : '94, 104, 71';
+
+        for (let r = 0; r < rows; r++) {
+          const ny = (r / (rows - 1)) * 2 - 1; // -1..1
+          for (let c = 0; c < cols; c++) {
+            const nx = (c / (cols - 1)) * 2 - 1; // -1..1
+            const radial = Math.exp(-(nx * nx * 1.4 + ny * ny * 1.8));
+
+            let wave = 0;
+            if (!reduceMotion && amp > 0.01) {
+              const freq = voiceMode === 'speaking' ? 5.2 : 3.2;
+              const speed = voiceMode === 'speaking' ? 3.8 : 1.9;
+              wave =
+                Math.sin(nx * freq - t * speed) * 0.55 +
+                Math.cos(nx * (freq * 0.6) + ny * 2.5 + t * (speed * 0.7)) * 0.45;
+            }
+
+            const dispY = reduceMotion ? 0 : wave * amp * radial * (h * 0.085);
+            const energy = reduceMotion ? radial * 0.25 : Math.max(0, (0.35 + 0.65 * (wave * 0.5 + 0.5)) * amp * radial);
+
+            const x = padX + c * stepX;
+            const y = padY + r * stepY + dispY;
+            const radius = (1.6 + energy * 3.4) * (w / 540);
+            const alpha = 0.16 + energy * 0.78;
+
+            ctx.beginPath();
+            ctx.arc(x, y, Math.max(1, radius), 0, Math.PI * 2);
+            ctx.fillStyle = energy > 0.45
+              ? `rgba(${accentRGB}, ${Math.min(0.95, alpha)})`
+              : `rgba(${baseRGB}, ${Math.min(0.85, alpha)})`;
+            ctx.fill();
+          }
+        }
+      }
+
+      const CAPTIONS = {
+        rest: 'Ready · Say “Hey Bud” or press ⌘K',
+        listening: 'Listening for your request…',
+        speaking: '“I found two quiet windows on Thursday afternoon.”'
+      };
+
+      voiceBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          voiceMode = btn.dataset.voice;
+          captionLight.textContent = CAPTIONS[voiceMode];
+          captionDark.textContent = CAPTIONS[voiceMode];
+
+          voiceBtns.forEach((b) => {
+            const active = b === btn;
+            b.className = active
+              ? 'voice-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50'
+              : 'voice-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant';
+          });
+        });
+      });
+
+      ampRange.addEventListener('input', (e) => {
+        gain = parseFloat(e.target.value);
+      });
+
+      reduceMotionBtn.addEventListener('click', () => {
+        reduceMotion = !reduceMotion;
+        reduceMotionBtn.setAttribute('aria-pressed', String(reduceMotion));
+        reduceMotionBtn.className = reduceMotion
+          ? 'h-[30px] px-2.5 rounded-md border border-light-primary bg-light-primary text-light-on-primary font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change'
+          : 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change';
+        reduceMotionBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${reduceMotion ? 'bg-light-on-primary' : 'bg-light-outline-variant'}"></span><span>${reduceMotion ? 'Reduce Motion: Static' : 'Reduce Motion'}</span>`;
+      });
+
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        if (!reduceMotion) {
+          time += dt;
+        }
+        let targetAmp = 0;
+        if (voiceMode === 'listening') {
+          targetAmp = (0.38 + 0.14 * Math.sin(time * 2.2)) * gain;
+        } else if (voiceMode === 'speaking') {
+          const syllable = 0.55 + 0.45 * Math.abs(Math.sin(time * 4.5) * Math.cos(time * 2.7));
+          targetAmp = syllable * gain;
+        }
+        currentAmp += (targetAmp - currentAmp) * 0.12;
+
+        drawVoiceField(canvasLight, false, time, currentAmp);
+        drawVoiceField(canvasDark, true, time, currentAmp);
+        requestAnimationFrame(tick);
+      }
+
+      setup(canvasLight);
+      setup(canvasDark);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

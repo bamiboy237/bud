@@ -1,14 +1,14 @@
 use reqwest::Method;
-use rune::{Anim, El, Tx, col, row};
+use rune::{Anim, El, Icon, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
     review_motion::reveal_without_exit,
+    settings::{self, DETAIL, HEADER, ROW},
     state::{Page, State, string},
     theme::{
-        CHECK, HERO, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_OPEN, ICON_PLUS, ICON_REFRESH, LABEL,
-        META, ROW_TITLE, Theme, WORKSPACE_TOP, action, button, content, ghost_icon, input, label,
-        paragraph, space,
+        CHECK, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_OPEN, ICON_PLUS, ICON_REFRESH, LABEL, META,
+        ROW_TITLE, TITLE, Theme, WORKSPACE_TOP, action, button, content, input, label, paragraph,
     },
 };
 
@@ -16,6 +16,72 @@ const CONFIRM_SIGN_OUT: &str = "account-sign-out-confirming";
 const ICON_SIGN_IN: &str = "M11 4h5v12h-5 M3 10h9 M9 7l3 3-3 3";
 const ICON_SIGN_OUT: &str = "M9 4H4v12h5 M7 10h10 M14 7l3 3-3 3";
 const ICON_REMOVE: &str = "M4 6h12 M8 6V4h4v2 M6 6l1 10h6l1-10 M9 9v4 M11 9v4";
+
+const ICON_KEY: &str =
+    "M11 6a3.5 3.5 0 1 1 2.9 3.45L7 16.35H4v-3l6.55-6.55A3.6 3.6 0 0 1 11 6Z M14.5 6h.1";
+static DEEPSEEK: Icon = Icon::svg(
+    "DeepSeek",
+    include_str!("../assets/setup-providers/deepseek.svg"),
+);
+static MISTRAL: Icon = Icon::svg(
+    "Mistral",
+    include_str!("../assets/setup-providers/mistral.svg"),
+);
+static META_MUSE: Icon = Icon::svg("Meta", include_str!("../assets/setup-providers/meta.svg"));
+
+static OPENAI: Icon = Icon::svg(
+    "OpenAI",
+    include_str!("../assets/setup-providers/openai.svg"),
+);
+static EXA: Icon = Icon::svg("Exa", include_str!("../assets/setup-providers/exa.svg"));
+
+static COMPOSIO: Icon = Icon::svg(
+    "Composio",
+    include_str!("../assets/setup-providers/composio.svg"),
+);
+
+fn provider_mark(key: &str) -> Option<&'static Icon> {
+    match key {
+        "DEEPSEEK_API_KEY" => Some(&DEEPSEEK),
+        "MISTRAL_API_KEY" => Some(&MISTRAL),
+        "MUSE_API_KEY" => Some(&META_MUSE),
+        "OPENAI_API_KEY" | "CHATGPT" => Some(&OPENAI),
+        "EXA_API_KEY" => Some(&EXA),
+        "COMPOSIO_API_KEY" => Some(&COMPOSIO),
+        _ => None,
+    }
+}
+
+fn focus_help(el: El, s: &State, key: &str) -> El {
+    let flag = format!("setup-focus:{key}");
+    let open = s.flags.contains(&flag);
+    el.help_open(open)
+        .on_focus_change(move |s: &mut State, focused, tx| {
+            if focused && tx.focus_visible() {
+                s.flags.insert(flag.clone());
+            } else {
+                s.flags.remove(&flag);
+            }
+        })
+}
+
+fn setup_icon(s: &State, t: Theme, key: &str, title: &str, clip: &str, primary: bool) -> El {
+    let el = if primary {
+        crate::theme::catalog_primary_icon(key, title, clip, t)
+    } else {
+        crate::theme::catalog_ghost_icon(key, title, clip, t)
+    };
+    focus_help(el.size(40.0, 36.0).press_on_return(), s, key)
+}
+
+fn key_choice(s: &State, t: Theme) -> El {
+    setup_icon(s, t, "Use an API key", "Use an API key", "key", false)
+        .radius(t.radius.md)
+        .fill(t.card)
+        .border(1.0, t.rule)
+        .disabled(s.busy)
+        .on_press(open_providers)
+}
 
 #[derive(Default)]
 pub enum SetupStep {
@@ -27,76 +93,90 @@ pub enum SetupStep {
 
 pub fn open_link(s: &mut State, tx: &mut Tx, url: &str) {
     if !url.starts_with("https://") || tx.open_url_redacted(url).is_err() {
-        s.error = Some("Couldn’t open the sign-in page.".into());
+        if s.onboarding_open && !s.needs_onboarding {
+            s.settings_errors.insert(
+                "chatgpt".into(),
+                "Couldn’t open the sign-in page. Try again.".into(),
+            );
+        } else {
+            s.error = Some("Couldn’t open the sign-in page.".into());
+        }
     }
 }
 
-pub fn view(s: &State, t: Theme) -> El {
+pub fn view(s: &State, t: Theme, height: f32) -> El {
     let doc = s.doc("onboarding");
     if !s.needs_onboarding {
         return accounts(s, t, doc);
     }
-    if doc.is_null() {
-        return crate::scroll(content(448.0).pt(32.0).child(crate::settings::loading(
-            s,
-            "onboarding",
-            t,
-        )));
-    }
     let login = &doc["chatgpt"];
-    let mut pane = content(356.0).pt(48.0).pb(24.0).gap(14.0);
     let status = string(login, "status");
-    if matches!(status, "waiting" | "connecting")
-        || status == "error" && matches!(&s.setup_step, SetupStep::Welcome)
-    {
-        let (title, detail) = match status {
-            "waiting" => (
-                "Finish in your browser",
-                "Bud will pick up where you left off when you return.",
+    let active = matches!(status, "waiting" | "connecting");
+    let (back_to, focus) = match &s.setup_step {
+        SetupStep::Provider if !active => (Some("Back to sign-in"), None),
+        SetupStep::Key(key) if !active => {
+            (Some("Back to providers"), Some(format!("choose-{key}")))
+        }
+        _ => (None, None),
+    };
+    let top = ((height - 126.0) * 0.43).clamp(24.0, 330.0);
+    let header = row()
+        .key("setup-anchor")
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .child(if let Some(destination) = back_to {
+            let focus = focus.clone();
+            back(t, s.busy, destination).on_press(move |s: &mut State, tx: &mut Tx| {
+                go_back(s, tx, focus.as_deref());
+            })
+        } else {
+            label("Bud", ROW_TITLE, t.secondary).key("setup-wordmark")
+        });
+    let stage = if doc.is_null() {
+        setup_stage("setup-loading")
+            .child(label("Connect a model", TITLE, t.ink))
+            .child(crate::settings::loading(s, "onboarding", t))
+    } else if active || status == "error" && matches!(&s.setup_step, SetupStep::Welcome) {
+        let error = string(login, "error");
+        let (key, title) = match status {
+            "waiting" => ("setup-browser", "Finish sign-in in your browser"),
+            "connecting" => ("setup-models", "Connecting your models…"),
+            _ if !error.is_empty() => (
+                "setup-error",
+                error
+                    .split(" Try ")
+                    .next()
+                    .unwrap_or(error)
+                    .trim_end_matches('.'),
             ),
-            "connecting" => (
-                "Connecting your models",
-                "Getting your models ready. This can take a moment.",
-            ),
-            _ => ("Couldn’t finish setup", string(login, "error")),
+            _ => ("setup-error", "Couldn’t connect to ChatGPT"),
         };
-        let stage = match status {
-            "waiting" => "setup-browser",
-            "connecting" => "setup-models",
-            _ => "setup-error",
-        };
-        pane = pane.child(reveal_without_exit(
-            col()
-                .key(stage)
-                .w_full()
-                .gap(14.0)
-                .child(heading(title, detail, t))
-                .child(setup_login_actions(s, t, login)),
-            t,
-        ));
-        if status == "error" {
-            pane = pane.child(
-                button("Use an API key", t, false)
-                    .transition_motion(Anim::INSTANT, Anim::INSTANT)
-                    .on_press(choose_provider),
+        let mut state = setup_stage(key)
+            .child(label(title, TITLE, t.ink).wrap_anywhere())
+            .child(setup_login_actions(s, t, login));
+        if let Some(error) = s.error.as_ref().filter(|error| {
+            status != "error"
+                || error.trim().trim_end_matches('.') != title.trim().trim_end_matches('.')
+        }) {
+            state = state.child(
+                paragraph(error, t.error)
+                    .key("setup-inline-error")
+                    .wrap_anywhere(),
             );
         }
+        reveal_without_exit(state, t)
     } else {
-        pane = match &s.setup_step {
-            SetupStep::Welcome => pane.child(
-                col()
-                    .key("setup-welcome")
+        match &s.setup_step {
+            SetupStep::Welcome => {
+                let mut stage = setup_stage("setup-welcome")
                     .transition_motion(Anim::INSTANT, Anim::INSTANT)
-                    .w_full()
-                    .gap(14.0)
-                    .child(heading(
-                        "Start with Bud",
-                        "Connect a model to get started.",
-                        t,
-                    ))
+                    .child(label("Connect a model", TITLE, t.ink))
                     .child(
-                        col()
+                        row()
+                            .key("setup-choices")
                             .w_full()
+                            .items_center()
                             .gap(8.0)
                             .child(
                                 button(
@@ -108,67 +188,108 @@ pub fn view(s: &State, t: Theme) -> El {
                                     t,
                                     true,
                                 )
-                                .w_full()
+                                .key("Continue with ChatGPT")
+                                .min_w(164.0)
+                                .h(36.0)
+                                .press_on_return()
                                 .disabled(s.busy)
                                 .on_press(|s: &mut State| login_action(s, "start")),
                             )
-                            .child(
-                                button("Use an API key", t, false)
-                                    .w_full()
-                                    .disabled(s.busy)
-                                    .on_press(choose_provider),
-                            ),
-                    ),
-            ),
-            SetupStep::Provider => pane.child(reveal_without_exit(
-                col()
-                    .key("setup-provider")
-                    .w_full()
-                    .gap(14.0)
-                    .child(back(t, s.busy, "Back to sign-in").on_press(
-                        |s: &mut State, tx: &mut Tx| {
-                            reset_step(s);
-                            tx.focus("Use an API key", true);
-                        },
-                    ))
-                    .child(heading(
-                        "Choose a provider",
-                        "Use a key from an account you already have.",
-                        t,
-                    ))
+                            .child(key_choice(s, t)),
+                    );
+
+                if let Some(error) = &s.error {
+                    stage = stage.child(
+                        paragraph(error, t.error)
+                            .key("setup-inline-error")
+                            .wrap_anywhere(),
+                    );
+                }
+                stage
+            }
+            SetupStep::Provider => reveal_without_exit(
+                setup_stage("setup-provider")
+                    .child(label("Choose a provider", TITLE, t.ink))
                     .child(provider_choices(s, t)),
                 t,
-            )),
-            SetupStep::Key(key) => pane
-                .child({
-                    let focus = format!("choose-{key}");
-                    back(t, s.busy, "Back to providers").on_press(
-                        move |s: &mut State, tx: &mut Tx| {
-                            choose_provider(s);
-                            tx.focus(&focus, true);
-                        },
-                    )
-                })
+            ),
+            SetupStep::Key(key) => setup_stage("setup-key")
                 .child(reveal_without_exit(
-                    heading(string(&doc["keys"][key], "label"), "Enter your API key.", t)
-                        .key(format!("setup-provider-heading-{key}")),
+                    label(
+                        format!("{} API key", string(&doc["keys"][key], "label")),
+                        TITLE,
+                        t.ink,
+                    )
+                    .wrap_anywhere()
+                    .key(format!("setup-provider-heading-{key}")),
                     t,
                 ))
-                // Secure input and its focus never become departing motion content.
+                // Never capture the secure editor as departing animation content.
                 .child(key_input(s, t, key, &doc["keys"][key], None)),
-        };
-    }
-    crate::scroll(pane.key("bud-setup")).transition_motion(Anim::INSTANT, Anim::INSTANT)
+        }
+    };
+    let pane = content(252.0)
+        .key("bud-setup")
+        .pt(top)
+        .gap(12.0)
+        .child(header)
+        .child(stage)
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if event.key != rune::Key::Escape || s.busy || back_to.is_none() {
+                return false;
+            }
+            go_back(s, tx, focus.as_deref());
+            true
+        });
+    crate::scroll(pane).transition_motion(Anim::INSTANT, Anim::INSTANT)
+}
+
+fn setup_stage(key: &str) -> El {
+    col().key(key).w_full().min_w(0.0).gap(14.0)
 }
 
 fn back(t: Theme, busy: bool, destination: &str) -> El {
-    ghost_icon("Back", destination, ICON_BACK, t)
+    crate::theme::catalog_ghost_icon("Back", destination, "chevron-left", t)
         .press_on_return()
         .disabled(busy)
 }
 
+fn go_back(s: &mut State, tx: &mut Tx, provider: Option<&str>) {
+    if s.busy {
+        return;
+    }
+    if let Some(focus) = provider {
+        choose_provider(s);
+        tx.focus(focus, true);
+    } else {
+        reset_step(s);
+        tx.focus("Use an API key", true);
+    }
+    tx.animated();
+}
+
+fn open_providers(s: &mut State, tx: &mut Tx) {
+    if s.busy {
+        return;
+    }
+    choose_provider(s);
+    tx.animated();
+    let first = s.doc("onboarding")["keys"].as_object().and_then(|keys| {
+        keys.iter()
+            .filter(|(_, spec)| spec["group"] == "model")
+            .min_by_key(|(key, _)| (*key != "OPENAI_API_KEY", *key))
+            .map(|(key, _)| format!("choose-{key}"))
+    });
+    if let Some(key) = first {
+        tx.focus(&key, true);
+    }
+}
+
 fn accounts(s: &State, t: Theme, doc: &Value) -> El {
     let close = |s: &mut State, tx: &mut Tx| {
+        if s.busy {
+            return;
+        }
         reset_step(s);
         s.onboarding_open = false;
         tx.focus("manage-accounts", true);
@@ -176,65 +297,75 @@ fn accounts(s: &State, t: Theme, doc: &Value) -> El {
     let mut body = col()
         .key("accounts-grid")
         .w_full()
-        .max_w(592.0)
+        .max_w(settings::PANE_WIDTH)
         .pt(WORKSPACE_TOP)
-        .gap(16.0)
+        .gap(24.0)
         .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(4.0)
                 .child(
-                    ghost_icon("account-access-done", "Back to settings", ICON_BACK, t)
-                        .press_on_return()
-                        .disabled(s.busy)
-                        .on_press(close),
+                    settings::hover_icon(
+                        settings::icon_control(
+                            s,
+                            t,
+                            "account-access-done",
+                            "Back to settings",
+                            "chevron-left",
+                            ICON_BACK,
+                        ),
+                        "account-access-done",
+                        "chevron-left",
+                    )
+                    .press_on_return()
+                    .disabled(s.busy)
+                    .on_press(close),
                 )
-                .child(label("Accounts and API keys", ROW_TITLE, t.ink).wrap_anywhere()),
+                .child(label("Accounts and API keys", HEADER, t.ink).wrap_anywhere()),
         );
     if doc.is_null() {
         body = body.child(crate::settings::loading(s, "onboarding", t));
     } else {
         body = body
-            .child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .child(label("Account", META, t.secondary))
-                    .child(account_row(s, t, &doc["chatgpt"])),
-            )
+            .child(settings::section(
+                "Account",
+                [account_row(s, t, &doc["chatgpt"])],
+                t,
+            ))
             .child(providers(s, t, "model"));
     }
-    crate::scroll_workspace(body.on_key_preview(move |s: &mut State, event, tx| {
-        if event.key != rune::Key::Escape || s.busy {
-            return false;
-        }
-        if s.flags.remove(CONFIRM_SIGN_OUT) {
-            tx.focus("account-sign-out", true);
-        } else if let SetupStep::Key(key) = &s.setup_step {
-            let focus = format!("select-{key}");
-            reset_step(s);
-            tx.focus(&focus, true);
-        } else {
-            close(s, tx);
-        }
-        true
-    }))
+    crate::scroll(
+        crate::theme::workspace_frame()
+            .items_center()
+            .child(body.on_key_preview(move |s: &mut State, event, tx| {
+                if event.key != rune::Key::Escape || s.busy {
+                    return false;
+                }
+                if s.flags.remove(CONFIRM_SIGN_OUT) {
+                    tx.focus("account-sign-out", true);
+                } else if let SetupStep::Key(key) = &s.setup_step {
+                    let focus = format!("select-{key}");
+                    reset_step(s);
+                    tx.focus(&focus, true);
+                } else {
+                    close(s, tx);
+                }
+                true
+            })),
+    )
     .transition_motion(Anim::INSTANT, Anim::INSTANT)
-}
-
-fn heading(title: &str, detail: &str, t: Theme) -> El {
-    col()
-        .w_full()
-        .gap(4.0)
-        .child(label(title, HERO, t.ink).w_full().wrap())
-        .child(paragraph(detail, t.secondary).wrap_anywhere())
 }
 
 pub fn reset_step(s: &mut State) {
     s.flags.remove(CONFIRM_SIGN_OUT);
     if let SetupStep::Key(key) = std::mem::take(&mut s.setup_step) {
         s.clear_fields(&[&key]);
+        s.settings_errors.remove(&key);
+        s.settings_motion.remove(&format!("editor-{key}"));
+        s.settings_motion.remove(&format!("select-{key}"));
+        s.settings_motion.remove("Cancel");
+        s.settings_hovered.remove("Cancel");
     }
     s.error = None;
 }
@@ -245,45 +376,58 @@ fn choose_provider(s: &mut State) {
 }
 
 fn setup_login_actions(s: &State, t: Theme, login: &Value) -> El {
+    let cancel = || {
+        setup_icon(s, t, "setup-cancel", "Cancel sign-in", "x", false)
+            .disabled(s.busy)
+            .on_press(|s: &mut State| login_action(s, "cancel"))
+    };
+    let actions = row().key("setup-login-actions").gap(6.0).items_center();
     match string(login, "status") {
         "waiting" => {
             let url = string(login, "url").to_owned();
-            row()
-                .gap(8.0)
+            actions
                 .child(
-                    button("Cancel", t, false)
-                        .disabled(s.busy)
-                        .on_press(|s: &mut State| login_action(s, "cancel")),
+                    setup_icon(
+                        s,
+                        t,
+                        "Reopen sign-in",
+                        "Reopen sign-in",
+                        "external-link",
+                        true,
+                    )
+                    .disabled(url.is_empty() || s.busy)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if !s.busy && !url.is_empty() {
+                            open_link(s, tx, &url);
+                        }
+                    }),
                 )
-                .child(
-                    button("Reopen sign-in", t, true)
-                        .disabled(url.is_empty() || s.busy)
-                        .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, tx, &url)),
-                )
+                .child(cancel())
         }
-        "connecting" => row().child(
-            button("Cancel", t, false)
-                .disabled(s.busy)
-                .on_press(|s: &mut State| login_action(s, "cancel")),
-        ),
-        _ if login["retry_available"] == true => row()
-            .gap(8.0)
-            .child(
-                button("Cancel", t, false)
-                    .disabled(s.busy)
-                    .on_press(|s: &mut State| login_action(s, "cancel")),
-            )
-            .child(
-                button("Retry connection", t, true)
-                    .disabled(s.busy)
-                    .on_press(|s: &mut State| login_action(s, "retry")),
-            ),
-        _ => row().child(
-            button("Try sign-in again", t, true)
-                .disabled(s.busy)
-                .on_press(|s: &mut State| login_action(s, "start")),
-        ),
+        "connecting" => actions.child(cancel()),
+        _ => {
+            let retry = login["retry_available"] == true;
+            let label = if retry {
+                "Retry connection"
+            } else {
+                "Try sign-in again"
+            };
+            actions
+                .child(
+                    setup_icon(s, t, "setup-retry", label, "rotate-ccw", true)
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| {
+                            login_action(s, if retry { "retry" } else { "start" })
+                        }),
+                )
+                .child(key_choice(s, t))
+                .child(cancel())
+        }
     }
+}
+
+fn account_connect_syncing(s: &State) -> bool {
+    s.settings_pending.contains("chatgpt") && s.flags.contains("account-connect-pending")
 }
 
 fn account_row(s: &State, t: Theme, login: &Value) -> El {
@@ -297,11 +441,36 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
         _ => "Not connected",
     };
     let mut actions = row().key("account-actions").gap(4.0).shrink_by(0.0);
-    let action_icon = |key, title, glyph, operation| {
-        ghost_icon(key, title, glyph, t)
-            .press_on_return()
-            .disabled(s.busy)
-            .on_press(move |s: &mut State| login_action(s, operation))
+    let action_icon = |key: &'static str, title, glyph, clip: &'static str, operation| {
+        let syncing = key == "account-connect" && account_connect_syncing(s);
+        settings::icon_control(
+            s,
+            t,
+            key,
+            title,
+            if syncing { "refresh-cw" } else { clip },
+            glyph,
+        )
+        .press_on_return()
+        .disabled(s.busy)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.busy {
+                return;
+            }
+            login_action(s, operation);
+            if s.settings_pending.contains("chatgpt") {
+                settings::cue(
+                    s,
+                    tx,
+                    key,
+                    if key == "account-connect" {
+                        "refresh-cw"
+                    } else {
+                        clip
+                    },
+                );
+            }
+        })
     };
     match status {
         "waiting" => {
@@ -311,13 +480,24 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                     "account-cancel",
                     "Cancel ChatGPT sign-in",
                     ICON_CLOSE,
+                    "x",
                     "cancel",
                 ))
                 .child(
-                    ghost_icon("account-reopen", "Reopen ChatGPT sign-in", ICON_OPEN, t)
-                        .press_on_return()
-                        .disabled(url.is_empty() || s.busy)
-                        .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, tx, &url)),
+                    settings::icon_control(
+                        s,
+                        t,
+                        "account-reopen",
+                        "Reopen ChatGPT sign-in",
+                        "external-link",
+                        ICON_OPEN,
+                    )
+                    .press_on_return()
+                    .disabled(url.is_empty() || s.busy)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        settings::cue(s, tx, "account-reopen", "external-link");
+                        open_link(s, tx, &url);
+                    }),
                 );
         }
         "connecting" => {
@@ -325,6 +505,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 "account-cancel",
                 "Cancel ChatGPT sign-in",
                 ICON_CLOSE,
+                "x",
                 "cancel",
             ));
         }
@@ -334,26 +515,47 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                     "account-cancel",
                     "Cancel ChatGPT sign-in",
                     ICON_CLOSE,
+                    "x",
                     "cancel",
                 ));
             }
-            let (title, glyph, operation) = if login["retry_available"] == true {
-                ("Retry ChatGPT connection", ICON_REFRESH, "retry")
-            } else if connected || status == "error" {
-                ("Reconnect ChatGPT", ICON_REFRESH, "start")
+            let (title, glyph, clip, operation) = if login["retry_available"] == true {
+                (
+                    "Retry ChatGPT connection",
+                    ICON_REFRESH,
+                    "rotate-ccw",
+                    "retry",
+                )
+            } else if status == "error" {
+                ("Reconnect ChatGPT", ICON_REFRESH, "rotate-ccw", "start")
+            } else if connected {
+                ("Reconnect ChatGPT", ICON_SIGN_IN, "log-in", "start")
             } else {
-                ("Sign in to ChatGPT", ICON_SIGN_IN, "start")
+                ("Sign in to ChatGPT", ICON_SIGN_IN, "log-in", "start")
             };
-            actions = actions.child(action_icon("account-connect", title, glyph, operation));
+            actions = actions.child(action_icon(
+                "account-connect",
+                title,
+                glyph,
+                clip,
+                operation,
+            ));
             if connected {
                 actions = actions.child(
-                    ghost_icon("account-sign-out", "Sign out of ChatGPT", ICON_SIGN_OUT, t)
-                        .press_on_return()
-                        .disabled(s.busy || s.flags.contains(CONFIRM_SIGN_OUT))
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            s.flags.insert(CONFIRM_SIGN_OUT.into());
-                            tx.focus("account-sign-out-cancel", true);
-                        }),
+                    settings::icon_control(
+                        s,
+                        t,
+                        "account-sign-out",
+                        "Sign out of ChatGPT",
+                        "log-out",
+                        ICON_SIGN_OUT,
+                    )
+                    .press_on_return()
+                    .disabled(s.busy || s.flags.contains(CONFIRM_SIGN_OUT))
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.flags.insert(CONFIRM_SIGN_OUT.into());
+                        tx.focus("account-sign-out-cancel", true);
+                    }),
                 );
             }
         }
@@ -362,42 +564,78 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
         row()
             .key("chatgpt-account-row")
             .w_full()
-            .min_h(32.0)
+            .min_h(56.0)
+            .px(16.0)
+            .py(6.0)
             .gap(8.0)
             .items_center()
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(label("ChatGPT", LABEL, t.row_ink))
+                    .child(
+                        rune::icon(&OPENAI, 20.0)
+                            .color(t.ink)
+                            .label("ChatGPT")
+                            .help("ChatGPT"),
+                    )
                     .child(reveal_without_exit(
-                        label(detail, META, t.secondary)
-                            .key(format!("account-status-{status}"))
-                            .w_full()
-                            .wrap(),
+                        label(
+                            detail,
+                            DETAIL,
+                            if status == "error" {
+                                t.error
+                            } else {
+                                t.secondary
+                            },
+                        )
+                        .key(format!("account-status-{status}"))
+                        .w_full()
+                        .wrap(),
                         t,
                     )),
             )
             .child(actions),
     );
+    if let Some(error) = s.settings_errors.get("chatgpt").filter(|error| {
+        status != "error"
+            || error.trim().trim_end_matches('.') != detail.trim().trim_end_matches('.')
+    }) {
+        account = account.child(
+            label(error, DETAIL, t.error)
+                .px(16.0)
+                .pb(12.0)
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
     if connected && s.flags.contains(CONFIRM_SIGN_OUT) {
         account = account.child(
             col()
                 .key("account-confirm-sign-out")
                 .w_full()
+                .px(16.0)
+                .pb(8.0)
                 .gap(4.0)
                 .child(label("Sign out of ChatGPT on this Bud server?", META, t.secondary).wrap())
                 .child(
                     row()
                         .gap(4.0)
                         .child(
-                            crate::theme::inline("Cancel", t)
-                                .key("account-sign-out-cancel")
-                                .press_on_return()
-                                .on_press(|s: &mut State, tx: &mut Tx| {
-                                    s.flags.remove(CONFIRM_SIGN_OUT);
-                                    tx.focus("account-sign-out", true);
-                                }),
+                            settings::icon_control(
+                                s,
+                                t,
+                                "account-sign-out-cancel",
+                                "Cancel sign out",
+                                "x",
+                                ICON_CLOSE,
+                            )
+                            .press_on_return()
+                            .disabled(s.busy)
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                s.flags.remove(CONFIRM_SIGN_OUT);
+                                tx.focus("account-sign-out", true);
+                            }),
                         )
                         .child(
                             crate::theme::inline("Sign out", t)
@@ -416,57 +654,90 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
 }
 
 fn login_action(s: &mut State, action: &'static str) {
+    if s.busy {
+        return;
+    }
     s.flags.remove(CONFIRM_SIGN_OUT);
-    let prior = string(&s.doc("onboarding")["chatgpt"], "status").to_owned();
-    s.mutate(
+    let first_run = s.needs_onboarding;
+    s.flags.remove("account-connect-pending");
+    if !first_run && matches!(action, "start" | "retry") {
+        s.flags.insert("account-connect-pending".into());
+    }
+    s.mutate_scoped(
         Method::POST,
         format!("onboarding/chatgpt/{action}"),
         None,
         Some("onboarding"),
+        (!first_run).then(|| "chatgpt".into()),
         move |s, doc, tx| {
+            s.flags.remove("account-connect-pending");
             let status = string(&doc["chatgpt"], "status");
-            if status != prior && matches!(status, "waiting" | "connecting" | "connected" | "error")
-            {
-                tx.animated();
+            if first_run && s.needs_onboarding && action == "cancel" && status == "idle" {
+                tx.focus("Continue with ChatGPT", true);
             }
             if action == "start" && status == "waiting" {
                 open_link(s, tx, string(&doc["chatgpt"], "url"));
             } else if action == "logout" && s.onboarding_open {
                 tx.focus("account-connect", true);
+                s.settings_motion.remove("account-connect");
             }
         },
     );
 }
 
 fn provider_choices(s: &State, t: Theme) -> El {
-    let mut rows = col().w_full().gap(2.0);
-    if let Some(keys) = s.doc("onboarding")["keys"].as_object() {
-        let mut models: Vec<_> = keys
-            .iter()
-            .filter(|(_, spec)| spec["group"] == "model")
-            .collect();
-        models.sort_by_key(|(key, _)| (*key != "OPENAI_API_KEY", *key));
-        for (key, spec) in models {
+    let mut list = col().key("setup-provider-list").w_full().gap(6.0);
+    let Some(keys) = s.doc("onboarding")["keys"].as_object() else {
+        return list;
+    };
+    let mut models: Vec<_> = keys
+        .iter()
+        .filter(|(_, spec)| spec["group"] == "model")
+        .collect();
+    models.sort_by_key(|(key, _)| (*key != "OPENAI_API_KEY", *key));
+    for (index, pair) in models.chunks(4).enumerate() {
+        let mut line = row()
+            .key(format!("setup-provider-row-{index}"))
+            .w_full()
+            .gap(6.0);
+        for (key, spec) in pair {
             let name = string(spec, "label");
-            let key = key.to_owned();
-            let focus = key.clone();
-            rows = rows.child(
+            let id = format!("choose-{key}");
+            let key = (*key).clone();
+            let display = if let Some(mark) = provider_mark(&key) {
+                rune::icon(mark, 20.0).color(t.ink).a11y_hidden()
+            } else {
+                label(name, LABEL, t.ink).wrap_anywhere()
+            };
+            let control = focus_help(
                 action(name, t)
-                    .w_full()
-                    .h(32.0)
-                    .px(8.0)
-                    .key(format!("choose-{key}"))
-                    .child(label(name, LABEL, t.ink))
+                    .key(id.clone())
+                    .label(name)
+                    .help(name)
+                    .w(54.0)
+                    .min_w(40.0)
+                    .min_h(42.0)
+                    .center()
+                    .fill(t.card)
+                    .child(display)
                     .press_on_return()
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        reset_step(s);
-                        s.setup_step = SetupStep::Key(key.clone());
-                        tx.focus(&focus, true);
-                    }),
+                    .disabled(s.busy),
+                s,
+                &id,
             );
+            line = line.child(control.on_press(move |s: &mut State, tx: &mut Tx| {
+                if s.busy {
+                    return;
+                }
+                reset_step(s);
+                s.setup_step = SetupStep::Key(key.clone());
+                tx.animated();
+                tx.focus(&key, true);
+            }));
         }
+        list = list.child(line);
     }
-    rows
+    list
 }
 
 pub fn providers(s: &State, t: Theme, group: &str) -> El {
@@ -481,22 +752,7 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
     {
         return rune::el();
     }
-    let mut rows = col()
-        .key(format!("{group}-key-list"))
-        .w_full()
-        .gap(4.0)
-        .child(
-            label(
-                if group == "model" {
-                    "API keys"
-                } else {
-                    "Integration keys"
-                },
-                META,
-                t.secondary,
-            )
-            .key(format!("{group}-key-title")),
-        );
+    let mut rows = Vec::new();
     if let Some(keys) = doc["keys"].as_object() {
         for (key, spec) in keys.iter().filter(|(_, spec)| spec["group"] == group) {
             let name = string(spec, "label");
@@ -507,55 +763,94 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                 row()
                     .key("provider-label-and-action")
                     .w_full()
-                    .min_h(32.0)
+                    .min_h(if group == "integration" { 56.0 } else { 44.0 })
+                    .px(16.0)
+                    .py(6.0)
                     .gap(8.0)
                     .items_center()
-                    .child(label(name, LABEL, t.row_ink).grow(1.0).min_w(0.0).wrap())
-                    .child(if configured {
-                        label("Saved", META, t.secondary).key("provider-key-status")
-                    } else if group == "integration" {
-                        label(string(spec, "description"), META, t.secondary)
-                            .key("provider-key-status")
-                            .min_w(0.0)
-                            .wrap()
-                    } else {
-                        rune::el().key("provider-key-status")
+                    .child({
+                        let context = string(spec, "description");
+                        let mut text = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                            if let Some(mark) = provider_mark(key) {
+                                rune::icon(mark, 20.0).color(t.ink).label(name).help(name)
+                            } else {
+                                label(name, ROW, t.row_ink).wrap_anywhere()
+                            },
+                        );
+                        if group == "integration"
+                            && provider_mark(key).is_none()
+                            && !context.is_empty()
+                        {
+                            text = text.child(label(context, DETAIL, t.secondary).wrap_anywhere());
+                        }
+                        text
                     })
                     .child(if edit {
-                        rune::el().key("provider-editing").w(32.0)
+                        rune::el().key("provider-editing").size(32.0, 32.0)
                     } else {
-                        ghost_icon(
+                        settings::icon_control(
+                            s,
+                            t,
                             format!("select-{key}"),
                             if configured {
                                 format!("Replace {name} key")
                             } else {
                                 format!("Add {name} key")
                             },
+                            if settings::motion_active(s, &format!("select-{key}"), "check")
+                                && configured
+                            {
+                                "check"
+                            } else if configured {
+                                "pencil"
+                            } else {
+                                "plus"
+                            },
                             if configured { ICON_EDIT } else { ICON_PLUS },
-                            t,
                         )
                         .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if s.busy {
+                                return;
+                            }
                             reset_step(s);
                             s.setup_step = SetupStep::Key(select.clone());
-                            tx.focus(&select, true);
+                            settings::cue(s, tx, format!("editor-{select}"), "key");
+                            tx.focus(&select, tx.focus_visible());
                         })
                     }),
             );
             if edit {
-                provider = provider.child(key_input(s, t, key, spec, Some(configured)).pb(4.0));
+                provider = provider.child(
+                    key_input(s, t, key, spec, Some(configured))
+                        .px(16.0)
+                        .pb(12.0),
+                );
             }
-            rows = rows.child(provider);
+            rows.push(provider);
         }
     }
-    rows
+    settings::section(
+        if group == "model" {
+            "API keys"
+        } else {
+            "Integration keys"
+        },
+        rows,
+        t,
+    )
+    .key(format!("{group}-key-list"))
 }
 
 fn save_key(s: &mut State, key: &str, remove: bool) {
+    if s.busy {
+        return;
+    }
     if !remove && s.field(key).trim().is_empty() {
         return;
     }
+    let first_run = s.needs_onboarding;
     let integration = s.doc("onboarding")["keys"][key]["group"] == "integration";
     let focus = format!("select-{key}");
     let value = if remove {
@@ -563,14 +858,30 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
     } else {
         json!(s.field(key))
     };
-    s.mutate(
+    s.mutate_scoped(
         Method::POST,
         "onboarding/keys",
         Some(json!({"keys": {(key): value}})),
         Some("onboarding"),
-        move |s, _, tx| {
+        (!first_run).then(|| key.to_owned()),
+        move |s, doc, tx| {
+            let key = focus.trim_start_matches("select-");
+            if first_run {
+                finish_first_run_key(s, doc, key, tx);
+                return;
+            }
+            if doc["keys"][key]["configured"].as_bool() != Some(!remove) {
+                s.settings_errors.insert(
+                    key.into(),
+                    "Bud did not confirm the key change. Try again.".into(),
+                );
+                return;
+            }
             reset_step(s);
             tx.focus(&focus, true);
+            if !remove {
+                settings::cue(s, tx, focus.clone(), "check");
+            }
             if integration {
                 s.load("connections");
             }
@@ -578,29 +889,152 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
     );
 }
 
+fn finish_first_run_key(s: &mut State, doc: Value, key: &str, tx: &mut Tx) {
+    // apply_onboarding has already opened Chat when the first model is ready.
+    if !s.needs_onboarding {
+        return;
+    }
+    if doc["keys"][key]["configured"].as_bool() == Some(true) {
+        s.clear_fields(&[key]);
+        s.error = Some("Key saved, but no model is ready yet. Try another provider.".into());
+    } else {
+        s.error = Some("Bud did not confirm the key change. Try again.".into());
+    }
+    tx.focus(key, true);
+}
+
 fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool>) -> El {
     let name = string(spec, "label");
     let submit = key.to_owned();
     let save = key.to_owned();
+    let save_first_run = key.to_owned();
     let remove = key.to_owned();
     let cancel_focus = format!("select-{key}");
+    let cancel = move |s: &mut State, tx: &mut Tx| {
+        if !s.busy {
+            reset_step(s);
+            tx.focus(&cancel_focus, tx.focus_visible());
+        }
+    };
+    let cancel_on_escape = cancel.clone();
+    let editor = input(s, key, "", t)
+        .label(format!("{name} API key"))
+        .w_full()
+        .single_line()
+        .secure()
+        .max_len(1024)
+        .disabled(s.busy)
+        .on_submit(move |s: &mut State, _| save_key(s, &submit, false));
+    let field = if let Some(configured) = settings {
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(if let Some(icon) = crate::icon_motion::lookup("key") {
+                if !t.reduced_motion && settings::motion_active(s, &format!("editor-{key}"), "key")
+                {
+                    icon.play(
+                        16.0,
+                        t.secondary,
+                        rune::AnimPlayback::play()
+                            .once()
+                            .speed(icon.period_ms as f32 / 180.0),
+                    )
+                } else {
+                    icon.still(16.0, t.secondary)
+                }
+            } else {
+                crate::theme::icon(ICON_KEY, t.secondary)
+            })
+            .child(editor.radius(6.0).grow(1.0).w(0.0).min_w(0.0))
+            .child(
+                row()
+                    .key("api-key-actions")
+                    .gap(4.0)
+                    .items_center()
+                    .child(if configured {
+                        settings::icon_control(
+                            s,
+                            t,
+                            format!("remove-{key}"),
+                            format!("Remove {name} key"),
+                            "trash-2",
+                            ICON_REMOVE,
+                        )
+                        .press_on_return()
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| save_key(s, &remove, true))
+                    } else {
+                        rune::el()
+                    })
+                    .child({
+                        let control = settings::icon_control(
+                            s,
+                            t,
+                            "Cancel",
+                            format!("Cancel editing {name} key"),
+                            "x",
+                            ICON_CLOSE,
+                        );
+                        if s.busy {
+                            control
+                        } else {
+                            settings::hover_icon(control, "Cancel", "x")
+                        }
+                        .press_on_return()
+                        .disabled(s.busy)
+                        .on_press(cancel)
+                    })
+                    .child(
+                        settings::icon_control(
+                            s,
+                            t,
+                            format!("save-{key}"),
+                            format!("Save {name} key"),
+                            "check",
+                            CHECK,
+                        )
+                        .press_on_return()
+                        .disabled(s.busy || s.field(key).trim().is_empty())
+                        .on_press(move |s: &mut State| save_key(s, &save, false)),
+                    ),
+            )
+    } else {
+        let button_key = format!("save-{key}");
+        row()
+            .key("setup-key-row")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(editor.grow(1.0).w(0.0).min_w(0.0))
+            .child(
+                setup_icon(
+                    s,
+                    t,
+                    &button_key,
+                    &format!("Save {name} key"),
+                    "check",
+                    true,
+                )
+                .disabled(s.busy || s.field(key).trim().is_empty())
+                .on_press(move |s: &mut State| save_key(s, &save_first_run, false)),
+            )
+    };
     col()
         .key(format!("key-form-{key}"))
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if settings.is_some() && !s.busy && event.key == rune::Key::Escape {
+                cancel_on_escape(s, tx);
+                return true;
+            }
+            false
+        })
         .instant_changes()
         .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
-        .child(
-            input(s, key, "API key", t)
-                .label(format!("{name} API key"))
-                .w_full()
-                .single_line()
-                .secure()
-                .max_len(1024)
-                .disabled(s.busy)
-                .on_submit(move |s: &mut State, _| save_key(s, &submit, false)),
-        )
+        .gap(4.0)
+        .child(field)
         .child(if key == "COMPOSIO_API_KEY" {
             paragraph(
                 "Copy a project API key from Composio’s Project Settings.",
@@ -610,62 +1044,34 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         } else {
             rune::el().key("key-type-help")
         })
-        .child(if let Some(error) = &s.error {
-            paragraph(error, t.error)
+        .child(
+            if let Some(error) = if settings.is_some() {
+                s.settings_errors.get(key)
+            } else {
+                s.error.as_ref()
+            } {
+                label(
+                    error,
+                    if settings.is_some() { DETAIL } else { META },
+                    t.error,
+                )
                 .key("api-key-error")
                 .wrap_anywhere()
-        } else {
-            label("Stored on this Bud server.", META, t.secondary).key("api-key-storage")
-        })
-        .child(if let Some(configured) = settings {
-            row()
-                .key("api-key-actions")
-                .w_full()
-                .gap(4.0)
-                .items_center()
-                .child(if configured {
-                    ghost_icon(
-                        format!("remove-{key}"),
-                        format!("Remove {name} key"),
-                        ICON_REMOVE,
-                        t,
-                    )
-                    .press_on_return()
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| save_key(s, &remove, true))
+            } else {
+                if settings.is_some() {
+                    rune::el().key("api-key-storage")
                 } else {
-                    rune::el()
-                })
-                .child(space())
-                .child(
-                    ghost_icon(
-                        "Cancel",
-                        format!("Cancel editing {name} key"),
-                        ICON_CLOSE,
-                        t,
-                    )
-                    .press_on_return()
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        reset_step(s);
-                        tx.focus(&cancel_focus, true);
-                    }),
-                )
-                .child(
-                    ghost_icon(format!("save-{key}"), format!("Save {name} key"), CHECK, t)
-                        .press_on_return()
-                        .disabled(s.busy || s.field(key).trim().is_empty())
-                        .on_press(move |s: &mut State| save_key(s, &save, false)),
-                )
-        } else {
-            row().key("api-key-actions").w_full().child(space()).child(
-                button(if s.busy { "Saving…" } else { "Save key" }, t, true)
-                    .key(format!("save-{key}"))
-                    .label(format!("Save {name} key"))
-                    .disabled(s.busy || s.field(key).trim().is_empty())
-                    .on_press(move |s: &mut State| save_key(s, &save, false)),
-            )
-        })
+                    label("Stored on this Bud server.", META, t.secondary).key("api-key-storage")
+                }
+            },
+        )
+        .child(
+            if s.busy && (settings.is_none() || s.settings_pending.contains(key)) {
+                label("Saving…", DETAIL, t.secondary).key("api-key-pending")
+            } else {
+                rune::el().key("api-key-pending")
+            },
+        )
 }
 
 pub fn preview(s: &mut State, scene: &str) {
@@ -707,6 +1113,276 @@ mod motion_tests {
     use super::*;
 
     #[test]
+    fn setup_catalog_controls_keep_original_targets_and_accessibility() {
+        for (scene, controls) in [
+            ("welcome", vec![("Use an API key", "Use an API key")]),
+            (
+                "waiting",
+                vec![
+                    ("Reopen sign-in", "Reopen sign-in"),
+                    ("setup-cancel", "Cancel sign-in"),
+                ],
+            ),
+            (
+                "retry",
+                vec![
+                    ("setup-retry", "Retry connection"),
+                    ("setup-cancel", "Cancel sign-in"),
+                ],
+            ),
+            ("key", vec![("save-OPENAI_API_KEY", "Save OpenAI key")]),
+        ] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s, scene);
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            for (key, title) in controls {
+                let ([_, _, w, h], _) = rt.presented(key).unwrap();
+                assert_eq!((w, h), (40., 36.), "{key}");
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some(title))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retry_choices_share_one_row_and_keep_their_targets() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview(&mut s, "retry");
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let ([retry_x, retry_y, retry_w, retry_h], _) = rt.presented("setup-retry").unwrap();
+            let ([key_x, key_y, key_w, key_h], _) = rt.presented("Use an API key").unwrap();
+            let ([cancel_x, cancel_y, cancel_w, cancel_h], _) =
+                rt.presented("setup-cancel").unwrap();
+            assert_eq!((retry_w, retry_h), (40., 36.));
+            assert_eq!((key_w, key_h), (40., 36.));
+            assert_eq!((cancel_w, cancel_h), (40., 36.));
+            assert!((retry_y - key_y).abs() < 1. && (key_y - cancel_y).abs() < 1.);
+            assert!(retry_x + retry_w <= key_x && key_x + key_w <= cancel_x);
+        }
+    }
+
+    #[test]
+    fn account_refresh_requires_the_actual_connect_mutation() {
+        let mut s = State::default();
+        preview(&mut s, "accounts");
+        s.settings_pending.insert("chatgpt".into());
+        assert!(
+            !account_connect_syncing(&s),
+            "cancel / logout are not reconnect"
+        );
+        s.flags.insert("account-connect-pending".into());
+        assert!(account_connect_syncing(&s));
+        s.settings_pending.remove("chatgpt");
+        assert!(
+            !account_connect_syncing(&s),
+            "completed or failed request is idle"
+        );
+    }
+
+    #[test]
+    fn provider_logos_keep_accessible_names_and_keyboard_help() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "welcome");
+                s
+            })
+            .headless_runtime((360., 530.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        rt.click("Use an API key");
+        let tree = rt.accessibility_tree();
+        for name in ["OpenAI", "DeepSeek", "Mistral", "Meta (Muse)"] {
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(name)),
+                "{name}"
+            );
+        }
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("choose-DEEPSEEK_API_KEY"));
+        assert!(
+            rt.state
+                .flags
+                .contains("setup-focus:choose-DEEPSEEK_API_KEY")
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("DEEPSEEK_API_KEY"));
+        let tree = rt.accessibility_tree();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Save DeepSeek key"))
+        );
+    }
+
+    #[test]
+    fn busy_provider_choices_are_semantically_disabled() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "providers");
+                s.busy = true;
+                s
+            })
+            .headless_runtime((720., 510.), rune::Env::default());
+        rt.frame(0.);
+        for name in ["OpenAI", "DeepSeek", "Mistral", "Meta (Muse)"] {
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| { node.label() == Some(name) && node.is_disabled() })
+            );
+        }
+    }
+
+    #[test]
+    fn first_run_key_result_only_advances_when_ready() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "key");
+                s
+            })
+            .headless_runtime((720., 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let key = "OPENAI_API_KEY";
+        rt.update(|s, tx| {
+            finish_first_run_key(
+                s,
+                json!({"keys":{"OPENAI_API_KEY":{"configured":false}}}),
+                key,
+                tx,
+            )
+        });
+        rt.frame(0.);
+        assert_eq!(rt.state.field(key), "offline-demo-key");
+        assert!(rt.find(key).is_some());
+        assert_eq!(rt.presented_focus_key(), Some(key));
+        rt.update(|s, tx| {
+            finish_first_run_key(
+                s,
+                json!({"keys":{"OPENAI_API_KEY":{"configured":true}}}),
+                key,
+                tx,
+            )
+        });
+        rt.frame(0.);
+        assert!(rt.state.field(key).is_empty());
+        assert!(rt.find(key).is_some());
+        assert!(
+            rt.state
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("no model is ready")
+        );
+    }
+
+    #[test]
+    fn keyboard_back_keeps_the_same_anchor_and_restores_focus() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "welcome");
+                s
+            })
+            .headless_runtime((360., 530.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let anchor = rt.presented("setup-anchor").unwrap().0;
+        rt.click("Use an API key");
+        assert_eq!(rt.presented_focus_key(), Some("choose-OPENAI_API_KEY"));
+        rt.click("choose-OPENAI_API_KEY");
+        assert_eq!(rt.presented_focus_key(), Some("OPENAI_API_KEY"));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("fixture-secret".into()),
+            mods: Default::default(),
+        });
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.state.field("OPENAI_API_KEY").is_empty());
+        assert!(rt.find("OPENAI_API_KEY").is_none());
+        assert_eq!(rt.presented_focus_key(), Some("choose-OPENAI_API_KEY"));
+        assert_eq!(rt.presented("setup-anchor").unwrap().0, anchor);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("Use an API key"));
+        assert_eq!(rt.presented("setup-anchor").unwrap().0, anchor);
+    }
+
+    #[test]
+    fn only_server_readiness_opens_chat_and_focuses_the_composer() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "key");
+                s.snapshot = Default::default();
+                s
+            })
+            .headless_runtime((720., 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            s.apply_onboarding(
+                json!({
+                    "needs_onboarding": true, "chatgpt": { "status": "connecting" }
+                }),
+                tx,
+            )
+        });
+        rt.frame(0.);
+        assert!(rt.find("setup-models").is_some());
+        assert!(rt.find("draft").is_none());
+        rt.update(|s, tx| {
+            s.apply_onboarding(
+                json!({
+                    "needs_onboarding": false, "chatgpt": { "status": "connected" }
+                }),
+                tx,
+            )
+        });
+        rt.frame(0.);
+        assert!(rt.find("setup-models").is_none());
+        assert!(rt.state.field("OPENAI_API_KEY").is_empty());
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
+    }
+
+    #[test]
     fn oauth_stages_enter_without_leaving_the_previous_status_behind() {
         for reduce in [false, true] {
             let mut rt = crate::app()
@@ -721,10 +1397,12 @@ mod motion_tests {
             let (_, opacity) = rt.presented("setup-welcome").unwrap();
             assert_eq!(opacity, 1.0, "the first setup screen must be static");
             rt.update(|s, tx| {
-                s.docs.get_mut("onboarding").unwrap()["chatgpt"] = json!({
-                    "status": "waiting", "url": "https://example.invalid/sign-in"
-                });
-                tx.animated();
+                s.apply_onboarding(
+                    json!({"needs_onboarding": true, "chatgpt": {
+                        "status": "waiting", "url": "https://example.invalid/sign-in"
+                    }}),
+                    tx,
+                );
             });
             rt.frame(0.016);
             let (_, opacity) = rt.presented("setup-browser").unwrap();
@@ -765,7 +1443,7 @@ mod tests {
             rt.frame(0.0);
             let ([workspace_x, workspace_y, _, _], _) = rt.presented("workspace").unwrap();
             let ([grid_x, grid_y, grid_w, _], _) = rt.presented("accounts-grid").unwrap();
-            assert_eq!(grid_x - workspace_x, crate::theme::WORKSPACE_GUTTER);
+            assert!((grid_x - (workspace_x + (size.0 - 60.0 - 592.0) / 2.0)).abs() < 1.0);
             assert_eq!(grid_y - workspace_y, 0.0);
             assert_eq!(grid_w, 592.0);
             for (key, title) in [
@@ -787,6 +1465,14 @@ mod tests {
             rt.click("account-sign-out");
             assert!(rt.find("account-sign-out-confirm").is_some());
             assert!(!rt.state.busy);
+            let ([_, _, w, h], _) = rt.presented("account-sign-out-cancel").unwrap();
+            assert_eq!((w, h), (32.0, 32.0));
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Cancel sign out"))
+            );
             rt.click("account-sign-out-cancel");
             assert!(rt.find("account-sign-out-confirm").is_none());
             assert_eq!(rt.presented_focus_key(), Some("account-sign-out"));
@@ -795,6 +1481,41 @@ mod tests {
             assert!(!rt.state.flags.contains(CONFIRM_SIGN_OUT));
             assert!(rt.find("manage-accounts").is_some());
         }
+    }
+
+    #[test]
+    fn duplicate_account_error_is_shown_once_without_hiding_distinct_advice() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s, "accounts");
+                s.docs.get_mut("onboarding").unwrap()["chatgpt"] = json!({
+                    "status":"error","error":"Authorization failed."
+                });
+                s.settings_errors
+                    .insert("chatgpt".into(), "Authorization failed.".into());
+                s
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|part| part.text.as_deref() == Some("Authorization failed."))
+                .count(),
+            1
+        );
+        rt.update(|s, _| {
+            s.settings_errors
+                .insert("chatgpt".into(), "Try the sign-in page again.".into());
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|part| part.text.as_deref() == Some("Try the sign-in page again."))
+        );
     }
 
     #[test]
@@ -827,7 +1548,10 @@ mod tests {
         rt.update(|s, _| {
             let doc = s.doc("onboarding").clone();
             s.docs.insert("onboarding", doc);
-            s.error = Some("Use a Composio project API key.".into());
+            s.settings_errors.insert(
+                "COMPOSIO_API_KEY".into(),
+                "Use a Composio project API key.".into(),
+            );
         });
         rt.frame(0.016);
         assert_eq!(
@@ -842,7 +1566,7 @@ mod tests {
                 .is_some_and(|text| text.contains("synthetic-credential-demo"))
         }));
         assert!(rt.duplicate_keys().is_empty());
-        rt.click("key-form-COMPOSIO_API_KEY/api-key-actions/Cancel");
+        rt.click("Cancel");
         assert!(rt.state.field("COMPOSIO_API_KEY").is_empty());
         assert!(rt.find("select-EXA_API_KEY").is_some());
     }

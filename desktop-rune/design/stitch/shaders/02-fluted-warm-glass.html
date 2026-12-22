@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>02 · Fluted Warm Glass — Bud Shader Exploration</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">02 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Fluted Warm Glass</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Ambient Surface · Hero Cards &amp; Overlays</span>
+        </div>
+      </div>
+
+      <!-- Interactive Controls -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="flex items-center rounded-md bg-light-surface-container border border-light-outline-variant/60 p-0.5">
+          <button data-pitch="28" class="pitch-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">Fine</button>
+          <button data-pitch="18" class="pitch-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50">Medium</button>
+          <button data-pitch="11" class="pitch-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">Wide</button>
+        </div>
+
+        <button id="reduceMotionBtn" type="button" aria-pressed="false" class="h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-outline-variant"></span>
+          <span>Reduce Motion</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dual Appearance Preview Stage -->
+    <section class="grid grid-cols-2 gap-4 flex-1 min-h-0">
+
+      <!-- Light Appearance -->
+      <div id="paneLight" class="relative rounded-lg border border-light-outline-variant/70 bg-light-surface-container overflow-hidden flex flex-col cursor-crosshair">
+        <canvas id="canvasLight" class="absolute inset-0 w-full h-full block"></canvas>
+
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-light-outline-variant/40 bg-light-surface/70 backdrop-blur-md">
+          <span class="font-label text-label-sm text-light-on-surface-variant">Elevated Sheet · Move pointer to tilt caustic</span>
+          <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface/85 px-2 py-0.5 rounded border border-light-outline-variant/50">Light · #FDF9F2</span>
+        </div>
+
+        <!-- Elevated Approval Card over Fluted Glass -->
+        <div class="relative z-10 flex-1 flex items-center justify-center p-8">
+          <div class="w-full max-w-[360px] rounded-lg bg-light-surface-container-lowest/90 backdrop-blur-xl border border-light-outline-variant/80 p-3.5 shadow-[0_12px_32px_-8px_rgba(57,56,49,0.12)]">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-label text-label-md text-light-on-surface">Ready to send</span>
+              <span class="font-mono text-mono-md text-light-on-surface-variant">Messages</span>
+            </div>
+            <div class="rounded-md bg-light-surface-container/85 border border-light-outline-variant/50 p-2.5 mb-3">
+              <div class="flex items-center justify-between text-body-sm text-light-on-surface">
+                <span class="font-medium">Alex Chen</span>
+                <span class="text-light-on-surface-variant">6 photos</span>
+              </div>
+              <p class="font-body text-body-sm text-light-on-surface-variant mt-1">“Here are the photos from Saturday’s walk.”</p>
+            </div>
+            <div class="flex items-center justify-end gap-2">
+              <button type="button" class="h-[28px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface">Cancel</button>
+              <button type="button" class="h-[28px] px-3 rounded bg-light-primary text-light-on-primary font-label text-label-sm">Send 6 photos</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dark Appearance -->
+      <div id="paneDark" class="relative rounded-lg border border-dark-outline-variant/70 bg-dark-surface-container overflow-hidden flex flex-col cursor-crosshair">
+        <canvas id="canvasDark" class="absolute inset-0 w-full h-full block"></canvas>
+
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-dark-outline-variant/50 bg-dark-surface/70 backdrop-blur-md">
+          <span class="font-label text-label-sm text-dark-on-surface-variant">Elevated Sheet · Move pointer to tilt caustic</span>
+          <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface/85 px-2 py-0.5 rounded border border-dark-outline-variant/60">Dark · #141310</span>
+        </div>
+
+        <!-- Elevated Approval Card over Fluted Glass -->
+        <div class="relative z-10 flex-1 flex items-center justify-center p-8">
+          <div class="w-full max-w-[360px] rounded-lg bg-dark-surface-container/90 backdrop-blur-xl border border-dark-outline-variant/80 p-3.5 shadow-[0_12px_32px_-8px_rgba(0,0,0,0.45)]">
+            <div class="flex items-center justify-between mb-2">
+              <span class="font-label text-label-md text-dark-on-surface">Ready to send</span>
+              <span class="font-mono text-mono-md text-dark-on-surface-variant">Messages</span>
+            </div>
+            <div class="rounded-md bg-dark-surface-container-high/85 border border-dark-outline-variant/60 p-2.5 mb-3">
+              <div class="flex items-center justify-between text-body-sm text-dark-on-surface">
+                <span class="font-medium">Alex Chen</span>
+                <span class="text-dark-on-surface-variant">6 photos</span>
+              </div>
+              <p class="font-body text-body-sm text-dark-on-surface-variant mt-1">“Here are the photos from Saturday’s walk.”</p>
+            </div>
+            <div class="flex items-center justify-end gap-2">
+              <button type="button" class="h-[28px] px-2.5 rounded font-label text-label-sm text-dark-on-surface-variant hover:text-dark-on-surface">Cancel</button>
+              <button type="button" class="h-[28px] px-3 rounded bg-dark-primary text-dark-on-primary font-label text-label-sm">Send 6 photos</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Usage Note Footer -->
+    <footer class="grid grid-cols-3 gap-3 shrink-0">
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Where in Bud</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Elevated approval sheets, onboarding hero cards, and macOS popover backdrops where tactile depth separates foreground tasks.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Motion Trigger</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Subtle pointer-tilt refraction and gentle warm-stone caustic drift across ribbed vertical glass reeds.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Reduce Motion Fallback</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Locks caustic light angle to a fixed 35° architectural key light with static fluted specular highlights.</p>
+      </div>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const canvasLight = document.getElementById('canvasLight');
+      const canvasDark = document.getElementById('canvasDark');
+      const paneLight = document.getElementById('paneLight');
+      const paneDark = document.getElementById('paneDark');
+      const pitchBtns = document.querySelectorAll('.pitch-btn');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+
+      let fluteFreq = 18;
+      let reduceMotion = false;
+      let pointerX = 0.5;
+      let pointerY = 0.4;
+      let targetX = 0.5;
+      let targetY = 0.4;
+      let time = 0;
+      let lastTime = performance.now();
+
+      function resizeCanvas(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        canvas.width = Math.max(1, Math.floor(rect.width * 0.5));
+        canvas.height = Math.max(1, Math.floor(rect.height * 0.5));
+      }
+
+      function renderFluted(canvas, isDark, t, px, py) {
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        const img = ctx.createImageData(w, h);
+        const data = img.data;
+
+        const base = isDark ? [20, 19, 16] : [249, 245, 237];
+        const warm = isDark ? [48, 45, 36] : [231, 224, 206];
+        const spec = isDark ? [185, 182, 164] : [255, 253, 248];
+        const bronze = isDark ? [115, 98, 68] : [194, 168, 120];
+
+        for (let y = 0; y < h; y++) {
+          const ny = y / h;
+          for (let x = 0; x < w; x++) {
+            const nx = x / w;
+
+            // Fluted reed normal
+            const reedPhase = nx * fluteFreq * Math.PI * 2;
+            const reedNormal = Math.sin(reedPhase);
+            const reedCrest = Math.pow(Math.max(0, Math.cos(reedPhase)), 4.0);
+
+            // Refracted coordinate
+            const rx = nx + reedNormal * 0.025;
+            const ry = ny + Math.sin(ny * 2.5 + t * 0.4) * 0.01;
+
+            // Warm-stone ambient caustic field
+            const dx = rx - px;
+            const dy = ry - py;
+            const caustic1 = Math.exp(-(dx * dx * 3.2 + dy * dy * 2.2));
+            const caustic2 = 0.5 + 0.5 * Math.sin(rx * 3.6 - ry * 2.4 + t * 0.65 + reedNormal * 0.6);
+
+            const warmMix = Math.min(1, caustic1 * 0.55 + caustic2 * 0.28);
+            const specMix = reedCrest * (isDark ? 0.14 : 0.42) * (0.55 + 0.45 * caustic1);
+            const bronzeMix = caustic1 * reedCrest * (isDark ? 0.18 : 0.22);
+
+            let r = base[0] + (warm[0] - base[0]) * warmMix;
+            let g = base[1] + (warm[1] - base[1]) * warmMix;
+            let b = base[2] + (warm[2] - base[2]) * warmMix;
+
+            r = r + (spec[0] - r) * specMix + (bronze[0] - r) * bronzeMix;
+            g = g + (spec[1] - g) * specMix + (bronze[1] - g) * bronzeMix;
+            b = b + (spec[2] - b) * specMix + (bronze[2] - b) * bronzeMix;
+
+            // Subtle reed edge shadow
+            const edge = Math.max(0, -reedNormal) * (isDark ? 0.16 : 0.05);
+            r *= (1 - edge);
+            g *= (1 - edge);
+            b *= (1 - edge);
+
+            const idx = (y * w + x) << 2;
+            data[idx]     = Math.max(0, Math.min(255, r));
+            data[idx + 1] = Math.max(0, Math.min(255, g));
+            data[idx + 2] = Math.max(0, Math.min(255, b));
+            data[idx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+
+      function handlePointer(e, pane) {
+        if (reduceMotion) return;
+        const rect = pane.getBoundingClientRect();
+        targetX = Math.max(0.1, Math.min(0.9, (e.clientX - rect.left) / rect.width));
+        targetY = Math.max(0.1, Math.min(0.9, (e.clientY - rect.top) / rect.height));
+      }
+
+      paneLight.addEventListener('pointermove', (e) => handlePointer(e, paneLight));
+      paneDark.addEventListener('pointermove', (e) => handlePointer(e, paneDark));
+
+      pitchBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          fluteFreq = parseInt(btn.dataset.pitch, 10);
+          pitchBtns.forEach((b) => {
+            const active = b === btn;
+            b.className = active
+              ? 'pitch-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50'
+              : 'pitch-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant';
+          });
+        });
+      });
+
+      reduceMotionBtn.addEventListener('click', () => {
+        reduceMotion = !reduceMotion;
+        reduceMotionBtn.setAttribute('aria-pressed', String(reduceMotion));
+        reduceMotionBtn.className = reduceMotion
+          ? 'h-[30px] px-2.5 rounded-md border border-light-primary bg-light-primary text-light-on-primary font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change'
+          : 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change';
+        reduceMotionBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${reduceMotion ? 'bg-light-on-primary' : 'bg-light-outline-variant'}"></span><span>${reduceMotion ? 'Reduce Motion: Static' : 'Reduce Motion'}</span>`;
+      });
+
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        if (!reduceMotion) {
+          time += dt;
+          pointerX += (targetX - pointerX) * 0.08;
+          pointerY += (targetY - pointerY) * 0.08;
+        }
+        renderFluted(canvasLight, false, time, pointerX, pointerY);
+        renderFluted(canvasDark, true, time, pointerX, pointerY);
+        requestAnimationFrame(tick);
+      }
+
+      resizeCanvas(canvasLight);
+      resizeCanvas(canvasDark);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

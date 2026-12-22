@@ -337,3 +337,564 @@ pub fn capture_icons(path: &Path) -> Result<(), Box<dyn Error>> {
     )?;
     Ok(())
 }
+
+/// Native setup playback with local sign-in receipts. The demo never opens
+/// a browser, contacts a provider, or types a real key.
+pub fn capture_setup(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (840, 540);
+    const FRAMES: u32 = 408;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut state = State::default();
+            crate::onboarding::preview(&mut state, "welcome");
+            state.snapshot = Default::default();
+            state
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    let mut timeline = Vec::new();
+    for frame in 0..FRAMES {
+        let event = match frame {
+            48 => {
+                click(&mut rt, "Use an API key")?;
+                Some("Choose the API key route")
+            }
+            100 => {
+                click(&mut rt, "choose-OPENAI_API_KEY")?;
+                Some("Open the secure API key editor")
+            }
+            153 | 180 => {
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                Some("Back with Escape")
+            }
+            226 | 285 | 345 => {
+                let status = match frame {
+                    226 => "waiting",
+                    285 => "connecting",
+                    _ => "connected",
+                };
+                rt.update(move |s, tx| {
+                    let mut doc = s.doc("onboarding").clone();
+                    doc["needs_onboarding"] = json!(status != "connected");
+                    doc["chatgpt"] =
+                        json!({"status": status, "url": "https://example.invalid/sign-in"});
+                    s.apply_onboarding(doc, tx);
+                });
+                Some(status)
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            timeline.push(json!({"frame": frame, "event": event}));
+        }
+        rt.frame(1. / f64::from(FPS));
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    fs::write(
+        path.join("capture.json"),
+        serde_json::to_vec_pretty(&json!({
+            "width": SIZE.0, "height": SIZE.1, "fps": FPS, "frames": FRAMES,
+            "timeline": timeline, "source": "Native Rune CPU runtime; isolated setup fixture"
+        }))?,
+    )?;
+    Ok(())
+}
+
+/// Actual Rune views and controls, with private-free settings and a local
+/// accepted-send fixture. The backend send itself is exercised in test_offline.
+pub fn capture_settings_send(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (960, 620);
+    const FRAMES: u32 = 350;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut s = State::default();
+            crate::settings::preview_integrations(&mut s);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    for frame in 0..FRAMES {
+        match frame {
+            48 => click(&mut rt, "select-COMPOSIO_API_KEY")?,
+            88 => click(&mut rt, "Cancel")?,
+            114 => click(&mut rt, "settings-subsection-back")?,
+            132 => click(&mut rt, "Appearance")?,
+            185 => {
+                rt.update(|s, tx| {
+                    s.docs.insert("routines", json!({"routines":[]}));
+                    crate::navigate_ui(s, tx, crate::state::Page::Routines);
+                });
+            }
+            215 => click(&mut rt, "New routine")?,
+            226 => click(&mut rt, "routine-advanced")?,
+            233 => click(&mut rt, "routine-advanced")?,
+            245 => rt.update(|s, tx| {
+                crate::navigate_ui(s, tx, crate::state::Page::Chat);
+                s.snapshot = Default::default();
+                s.draft = rune::TextEdit::new("Checking Bud");
+            }),
+            294 => rt.update(|s, tx| {
+                s.draft = rune::TextEdit::default();
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"user","text":"Checking Bud"}
+                ]))
+                .expect("valid fixture transcript");
+                s.show_accepted_send(tx);
+            }),
+            _ => (),
+        }
+        let rate = if (294..=325).contains(&frame) {
+            96.0
+        } else {
+            f64::from(FPS)
+        };
+        rt.frame(1.0 / rate);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+/// Record the real native carousel with offscreen Metal, no window or user interaction.
+pub fn capture_backdrops(path: &Path) -> Result<(), Box<dyn Error>> {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let size = if std::env::var_os("BUD_DEMO_WIDE").is_some() {
+        (1120, 780)
+    } else {
+        (720, 510)
+    };
+    let dark = std::env::var_os("BUD_DEMO_LIGHT").is_none();
+    let preset = std::env::var("BUD_DEMO_THEME").unwrap_or_else(|_| "studio".into());
+    assert!(matches!(preset.as_str(), "studio" | "paper" | "stone"));
+    let samples_only = std::env::var_os("BUD_DEMO_SAMPLES_ONLY").is_some();
+    let reduced = std::env::var_os("BUD_DEMO_REDUCED").is_some();
+    const FPS: u32 = 20;
+    const HOLD: u32 = 30;
+    const LAST: u32 = crate::backdrop::OPTIONS.len() as u32 + 1;
+    const COUNT: u32 = HOLD * (LAST + 2);
+    fs::create_dir_all(path)?;
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut rt = app()
+        .init(move || {
+            let mut s = State::default();
+            crate::settings::gate_preview(&mut s, "appearance", dark);
+            s.docs.entry("settings").or_insert_with(|| json!({}))["appearance"]["theme"] =
+                json!(preset);
+            s
+        })
+        .headless_runtime((size.0 as f32, size.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Gpu);
+    rt.set_system_reduced_motion(reduced);
+    rt.frame(0.);
+    let mut out = if samples_only {
+        None
+    } else {
+        Some(BufWriter::new(File::create(path.join("frames.rgba"))?))
+    };
+    let mut timeline = Vec::new();
+    for frame in 0..COUNT {
+        let action = if frame == HOLD {
+            Some("theme-next")
+        } else if frame == HOLD * 2 {
+            Some("theme-previous")
+        } else if (HOLD * 3..=HOLD * LAST).contains(&frame) && frame % HOLD == 0 {
+            Some("backdrop-next")
+        } else if frame == HOLD * (LAST + 1) {
+            Some("backdrop-previous")
+        } else {
+            None
+        };
+        if let Some(key) = action {
+            click(&mut rt, key)?;
+            timeline.push(json!({"frame":frame,"action":key}));
+        }
+        if frame % HOLD == 4 {
+            rt.pointer_move(380., 420.);
+        }
+        rt.frame(1.0 / f64::from(FPS));
+        if samples_only && frame % HOLD != 12 {
+            continue;
+        }
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let rgba = target.read(&gpu.device);
+        if let Some(out) = &mut out {
+            out.write_all(&rgba)?;
+        }
+        if frame % HOLD == 12 {
+            let selected = rt.state.doc("settings")["appearance"]["backdrop"]
+                .as_str()
+                .unwrap_or("plain");
+            let image = path.join(format!("sample-{frame:03}-{selected}.png"));
+            rune::render::write_png(&image, size.0, size.1, &rgba)?;
+        }
+    }
+    if let Some(out) = &mut out {
+        out.flush()?;
+    }
+    fs::write(
+        path.join("capture.json"),
+        serde_json::to_vec_pretty(
+            &json!({"width":size.0,"height":size.1,"fps":FPS,"frames":COUNT,"timeline":timeline,"renderer":"Native GPU offscreen"}),
+        )?,
+    )?;
+    Ok(())
+}
+
+/// Capture actual native shader study interactions. All state and voice samples are local fixtures.
+pub fn capture_stitch(path: &Path) -> Result<(), Box<dyn Error>> {
+    use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
+    let size = (960, 600);
+    let dark = std::env::var_os("BUD_DEMO_LIGHT").is_none();
+    let reduced = std::env::var_os("BUD_DEMO_REDUCED").is_some();
+    let still = std::env::var_os("BUD_DEMO_SAMPLES_ONLY").is_some();
+    fs::create_dir_all(path)?;
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, size.0, size.1);
+    let mut rt = app()
+        .init(move || {
+            let mut s = State::default();
+            if dark {
+                crate::gallery::preview_dark(&mut s)
+            } else {
+                crate::gallery::preview_light(&mut s)
+            }
+            s
+        })
+        .headless_runtime((size.0 as f32, size.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Gpu);
+    rt.set_system_reduced_motion(reduced);
+    rt.frame(0.);
+    let mut out = if still {
+        None
+    } else {
+        Some(BufWriter::new(File::create(path.join("frames.rgba"))?))
+    };
+    for frame in 0..240u32 {
+        if frame > 0 && frame % 60 == 0 {
+            click(&mut rt, "shader-next")?;
+        }
+        if frame % 60 == 6 {
+            rt.pointer_move(480., 450.);
+        }
+        if !still && frame / 60 >= 2 {
+            match frame % 60 {
+                20 => click(&mut rt, "shader-state-0")?,
+                40 => click(&mut rt, "shader-state-2")?,
+                _ => {}
+            }
+        }
+        rt.frame(1. / 20.);
+        if still && frame % 60 != 12 {
+            continue;
+        }
+        renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+        let rgba = target.read(&gpu.device);
+        if let Some(out) = &mut out {
+            out.write_all(&rgba)?;
+        }
+        if frame % 60 == 12 {
+            rune::render::write_png(
+                &path.join(format!(
+                    "{}-{}.png",
+                    frame / 60 + 1,
+                    crate::backdrop::STUDIES[(frame / 60) as usize]
+                        .0
+                        .replace(' ', "-")
+                )),
+                size.0,
+                size.1,
+                &rgba,
+            )?;
+        }
+    }
+    if let Some(out) = &mut out {
+        out.flush()?
+    }
+    Ok(())
+}
+
+/// Native interaction record for the Settings icon pass. Connection states are
+/// isolated local samples; no actual tool source or account is altered.
+pub fn capture_settings_icons(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (840, 620);
+    const FRAMES: u32 = 192;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut s = State::default();
+            crate::tool_connections::preview_source(&mut s, true, false, false);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    rt.frame(0.);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    let arrow = "source-details-fixture-source";
+    let trash = "remove-source-fixture-source";
+    for frame in 0..FRAMES {
+        match frame {
+            20 => click(&mut rt, arrow)?,
+            46 => {
+                let (x, y) = center(&rt, trash)?;
+                rt.pointer_move(x, y);
+            }
+            64 => click(&mut rt, trash)?,
+            90 => click(&mut rt, "cancel-remove-fixture-source")?,
+            110 => click(&mut rt, arrow)?,
+            122 => {
+                let (x, y) = center(&rt, "disconnect-gmail")?;
+                rt.pointer_move(x, y);
+            }
+            136 => click(&mut rt, "disconnect-gmail")?,
+            158 => click(&mut rt, "cancel-disconnect-gmail")?,
+            172 => {
+                rt.set_system_reduced_motion(true);
+                click(&mut rt, arrow)?;
+            }
+            _ => {}
+        }
+        rt.frame(1. / 24.);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+/// Local native fixture: click straight into the email body, review/reset edits,
+/// then demonstrate the chat arrow's server-accepted cue. No email is sent.
+pub fn capture_direct_edit(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (840, 620);
+    const FRAMES: u32 = 164;
+    fs::create_dir_all(path)?;
+    let mut rt = app()
+        .init(|| {
+            let mut s = State::default();
+            crate::chat::preview(&mut s);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    rt.frame(0.);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    for frame in 0..FRAMES {
+        match frame {
+            20 => click(&mut rt, "draft-preview-body")?,
+            27 => rt.key(KeyEvent {
+                key: Key::Text("Thanks!".into()),
+                mods: Mods::default(),
+            }),
+            61 => click(&mut rt, "email-reset-preview")?,
+            90 => rt.update(|s, _| {
+                *s = State::default();
+                chat::preview_empty(s);
+                s.draft = rune::TextEdit::new("Check the project notes.");
+            }),
+            117 => rt.update(|s, _| s.sending = true),
+            132 => rt.update(|s, tx| {
+                s.sending = false;
+                s.draft = rune::TextEdit::default();
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"user","text":"Check the project notes."}
+                ]))
+                .expect("valid demo transcript");
+                s.show_accepted_send(tx);
+            }),
+            _ => {}
+        }
+        rt.frame(1. / 24.);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+pub fn capture_nitpick_pass(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (960, 620);
+    const FRAMES: u32 = 246;
+    fs::create_dir_all(path)?;
+    let settings_path = path.join("fixture-ui-state.json");
+    fs::create_dir(&settings_path)?;
+    let state_path = settings_path.clone();
+    let mut rt = app()
+        .init(move || {
+            let mut s = State::default();
+            crate::settings::gate_preview(&mut s, "appearance", false);
+            s.load_ui_state(state_path);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    rt.frame(0.);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    for frame in 0..FRAMES {
+        match frame {
+            16 => click(&mut rt, "theme-next")?,
+            40 => {
+                if !rt.state.settings_errors.contains_key("appearance-theme") {
+                    return Err("Expected a real local persistence failure".into());
+                }
+                fs::remove_dir(&settings_path)?;
+                click(&mut rt, "theme-next")?;
+            }
+            70 => {
+                if rt.state.doc("settings")["appearance"]["theme"] != "stone" {
+                    return Err("Expected successful retry".into());
+                }
+                rt.set_system_reduced_motion(true);
+                click(&mut rt, "theme-next")?;
+            }
+            90 => {
+                rt.set_system_reduced_motion(false);
+                rt.update(|s, _| {
+                    *s = State::default();
+                    crate::tool_connections::preview_source(s, true, false, false);
+                    s.settings_errors.insert(
+                        "disconnect-connection-gmail".into(),
+                        "Couldn’t disconnect. Try again.".into(),
+                    );
+                });
+            }
+            108 => click(&mut rt, "disconnect-gmail")?,
+            132 => click(&mut rt, "cancel-disconnect-gmail")?,
+            146 => rt.update(|s, _| {
+                *s = State::default();
+                chat::preview_table(s);
+            }),
+            182 => rt.update(|s, _| {
+                *s = State::default();
+                chat::preview_code(s);
+                s.snapshot.pending_approvals.clear();
+                s.activities.clear();
+            }),
+            198 => click(&mut rt, "copy")?,
+            207 => {
+                if rt.state.copied_blocks.is_empty() {
+                    return Err("Expected an acknowledged clipboard write".into());
+                }
+            }
+            238 if !rt.state.copied_blocks.is_empty() => {
+                return Err("Expected expired copy feedback".into());
+            }
+            _ => {}
+        }
+        rt.frame(1. / 24.);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    fs::remove_file(settings_path)?;
+    Ok(())
+}
+
+pub fn capture_catalog_adoption(path: &Path) -> Result<(), Box<dyn Error>> {
+    const SIZE: (u32, u32) = (960, 620);
+    const FRAMES: u32 = 256;
+    fs::create_dir_all(path)?;
+    let attachment = path.join("Northwind quarterly handoff and engineering readiness.txt");
+    fs::write(&attachment, "Local preview fixture, no external action.")?;
+    let mut rt = app()
+        .init(|| {
+            let mut s = State::default();
+            chat::preview_empty(&mut s);
+            s
+        })
+        .headless_runtime((SIZE.0 as f32, SIZE.1 as f32), Env::default());
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.set_renderer_kind(RendererKind::Cpu);
+    cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    rt.frame(0.);
+    let mut output = BufWriter::new(File::create(path.join("frames.rgba"))?);
+    for frame in 0..FRAMES {
+        match frame {
+            15 => {
+                let missing = attachment.with_extension("missing");
+                rt.update(move |s, tx| s.drop_attachments(&[missing], tx));
+            }
+            42 => {
+                let file = attachment.clone();
+                rt.update(move |s, tx| s.drop_attachments(&[file], tx));
+            }
+            48 => {
+                if rt.state.attachments.len() != 1 {
+                    return Err("Attachment staging did not succeed".into());
+                }
+            }
+            77 => {
+                rt.set_system_reduced_motion(true);
+                let file = attachment.clone();
+                rt.update(move |s, tx| {
+                    if let Some(id) = s.attachments.first().map(|a| a.id.clone()) {
+                        s.remove_attachment(&id);
+                    }
+                    s.drop_attachments(&[file], tx);
+                });
+            }
+            100 => {
+                rt.set_system_reduced_motion(false);
+                rt.update(|s, _| {
+                    *s = State::default();
+                    chat::preview_code(s);
+                    s.snapshot.pending_approvals.clear();
+                    s.activities.clear();
+                });
+            }
+            119 => click(&mut rt, "copy")?,
+            127 => {
+                if rt.state.copied_blocks.is_empty() {
+                    return Err("No clipboard confirmation".into());
+                }
+            }
+            160 => rt.update(|s, _| {
+                *s = State::default();
+                chat::preview_empty(s);
+                s.preview_review_execution("receipt-sample", "send_email", crate::state::ReviewStep::Returned);
+            }),
+            177 => rt.update(|s, tx| {
+                let snapshot = serde_json::from_value(json!({
+                    "last_seq":1,"run_active":false,"queue_paused":false,
+                    "pending_approvals":[],"queued_messages":[],
+                    "transcript":[
+                        {"role":"assistant","text":"The project handoff is ready.",
+                         "approval_receipts":[{"approval_id":"receipt-sample","label":"Sent the sample handoff email","decision":"approved","status":"confirmed"}]}
+                    ]
+                })).expect("valid sample snapshot");
+                s.apply_live_event(crate::api::Event {
+                    kind:"run.completed".into(), data:Value::Null, seq:1, live:true,
+                }, Some(snapshot), tx);
+            }),
+            183 => {
+                if !rt.state.snapshot.transcript.iter().any(|turn| !turn.approval_receipts.is_empty()) {
+                    return Err("Missing confirmed sample receipt".into());
+                }
+            }
+            215 => rt.update(|s, _| {
+                *s = State::default();
+                crate::routines::preview(s);
+            }),
+            _ => {}
+        }
+        rt.frame(1. / 24.);
+        output.write_all(&paint_cpu_frame(&mut rt, SIZE)?)?;
+    }
+    output.flush()?;
+    fs::remove_file(attachment)?;
+    Ok(())
+}

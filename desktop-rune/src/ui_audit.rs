@@ -30,16 +30,48 @@ pub fn apply(s: &mut State, profile: &str) -> Result<(), &'static str> {
                     }
                 }
             }
+            if let Some(routines) = s
+                .docs
+                .get_mut("routines")
+                .and_then(|doc| doc["routines"].as_array_mut())
+            {
+                for (index, routine) in routines.iter_mut().enumerate() {
+                    routine["title"] = json!(format!("{index}: {TITLE}"));
+                    routine["prompt"] = json!(format!(
+                        "Read the previous three reports, compare the deadlines, and write a short handoff for {EMAIL}.\n{TITLE}"
+                    ));
+                }
+            }
+            if s.form_open {
+                for (key, value) in [
+                    ("routine-title", TITLE),
+                    (
+                        "routine-prompt",
+                        "Review the week's incoming reports. Note changed deadlines, recurring blockers, and owners for each open follow-up.",
+                    ),
+                    ("routine-repeat", "Weekly"),
+                ] {
+                    s.fields.insert(key.to_owned(), TextEdit::new(value));
+                }
+                s.flags.insert("routine-advanced".to_owned());
+            }
             if let Some(tabs) = s
                 .docs
                 .get_mut("browser/view")
                 .and_then(|doc| doc["tabs"].as_array_mut())
             {
-                for tab in tabs {
+                for tab in tabs.iter_mut() {
                     tab["title"] = json!(TITLE);
                     tab["host"] = json!(
                         "international-research-operations.northwind-industries-holdings.example.com"
                     );
+                }
+                for index in 2..=8 {
+                    tabs.push(json!({
+                        "id": format!("audit-{index}"),
+                        "title": format!("Research tab {index}: {TITLE}"),
+                        "host": format!("research-{index}.example.com")
+                    }));
                 }
             }
         }

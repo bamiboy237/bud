@@ -208,3 +208,121 @@ fn settings_and_routine_navigation_restore_focus_without_animating_backend_opera
         assert!(!rt.state.busy);
     }
 }
+
+fn motion_gallery_runtime() -> Runtime<State> {
+    let mut state = State::default();
+    crate::icon_gallery::preview(&mut state);
+    let mut rt = app()
+        .init(move || state)
+        .headless_runtime((960., 600.), Env::default());
+    rt.set_renderer_kind(rune::RendererKind::Cpu);
+    rune::render::cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+    rt.frame(0.0);
+    rt
+}
+
+fn icon_pixels(rt: &mut Runtime<State>) -> Vec<u8> {
+    let ([x, y, w, h], _) = rt.presented("gallery-icon-preview").unwrap();
+    let pixels = crate::paint_cpu_frame(rt, (960, 600)).unwrap();
+    (y as usize..(y + h) as usize)
+        .flat_map(|row| {
+            let start = (row * 960 + x as usize) * 4;
+            let end = start + w as usize * 4;
+            pixels[start..end].iter().copied()
+        })
+        .collect()
+}
+
+fn changed_pixels(before: &[u8], after: &[u8]) -> usize {
+    before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+#[test]
+fn audit_icon_speed_changes_do_not_restart_midflight() {
+    for frames in [55, 103] {
+        // approximately 38% and 72% at 1×
+        let mut rt = motion_gallery_runtime();
+        let initial = icon_pixels(&mut rt);
+        press(&mut rt, "gallery-icon-replay");
+        frame_many(&mut rt, frames);
+        let airborne = icon_pixels(&mut rt);
+        assert!(
+            changed_pixels(&initial, &airborne) > 120,
+            "exercise a visibly different pose"
+        );
+        press(&mut rt, "gallery-icon-speed");
+        let slowed = icon_pixels(&mut rt);
+        assert!(
+            changed_pixels(&initial, &slowed) > 120,
+            "speed control jumped from {} changed pixels back to {}",
+            changed_pixels(&initial, &airborne),
+            changed_pixels(&initial, &slowed),
+        );
+    }
+}
+
+#[test]
+fn audit_gallery_reopen_does_not_replay_a_completed_animation() {
+    let mut rt = motion_gallery_runtime();
+    let initial = icon_pixels(&mut rt);
+    press(&mut rt, "gallery-icon-replay");
+    for _ in 0..180 {
+        rt.frame(FRAME);
+    }
+    press(&mut rt, "gallery-toggle-icons");
+    assert!(rt.find("gallery-icon-preview").is_none());
+    press(&mut rt, "gallery-toggle-icons");
+    frame_many(&mut rt, 58);
+    let reopened = icon_pixels(&mut rt);
+    assert!(
+        changed_pixels(&initial, &reopened) < 20,
+        "reopening gallery replayed the old preview: {} changed pixels",
+        changed_pixels(&initial, &reopened)
+    );
+}
+
+#[test]
+fn audit_reduced_motion_does_not_replay_interrupted_gallery_clip() {
+    let mut rt = motion_gallery_runtime();
+    let initial = icon_pixels(&mut rt);
+    press(&mut rt, "gallery-icon-replay");
+    frame_many(&mut rt, 48);
+    rt.set_system_reduced_motion(true);
+    rt.frame(FRAME);
+    assert!(changed_pixels(&initial, &icon_pixels(&mut rt)) < 20);
+    rt.set_system_reduced_motion(false);
+    frame_many(&mut rt, 58);
+    let reopened = icon_pixels(&mut rt);
+    assert!(
+        changed_pixels(&initial, &reopened) < 20,
+        "turning off Reduce Motion replayed the old preview: {} changed pixels",
+        changed_pixels(&initial, &reopened)
+    );
+}
+
+#[test]
+fn audit_send_motion_does_not_remount_after_editing_followup() {
+    let mut rt = chat_runtime("working", false);
+    rt.update(|s, tx| {
+        s.sending = false;
+        s.draft = TextEdit::default();
+        s.show_accepted_send(tx);
+    });
+    rt.frame(FRAME);
+    assert!(rt.find("composer-send-flight").is_some());
+    rt.update(|s, _| s.draft = TextEdit::new("x"));
+    rt.frame(FRAME);
+    assert!(rt.find("composer-send-flight").is_none());
+    rt.update(|s, _| s.draft = TextEdit::default());
+    rt.frame(FRAME);
+    assert!(
+        rt.find("composer-send-flight").is_none(),
+        "clearing a new draft unexpectedly restarts last send"
+    );
+}

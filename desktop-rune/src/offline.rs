@@ -68,11 +68,15 @@ fn offline_flow() {
     wait(&mut rt, "queue removed", |s| {
         !s.busy && s.snapshot.queued_messages.is_empty()
     });
-    rt.click("Resume");
+    rt.click("queue-playback");
     wait(&mut rt, "queue resumed", |s| {
         !s.busy && !s.snapshot.queue_paused
     });
+    let prior_flight = rt.state.send_motion_token;
     send(&mut rt, "Hello");
+    wait(&mut rt, "server accepted the chat send", |s| {
+        s.send_motion_token != prior_flight
+    });
     wait(&mut rt, "streamed reply", |s| {
         s.snapshot
             .transcript

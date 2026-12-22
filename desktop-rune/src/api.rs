@@ -130,6 +130,12 @@ impl Api {
             request = request.json(&body);
         }
         let response = request.send().await;
+        if path == "tool-sources"
+            && let Ok(ref response) = response
+            && response.status().is_client_error()
+        {
+            return Err("Couldn’t verify this tool source. Check its URL and access token.".into());
+        }
         let key_edit = path == "onboarding/keys";
         let app_link = path.starts_with("connections/") && path.ends_with("/connect");
         if key_edit || app_link {
@@ -239,9 +245,13 @@ async fn checked(response: reqwest::Result<Response>) -> Result<Response> {
 }
 
 async fn local_server() -> Result<(String, String, Child)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("desktop-rune lives inside Bud");
+    let root = env::var_os("BUD_SOURCE_ROOT")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("src/bud/core/server.py").is_file())
+        .unwrap_or_else(|| checkout.to_path_buf());
     let project_python = root.join(".venv/bin/python");
     let python = env::var_os("BUD_PYTHON")
         .or_else(|| {

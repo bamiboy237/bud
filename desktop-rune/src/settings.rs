@@ -1,13 +1,12 @@
 use reqwest::Method;
-use rune::{Color, El, Tx, col, row};
+use rune::{Color, El, TextStyle, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
-    review_motion,
     state::{Page, State, Tab, items, string},
     theme::{
-        BODY, CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action,
-        button, dot, ghost_icon, input, label, paragraph, toggle, workspace_frame,
+        CHECK, ICON_BACK, ICON_REFRESH, LABEL, META, ROW_TITLE, Theme, WORKSPACE_TOP, action,
+        button, dot, label, paragraph, toggle, workspace_frame,
     },
 };
 
@@ -17,6 +16,155 @@ const TABS: [(Tab, &str); 4] = [
     (Tab::Permissions, "Permissions"),
     (Tab::Memory, "Memory"),
 ];
+
+pub const PANE_WIDTH: f32 = 592.0;
+pub const HEADER: TextStyle = TextStyle::new(18.0, 600.0).lh(24.0);
+pub const ROW: TextStyle = TextStyle::new(14.0, 500.0).lh(20.0);
+pub const DETAIL: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
+
+pub fn icon_control(
+    s: &State,
+    t: Theme,
+    key: impl Into<String>,
+    title: impl Into<String>,
+    clip: &str,
+    path: &str,
+) -> El {
+    let key = key.into();
+    let glyph = if let Some(icon) = crate::icon_motion::lookup(clip) {
+        if !t.reduced_motion && motion_active(s, &key, clip) {
+            icon.play(
+                16.0,
+                t.secondary,
+                rune::AnimPlayback::play()
+                    .once()
+                    .speed(icon.period_ms as f32 / duration(clip) as f32)
+                    .restart(s.settings_motion[&key].token),
+            )
+            .key("settings-motion")
+        } else {
+            icon.still(16.0, t.secondary).key("settings-still")
+        }
+    } else {
+        crate::theme::icon_sized(path, 16.0, 1.5, t.secondary)
+    };
+    let title = title.into();
+    action(&title, t)
+        .key(key)
+        .label(title.clone())
+        .help(title)
+        .size(32.0, 32.0)
+        .center()
+        .radius(6.0)
+        .focus_ring(1.5, 0.0, t.interaction.focus_ring)
+        .press_on_return()
+        .child(glyph)
+}
+
+fn duration(clip: &str) -> u64 {
+    match clip {
+        "refresh-cw" | "rotate-ccw" => 220,
+        "check" => 200,
+        "x" => 150,
+        "chevron-right" | "chevron-left" | "chevron-down" | "pencil" => 160,
+        _ => 180,
+    }
+}
+
+pub(crate) fn motion_active(s: &State, key: &str, clip: &str) -> bool {
+    if clip == "refresh-cw" {
+        let scope = key.strip_prefix("refresh-").map(str::to_owned).or_else(|| {
+            key.strip_prefix("connect-")
+                .map(|id| format!("connection-{id}"))
+        });
+        if scope.is_some_and(|scope| !s.settings_pending.contains(&scope)) {
+            return false;
+        }
+    }
+    s.settings_motion
+        .get(key)
+        .is_some_and(|cue| cue.clip == clip)
+}
+
+pub fn cue(s: &mut State, tx: &mut Tx, key: impl Into<String>, clip: &'static str) {
+    let ms = duration(clip);
+    s.settings_motion_token = s.settings_motion_token.wrapping_add(1);
+    s.settings_motion.insert(
+        key.into(),
+        crate::state::SettingsMotion {
+            clip,
+            until: tx.clock() + ms as f64 / 1000.0,
+            token: s.settings_motion_token,
+        },
+    );
+    tx.wake_after(std::time::Duration::from_millis(ms));
+}
+
+pub fn hover_icon(el: El, key: &str, clip: &'static str) -> El {
+    let key = key.to_owned();
+    el.on_hover_change(move |s: &mut State, hovered, tx| {
+        if hovered {
+            if s.settings_hovered.insert(key.clone()) {
+                cue(s, tx, key.clone(), clip);
+            }
+        } else {
+            s.settings_hovered.remove(&key);
+            s.settings_motion.remove(&key);
+        }
+    })
+}
+
+pub fn group(rows: impl IntoIterator<Item = El>, t: Theme) -> El {
+    let mut container = col()
+        .w_full()
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(t.card)
+        .border(0.5, t.ink.alpha(if t.dark { 0.08 } else { 0.14 }));
+    for (i, item) in rows.into_iter().enumerate() {
+        if i != 0 {
+            container = container.child(
+                row()
+                    .key(format!("settings-divider-{i}"))
+                    .w_full()
+                    .px(16.0)
+                    .child(rune::el().grow(1.0).h(0.5).fill(t.ink.alpha(0.08))),
+            );
+        }
+        container = container.child(item);
+    }
+    container
+}
+
+pub fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(label(title, DETAIL, t.secondary).px(16.0))
+        .child(group(rows, t))
+}
+
+pub fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
+    let left = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(label(title, ROW, t.row_ink).w_full().wrap_anywhere())
+        .children(
+            (!detail.is_empty())
+                .then(|| label(detail, DETAIL, t.secondary).w_full().wrap_anywhere()),
+        );
+    row()
+        .key(title.to_owned())
+        .w_full()
+        .gap(8.0)
+        .px(16.0)
+        .py(6.0)
+        .min_h(if detail.is_empty() { 44.0 } else { 56.0 })
+        .items_center()
+        .child(left)
+        .child(control.shrink_by(0.0))
+}
 
 pub fn view(s: &State, t: Theme) -> El {
     let selected = match s.tab {
@@ -33,7 +181,7 @@ pub fn view(s: &State, t: Theme) -> El {
         .scroll_x()
         .shrink()
         .min_w(0.0)
-        .max_w(430.0)
+        .max_w(PANE_WIDTH)
         .children(TABS.map(|(tab, name)| {
             let active = tab == selected;
             action(name, t)
@@ -43,8 +191,9 @@ pub fn view(s: &State, t: Theme) -> El {
                 .press_on_return()
                 .center()
                 .shrink_by(0.0)
-                .h(28.0)
-                .px(10.0)
+                .h(32.0)
+                .radius(6.0)
+                .px(12.0)
                 .fill(if active { t.hover } else { Color::TRANSPARENT })
                 .hover_fill(t.hover)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -60,25 +209,39 @@ pub fn view(s: &State, t: Theme) -> El {
         Tab::Appearance => appearance(s, t).key("appearance-tab"),
         Tab::Permissions => permissions(s, t).key("permissions-tab"),
         Tab::Integrations => {
-            subsection("Connected apps", integrations(s, t), t).key("integrations-tab")
+            subsection(s, "Connected apps", integrations(s, t), t).key("integrations-tab")
         }
         Tab::Memory => memory(s, t).key("memory-tab"),
-        Tab::Computers => subsection("Computers", computers(s, t), t).key("computers-tab"),
+        Tab::Computers => subsection(s, "Computers", computers(s, t), t).key("computers-tab"),
     };
-    workspace_frame().min_h(0.0).grow(1.0).child(
+    workspace_frame().min_h(0.0).grow(1.0).items_center().child(
         col()
             .key("settings-grid")
             .w_full()
-            .max_w(592.0)
+            .max_w(PANE_WIDTH)
             .min_h(0.0)
             .grow(1.0)
             .pt(WORKSPACE_TOP)
-            .child(col().w_full().shrink_by(0.0).items_start().child(tabs))
+            .child(if matches!(s.tab, Tab::Integrations | Tab::Computers) {
+                rune::el().key("detail-nav-spacer")
+            } else {
+                col()
+                    .key("settings-root-header")
+                    .w_full()
+                    .shrink_by(0.0)
+                    .gap(16.0)
+                    .child(label("Settings", HEADER, t.ink))
+                    .child(tabs)
+            })
             .child(crate::scroll(
                 col()
                     .w_full()
-                    .pt(16.0)
-                    .child(review_motion::reveal_without_exit(pane, t)),
+                    .pt(if matches!(s.tab, Tab::Integrations | Tab::Computers) {
+                        0.0
+                    } else {
+                        24.0
+                    })
+                    .child(pane),
             )),
     )
 }
@@ -93,84 +256,92 @@ fn resource_name(resource: &str) -> &str {
     }
 }
 
-fn refresh(resource: &'static str, t: Theme) -> El {
-    ghost_icon(
-        format!("refresh-{resource}"),
-        format!("Refresh {}", resource_name(resource)),
-        ICON_REFRESH,
+pub(crate) fn refresh(s: &State, resource: &'static str, t: Theme) -> El {
+    let key = format!("refresh-{resource}");
+    icon_control(
+        s,
         t,
+        key.clone(),
+        format!("Refresh {}", resource_name(resource)),
+        "refresh-cw",
+        ICON_REFRESH,
     )
-    .press_on_return()
-    .on_press(move |s: &mut State| {
-        s.error = None;
+    .disabled(s.settings_pending.contains(resource))
+    .on_press(move |s: &mut State, tx: &mut Tx| {
+        if s.settings_pending.contains(resource) {
+            return;
+        }
+        s.settings_errors.remove(resource);
+        s.settings_pending.insert(resource.into());
+        cue(s, tx, key.clone(), "refresh-cw");
         s.load(resource);
     })
 }
 
 pub fn loading(s: &State, resource: &'static str, t: Theme) -> El {
-    let title = if s.error.is_some() {
+    let error = s.settings_errors.get(resource);
+    let title = if error.is_some() {
         "Unavailable"
     } else {
         "Loading…"
     };
-    row()
+    pair(
+        title,
+        error.map_or("", String::as_str),
+        refresh(s, resource, t),
+        t,
+    )
+}
+
+pub(crate) fn navigation_row(s: &State, key: &str, title: &str, t: Theme) -> El {
+    let icon = crate::icon_motion::lookup("chevron-right").expect("catalog chevron-right");
+    let glyph = if !t.reduced_motion && motion_active(s, key, "chevron-right") {
+        icon.play(
+            16.0,
+            t.secondary,
+            rune::AnimPlayback::play()
+                .once()
+                .speed(icon.period_ms as f32 / 160.0)
+                .restart(s.settings_motion[key].token),
+        )
+        .key("settings-motion")
+    } else {
+        icon.still(16.0, t.secondary).key("settings-still")
+    };
+    let entry = action(title, t)
+        .key(key.to_owned())
+        .press_on_return()
         .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(label(title, BODY, t.secondary))
-        .child(refresh(resource, t))
+        .min_h(44.0)
+        .px(16.0)
+        .radius(0.0)
+        .focus_ring(1.5, 0.0, t.interaction.focus_ring)
+        .child(label(title, ROW, t.row_ink).grow(1.0).min_w(0.0).wrap())
+        .child(rune::el().size(32.0, 32.0).center().child(glyph));
+    hover_icon(entry, key, "chevron-right")
 }
 
-fn pair(title: &str, detail: &str, control: El, t: Theme) -> El {
-    let mut left = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(label(title, LABEL, t.row_ink).w_full().wrap_anywhere());
-    if !detail.is_empty() {
-        left = left.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
-    }
-    row()
-        .key(title.to_owned())
-        .w_full()
-        .gap(8.0)
-        .min_h(32.0)
-        .items_center()
-        .child(left)
-        .child(control.shrink_by(0.0))
-}
-
-fn group(rows: impl IntoIterator<Item = El>) -> El {
-    col().w_full().gap(4.0).children(rows)
-}
-
-fn heading(title: &str, t: Theme) -> El {
-    label(title, LABEL, t.ink)
-}
-
-fn section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
+fn subsection(s: &State, title: &str, body: El, t: Theme) -> El {
     col()
         .w_full()
-        .gap(4.0)
-        .child(label(title, META, t.secondary))
-        .child(group(rows))
-}
-
-fn subsection(title: &str, body: El, t: Theme) -> El {
-    col()
-        .w_full()
-        .gap(8.0)
+        .gap(24.0)
         .child(
             row()
                 .w_full()
                 .items_center()
-                .gap(4.0)
+                .gap(8.0)
                 .child(
-                    ghost_icon(
+                    hover_icon(
+                        icon_control(
+                            s,
+                            t,
+                            "settings-subsection-back",
+                            "Back to Permissions",
+                            "chevron-left",
+                            ICON_BACK,
+                        ),
                         "settings-subsection-back",
-                        "Back to Permissions",
-                        ICON_BACK,
-                        t,
+                        "chevron-left",
                     )
                     .press_on_return()
                     .on_press(|s: &mut State, tx: &mut Tx| {
@@ -180,48 +351,123 @@ fn subsection(title: &str, body: El, t: Theme) -> El {
                             _ => return,
                         };
                         s.select_tab(destination);
-                        tx.focus(focus, true);
+                        tx.focus(focus, tx.focus_visible());
                         tx.animated();
                     }),
                 )
-                .child(heading(title, t).wrap_anywhere()),
+                .child(label(title, HEADER, t.ink).wrap_anywhere()),
         )
         .child(body)
 }
 
-pub fn patch(s: &mut State, patch: Value) {
-    s.patch_preferences(patch);
+fn patch_appearance(s: &mut State, key: &str, value: &str) -> bool {
+    let error_key = format!("appearance-{key}");
+    if s.patch_preferences(json!({"appearance":{(key):value}})) {
+        s.settings_errors.remove(&error_key);
+        true
+    } else {
+        s.settings_errors
+            .insert(error_key, "Couldn’t save this setting. Try again.".into());
+        false
+    }
+}
+
+fn appearance_row(s: &State, title: &str, key: &str, control: El, t: Theme) -> El {
+    col()
+        .key(format!("appearance-row-{key}"))
+        .w_full()
+        .child(pair(title, "", control, t))
+        .children(
+            s.settings_errors
+                .get(&format!("appearance-{key}"))
+                .map(|error| {
+                    label(error, DETAIL, t.error)
+                        .key("appearance-error")
+                        .w_full()
+                        .px(16.0)
+                        .pb(12.0)
+                        .wrap_anywhere()
+                }),
+        )
 }
 
 fn general(s: &State, t: Theme) -> El {
     let doc = s.doc("settings");
     let name = string(doc, "owner_name");
-    let name_hint = if name.is_empty() { "Your name" } else { name };
-    let save_name = |s: &mut State| {
-        let name = s.field("owner-name").to_owned();
-        if name.is_empty() || name == string(s.doc("settings"), "owner_name") {
+    let question = "What should Bud call you?";
+    let initial = rune::TextEdit::new(name);
+    let edited = s.fields.get("owner-name").unwrap_or(&initial);
+    let seed = name.to_owned();
+    let save_name = |s: &mut State, tx: &mut Tx| {
+        let Some(edit) = s.fields.get("owner-name") else {
+            return;
+        };
+        let name = edit.text.trim().to_owned();
+        if name == string(s.doc("settings"), "owner_name") {
             return;
         }
-        patch(s, json!({"owner_name": name}));
-        s.clear_fields(&["owner-name"]);
+        let previous = s.doc("settings").clone();
+        s.docs.entry("settings").or_insert_with(|| json!({}))["owner_name"] = json!(name);
+        if s.try_save_ui_state() {
+            s.clear_fields(&["owner-name"]);
+            s.settings_errors.remove("owner-name");
+            cue(s, tx, "save-owner", "check");
+            tx.focus("owner-name", tx.focus_visible());
+        } else {
+            s.docs.insert("settings", previous);
+            s.settings_errors.insert(
+                "owner-name".into(),
+                "Couldn’t save your name. Try again.".into(),
+            );
+        }
     };
     let name_control = row()
+        .key("name-group")
+        .w_full()
+        .px(16.0)
+        .py(6.0)
         .gap(4.0)
         .items_center()
         .child(
-            input(s, "owner-name", name_hint, t)
-                .label("Owner name")
-                .w(144.0)
-                .h(28.0)
+            rune::text_input(edited, ROW)
+                .key("owner-name")
+                .label(question)
+                .help(question)
+                .placeholder(question, t.muted)
+                .color(t.ink)
+                .caret(t.ink, t.accent.alpha(0.24))
+                .grow(1.0)
+                .min_w(0.0)
+                .px(0.0)
+                .focus_ring(1.0, 0.0, t.interaction.focus_ring)
+                .on_edit(move |s: &mut State| {
+                    s.fields
+                        .entry("owner-name".into())
+                        .or_insert_with(|| rune::TextEdit::new(&seed))
+                })
+                .h(32.0)
+                .radius(6.0)
                 .fill(t.card)
                 .single_line()
-                .on_submit(move |s: &mut State, _| save_name(s)),
+                .on_submit(save_name),
         )
-        .child(
-            ghost_icon("save-owner", "Save owner name", CHECK, t)
-                .disabled(s.field("owner-name").is_empty() || s.field("owner-name") == name)
-                .on_press(save_name),
-        );
+        .child({
+            let dirty = s
+                .fields
+                .get("owner-name")
+                .is_some_and(|edit| edit.text.trim() != name);
+            if dirty || motion_active(s, "save-owner", "check") {
+                icon_control(s, t, "save-owner", "Save owner name", "check", CHECK)
+                    .disabled(!dirty)
+                    .on_press(save_name)
+            } else {
+                rune::el()
+                    .size(32.0, 32.0)
+                    .shrink_by(0.0)
+                    .a11y_hidden()
+                    .key("save-owner-slot")
+            }
+        });
     let mode = string(s.doc("runtime"), "approval_mode");
     let approval = if matches!(mode, "strict" | "auto") {
         let strict = mode == "strict";
@@ -241,32 +487,34 @@ fn general(s: &State, t: Theme) -> El {
     };
     col()
         .w_full()
-        .gap(16.0)
-        .child(section(
-            "Identity",
-            [pair("Owner name", "", name_control, t)],
+        .gap(24.0)
+        .child(group(
+            [col().w_full().child(name_control).children(
+                s.settings_errors
+                    .get("owner-name")
+                    .map(|error| label(error, DETAIL, t.error).px(16.0).pb(12.0)),
+            )],
             t,
         ))
         .child(section(
             "Approvals & models",
             [
-                pair("Strict approvals", "", approval, t),
-                pair(
-                    "Model access",
-                    "",
-                    ghost_icon(
-                        "manage-accounts",
-                        "Manage accounts and API keys",
-                        crate::theme::ICON_FORWARD,
-                        t,
-                    )
-                    .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
+                col()
+                    .w_full()
+                    .child(pair("Strict approvals", "", approval, t))
+                    .children(s.settings_errors.get("approval-mode").map(|error| {
+                        label(error, DETAIL, t.error)
+                            .w_full()
+                            .px(16.0)
+                            .pb(12.0)
+                            .wrap_anywhere()
+                    })),
+                navigation_row(s, "manage-accounts", "Accounts and API keys", t).on_press(
+                    |s: &mut State, tx: &mut Tx| {
                         s.onboarding_open = true;
                         s.load("onboarding");
-                        tx.focus("account-access-done", true);
-                    }),
-                    t,
+                        tx.focus("account-access-done", tx.focus_visible());
+                    },
                 ),
             ],
             t,
@@ -275,40 +523,22 @@ fn general(s: &State, t: Theme) -> El {
 
 fn permissions(s: &State, t: Theme) -> El {
     let doc = s.doc("grants");
-    let pane = col().w_full().gap(16.0).child(section(
+    let pane = col().w_full().gap(24.0).child(section(
         "Connections",
         [
-            pair(
-                "Connected apps",
-                "",
-                ghost_icon(
-                    "permissions-integrations",
-                    "Manage connected apps",
-                    crate::theme::ICON_FORWARD,
-                    t,
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
+            navigation_row(s, "permissions-integrations", "Connected apps", t).on_press(
+                |s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Integrations);
-                    tx.focus("settings-subsection-back", true);
+                    tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
-                }),
-                t,
+                },
             ),
-            pair(
-                "Computers",
-                "",
-                ghost_icon(
-                    "permissions-computers",
-                    "View paired computers",
-                    crate::theme::ICON_FORWARD,
-                    t,
-                )
-                .on_press(|s: &mut State, tx: &mut Tx| {
+            navigation_row(s, "permissions-computers", "Computers", t).on_press(
+                |s: &mut State, tx: &mut Tx| {
                     s.select_tab(Tab::Computers);
-                    tx.focus("settings-subsection-back", true);
+                    tx.focus("settings-subsection-back", tx.focus_visible());
                     tx.animated();
-                }),
-                t,
+                },
             ),
         ],
         t,
@@ -324,9 +554,12 @@ fn permissions(s: &State, t: Theme) -> El {
     if tools.is_empty() {
         return pane.child(section(
             "Allowed without asking",
-            [label("No standing permissions.", BODY, t.secondary)
-                .px(2.0)
-                .py(4.0)],
+            [row()
+                .w_full()
+                .min_h(44.0)
+                .px(16.0)
+                .items_center()
+                .child(label("No standing permissions.", DETAIL, t.secondary))],
             t,
         ));
     }
@@ -355,31 +588,50 @@ fn appearance(s: &State, t: Theme) -> El {
     let current = &s.doc("settings")["appearance"];
     let preset = current["theme"].as_str().unwrap_or("studio");
     let mode = current["mode"].as_str().unwrap_or("light");
-    section(
-        "Theme",
+    group(
         [
-            pair(
+            appearance_row(
+                s,
                 "Color mode",
-                "",
+                "mode",
                 preference_options(
                     "Color mode",
                     "mode",
                     mode,
                     [("System", "system"), ("Light", "light"), ("Dark", "dark")],
                     t,
-                ),
+                )
+                .key("appearance-mode"),
                 t,
             ),
-            pair(
+            appearance_row(
+                s,
                 "Theme",
-                "",
-                preference_options(
+                "theme",
+                appearance_picker(
+                    s,
                     "Theme",
                     "theme",
                     preset,
-                    [("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
+                    &[("Studio", "studio"), ("Stone", "stone"), ("Paper", "paper")],
                     t,
-                ),
+                )
+                .key("appearance-theme"),
+                t,
+            ),
+            appearance_row(
+                s,
+                "Backdrop",
+                "backdrop",
+                appearance_picker(
+                    s,
+                    "Backdrop",
+                    "backdrop",
+                    current["backdrop"].as_str().unwrap_or("plain"),
+                    &crate::backdrop::OPTIONS,
+                    t,
+                )
+                .key("appearance-backdrop"),
                 t,
             ),
         ],
@@ -408,84 +660,411 @@ fn preference_options(
                 .focus_selected(active)
                 .press_on_return()
                 .center()
-                .h(28.0)
-                .px(8.0)
+                .h(32.0)
+                .radius(6.0)
+                .px(10.0)
                 .fill(if active { t.hover } else { Color::TRANSPARENT })
-                .child(label(name, META, if active { t.ink } else { t.secondary }))
-                .on_press(move |s: &mut State| patch(s, json!({"appearance": {(key): value}})))
+                .help(name)
+                .child(
+                    crate::icon_motion::lookup(match value {
+                        "system" => "monitor",
+                        "light" => "sun",
+                        _ => "moon",
+                    })
+                    .expect("mode icon")
+                    .still(16.0, if active { t.ink } else { t.secondary }),
+                )
+                .on_press(move |s: &mut State| {
+                    patch_appearance(s, key, value);
+                })
+        }))
+}
+
+fn appearance_picker(
+    s: &State,
+    title: &str,
+    key: &'static str,
+    current: &str,
+    options: &'static [(&'static str, &'static str)],
+    t: Theme,
+) -> El {
+    let index = options
+        .iter()
+        .position(|(_, value)| *value == current)
+        .unwrap_or(0);
+    let (name, value) = options[index];
+    let size = if key == "theme" {
+        (52., 30.)
+    } else {
+        (76., 44.)
+    };
+    let tile = if key == "theme" {
+        theme_preview(value, t)
+    } else {
+        let base = rune::el()
+            .size(size.0, size.1)
+            .radius(6.)
+            .clip_rounded(6.)
+            .fill(t.canvas);
+        base.children(crate::backdrop::surface(value, t, true))
+    };
+    let step = |direction: &str, delta: usize, clip: &'static str, path: &str| {
+        let action_key = format!("{key}-{}", direction.to_ascii_lowercase());
+        let motion_key = action_key.clone();
+        icon_control(s, t, action_key, format!("{direction} {title}"), clip, path).on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                let current = string(&s.doc("settings")["appearance"], key);
+                let i = options
+                    .iter()
+                    .position(|(_, value)| *value == current)
+                    .unwrap_or(0);
+                let next = options[(i + delta) % options.len()].1;
+                if patch_appearance(s, key, next) {
+                    cue(s, tx, motion_key.clone(), clip);
+                    tx.animated();
+                }
+            },
+        )
+    };
+    row()
+        .label(format!("{title}: {name}"))
+        .items_center()
+        .gap(6.)
+        .child(step(
+            "Previous",
+            options.len() - 1,
+            "chevron-left",
+            ICON_BACK,
+        ))
+        .child(
+            col()
+                .w(104.)
+                .items_center()
+                .gap(3.)
+                .child(crate::review_motion::reveal_without_exit(
+                    col()
+                        .key(format!("appearance-preview-{key}-{value}"))
+                        .items_center()
+                        .gap(3.)
+                        .child(
+                            row()
+                                .radius(8.)
+                                .padding(1.5)
+                                .fill(t.strong_rule)
+                                .child(tile),
+                        )
+                        .child(label(name, DETAIL, t.secondary)),
+                    t,
+                )),
+        )
+        .child(step("Next", 1, "chevron-right", crate::theme::ICON_FORWARD))
+}
+
+fn theme_preview(value: &str, t: Theme) -> El {
+    let preset = Theme::new(
+        &json!({"theme": value, "mode": if t.dark { "dark" } else { "light" }}),
+        t.dark,
+    );
+    row()
+        .size(52.0, 30.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(preset.canvas)
+        .child(
+            col()
+                .w(11.0)
+                .h_full()
+                .fill(preset.rail)
+                .pt(4.0)
+                .items_center()
+                .gap(3.0)
+                .children([
+                    rune::el().size(3.0, 3.0).radius(1.0).fill(preset.rail_icon),
+                    rune::el()
+                        .size(3.0, 3.0)
+                        .radius(1.0)
+                        .fill(preset.rail_icon.alpha(0.5)),
+                ]),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(4.0)
+                .py(4.0)
+                .gap(3.0)
+                .child(
+                    rune::el()
+                        .size(16.0, 2.0)
+                        .radius(1.5)
+                        .fill(preset.ink.alpha(0.65)),
+                )
+                .child(
+                    rune::el()
+                        .w_full()
+                        .h(12.0)
+                        .radius(3.0)
+                        .fill(preset.card)
+                        .border(0.5, preset.strong_rule),
+                ),
+        )
+}
+
+pub(crate) fn tool_app_row(
+    s: &State,
+    t: Theme,
+    doc: &Value,
+    toolkit: String,
+    name: String,
+    description: &str,
+) -> El {
+    let raw = string(&doc["statuses"], toolkit.as_str());
+    let status = if raw.is_empty() && !doc.is_null() {
+        "NOT_CONNECTED"
+    } else {
+        raw
+    };
+    let scope = format!("connection-{toolkit}");
+    let disconnect_scope = format!("disconnect-{scope}");
+    let disconnect_error = s.settings_errors.get(&disconnect_scope);
+    let error = if status == "ACTIVE" {
+        disconnect_error
+    } else {
+        s.settings_errors.get(&scope)
+    };
+    let disconnecting = s.settings_pending.contains(&disconnect_scope);
+    let pending = disconnecting || s.settings_pending.contains(&scope);
+    let resume = status == "CONNECT_REQUESTED";
+    let detail = if disconnecting {
+        "Disconnecting…"
+    } else if pending {
+        "Connecting…"
+    } else if resume {
+        "Waiting for sign-in"
+    } else if status == "ACTIVE" {
+        "Connected"
+    } else if status == "UNAVAILABLE" || status.is_empty() {
+        "Unavailable"
+    } else {
+        "Not connected"
+    };
+    let confirming = s.flags.contains(&format!("confirm-app-{toolkit}"));
+    let disconnectable = status == "ACTIVE";
+    let control = if confirming && !pending && disconnectable {
+        rune::el()
+            .size(32.0, 32.0)
+            .key(format!("disconnect-slot-{toolkit}"))
+            .a11y_hidden()
+    } else if !pending && disconnectable {
+        let id = toolkit.clone();
+        icon_control(
+            s,
+            t,
+            format!("disconnect-{toolkit}"),
+            if disconnect_error.is_some() {
+                format!("Retry disconnecting {name}")
+            } else {
+                format!("Disconnect {name}")
+            },
+            if disconnect_error.is_some() {
+                "rotate-ccw"
+            } else {
+                "unplug"
+            },
+            crate::theme::ICON_OPEN,
+        )
+        .disabled(s.busy)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            s.flags.insert(format!("confirm-app-{id}"));
+            tx.focus(format!("cancel-disconnect-{id}"), true);
+        })
+    } else if disconnecting {
+        rune::el()
+            .size(32.0, 32.0)
+            .key(format!("disconnect-pending-{toolkit}"))
+            .a11y_hidden()
+    } else if !pending && error.is_none() && (status == "UNAVAILABLE" || status.is_empty()) {
+        rune::el().size(32.0, 32.0).key(format!("status-{toolkit}"))
+    } else {
+        let clip = if pending {
+            "refresh-cw"
+        } else if error.is_some() {
+            "rotate-ccw"
+        } else if resume {
+            "external-link"
+        } else {
+            "plug"
+        };
+        let title = if pending {
+            "Connecting"
+        } else if error.is_some() {
+            "Retry"
+        } else if resume {
+            "Continue"
+        } else {
+            "Connect"
+        };
+        let action_key = format!("connect-{toolkit}");
+        let toolkit = toolkit.clone();
+        icon_control(
+            s,
+            t,
+            action_key.clone(),
+            format!("{title} {name} sign-in"),
+            clip,
+            crate::theme::ICON_OPEN,
+        )
+        .disabled(s.busy || pending)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.busy {
+                return;
+            }
+            cue(s, tx, action_key.clone(), "refresh-cw");
+            let row_scope = format!("connection-{toolkit}");
+            s.settings_errors.remove(&format!("disconnect-{row_scope}"));
+            s.mutate_scoped(
+                Method::POST,
+                format!("connections/{toolkit}/connect"),
+                Some(json!({"resume":resume,"refresh":resume})),
+                None,
+                Some(row_scope.clone()),
+                move |s, doc, tx| {
+                    let url = string(&doc, "url");
+                    if !url.starts_with("https://") || tx.open_url_redacted(url).is_err() {
+                        s.settings_errors
+                            .insert(row_scope, "Couldn’t open sign-in. Try again.".into());
+                    }
+                    s.load("connections");
+                },
+            );
+        })
+    };
+    let description = if detail == "Not connected" && !description.is_empty() {
+        description
+    } else {
+        detail
+    };
+    let visible_error = error.filter(|_| !pending);
+    let status = label(
+        visible_error.map_or(description, String::as_str),
+        DETAIL,
+        if visible_error.is_some() {
+            t.error
+        } else {
+            t.secondary
+        },
+    )
+    .key(if visible_error.is_some() {
+        format!("error-{toolkit}")
+    } else {
+        format!("app-status-{toolkit}")
+    })
+    .w_full()
+    .min_w(0.0)
+    .wrap_anywhere();
+    let identity = if let Some(mark) = crate::tool_logos::visual(s, &toolkit) {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .gap(10.0)
+            .child(
+                row()
+                    .size(24., 24.)
+                    .shrink_by(0.0)
+                    .center()
+                    .label(name.clone())
+                    .help(name.clone())
+                    .child(mark),
+            )
+            .child(status.grow(1.0))
+    } else {
+        col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(label(&name, ROW, t.row_ink).w_full().wrap_anywhere())
+            .child(status)
+    };
+    let app_row = row()
+        .w_full()
+        .min_h(56.0)
+        .px(16.0)
+        .py(6.0)
+        .items_center()
+        .gap(8.0)
+        .child(identity)
+        .child(control.shrink_by(0.0));
+    col()
+        .key(format!("app-{toolkit}"))
+        .w_full()
+        .child(app_row)
+        .children((confirming && !pending && disconnectable).then(|| {
+            let id = toolkit.clone();
+            let cancel = id.clone();
+            row()
+                .key(format!("confirm-{toolkit}"))
+                .w_full()
+                .px(16.0)
+                .pb(8.0)
+                .gap(8.0)
+                .items_center()
+                .child(label("Disconnect this account?", DETAIL, t.secondary).grow(1.0))
+                .child(
+                    icon_control(
+                        s,
+                        t,
+                        format!("cancel-disconnect-{toolkit}"),
+                        "Cancel disconnect",
+                        "x",
+                        crate::theme::ICON_CLOSE,
+                    )
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.flags.remove(&format!("confirm-app-{cancel}"));
+                        tx.focus(format!("disconnect-{cancel}"), true);
+                    }),
+                )
+                .child(
+                    button("Disconnect", t, false)
+                        .radius(6.0)
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| {
+                            let scope = format!("disconnect-connection-{id}");
+                            s.flags.remove(&format!("confirm-app-{id}"));
+                            s.settings_errors.remove(&format!("connection-{id}"));
+                            let id = id.clone();
+                            s.mutate_scoped(
+                                Method::POST,
+                                format!("connections/{id}/disconnect"),
+                                None,
+                                None,
+                                Some(scope),
+                                move |s, doc, _| {
+                                    if doc["disconnected"] == true {
+                                        if let Some(connections) = s.docs.get_mut("connections") {
+                                            connections["statuses"][&id] = json!("DISCONNECTED");
+                                        }
+                                    } else {
+                                        s.settings_errors.insert(
+                                        format!("disconnect-connection-{id}"),
+                                        "Couldn’t confirm the disconnect. Refresh or try again."
+                                            .into(),
+                                    );
+                                    }
+                                    s.load("connections");
+                                },
+                            );
+                        }),
+                )
         }))
 }
 
 fn integrations(s: &State, t: Theme) -> El {
-    if s.doc("runtime")["mode"] == "simulate" {
-        return paragraph(
-            "Connected apps aren’t available in simulation mode.",
-            t.secondary,
-        );
-    }
-    let doc = s.doc("connections");
-    let mut pane = col().w_full().gap(12.0);
-    if doc.is_null() {
-        pane = pane.child(loading(s, "connections", t));
-    } else {
-        let rows = [("gmail", "Gmail"), ("calendar", "Google Calendar")].map(|(toolkit, name)| {
-            let status = string(&doc["statuses"], toolkit);
-            let control = if status == "ACTIVE" {
-                row()
-                    .items_center()
-                    .gap(7.0)
-                    .child(dot(t.good, 6.0))
-                    .child(label("Connected", META, t.secondary))
-            } else if matches!(status, "" | "UNAVAILABLE") {
-                label("Unavailable", META, t.secondary)
-            } else {
-                let resume = status == "CONNECT_REQUESTED";
-                let verb = if resume { "Continue" } else { "Connect" };
-                button(verb, t, false)
-                    .key(format!("connect-{toolkit}"))
-                    .label(format!("{verb} {name} sign-in"))
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| {
-                        s.mutate(
-                            Method::POST,
-                            format!("connections/{toolkit}/connect"),
-                            Some(json!({"resume":resume, "refresh":resume})),
-                            None,
-                            |s, doc, tx| {
-                                crate::onboarding::open_link(s, tx, string(&doc, "url"));
-                                s.load("connections");
-                            },
-                        )
-                    })
-            };
-            pair(
-                name,
-                if status == "CONNECT_REQUESTED" {
-                    "Waiting for sign-in"
-                } else {
-                    ""
-                },
-                control,
-                t,
-            )
-        });
-        pane = pane
-            .child(
-                row()
-                    .items_center()
-                    .w_full()
-                    .child(label("Accounts", ROW_TITLE, t.ink).grow(1.0))
-                    .child(refresh("connections", t)),
-            )
-            .child(group(rows));
-        if doc["restart_required"] == true {
-            pane = pane.child(paragraph(
-                "Restart Bud to use the updated accounts.",
-                t.secondary,
-            ));
-        }
-    }
-    pane.child(crate::onboarding::providers(s, t, "integration"))
+    crate::tool_connections::view(s, t)
+}
+
+pub(crate) fn clear_tool_editor(s: &mut State) {
+    crate::tool_connections::clear_editor(s);
 }
 
 fn memory(s: &State, t: Theme) -> El {
@@ -512,23 +1091,33 @@ fn memory(s: &State, t: Theme) -> El {
                 .key(format!("memory-{id}"))
                 .w_full()
                 .gap(4.0)
+                .px(16.0)
                 .py(4.0)
-                .child(paragraph(text, t.ink).wrap_anywhere());
+                .child(
+                    paragraph(text, t.ink)
+                        .key(format!("memory-body-{id}"))
+                        .w_full()
+                        .wrap_anywhere(),
+                );
             if !detail.is_empty() {
                 note = note.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
             }
             Some(note)
         });
-    let notes = group(rows);
+    let notes = group(rows, t);
+    if seen.is_empty() {
+        return col()
+            .w_full()
+            .center()
+            .gap(12.0)
+            .py(48.0)
+            .child(label("No memories used yet", ROW_TITLE, t.ink).key("memory-empty"));
+    }
     col()
         .w_full()
         .gap(8.0)
         .child(label("Used in this conversation", ROW_TITLE, t.ink))
-        .child(if seen.is_empty() {
-            label("No memories used.", BODY, t.secondary).key("memory-empty")
-        } else {
-            notes
-        })
+        .child(notes)
 }
 
 fn computers(s: &State, t: Theme) -> El {
@@ -553,29 +1142,32 @@ fn computers(s: &State, t: Theme) -> El {
                 )
                 .grow(1.0),
             )
-            .child(refresh("macs", t)),
+            .child(refresh(s, "macs", t)),
     );
     if machines.is_empty() {
         return pane;
     }
-    pane.child(group(machines.iter().map(|machine| {
-        let connected = machine["online"] == true;
-        pair(
-            string(machine, "name"),
-            "",
-            row()
-                .items_center()
-                .gap(7.0)
-                .child(dot(if connected { t.good } else { t.muted }, 6.0))
-                .child(label(
-                    if connected { "Online" } else { "Offline" },
-                    META,
-                    t.secondary,
-                )),
-            t,
-        )
-        .key(string(machine, "id"))
-    })))
+    pane.child(group(
+        machines.iter().map(|machine| {
+            let connected = machine["online"] == true;
+            pair(
+                string(machine, "name"),
+                "",
+                row()
+                    .items_center()
+                    .gap(7.0)
+                    .child(dot(if connected { t.good } else { t.muted }, 6.0))
+                    .child(label(
+                        if connected { "Online" } else { "Offline" },
+                        META,
+                        t.secondary,
+                    )),
+                t,
+            )
+            .key(string(machine, "id"))
+        }),
+        t,
+    ))
 }
 
 pub fn preview(s: &mut State) {
@@ -593,6 +1185,24 @@ pub fn preview(s: &mut State) {
             "appearance":{"theme":"studio","mode":"light"}
         }),
     );
+}
+
+pub fn preview_integrations(s: &mut State) {
+    preview_permissions(s);
+    s.tab = Tab::Integrations;
+    s.docs.insert(
+        "settings",
+        json!({"appearance":{"theme":"studio","mode":"dark"}}),
+    );
+    s.docs.insert("runtime", json!({"mode":"live"}));
+    s.docs.insert(
+        "connections",
+        json!({"statuses":{"gmail":"DISCONNECTED","calendar":"CONNECT_REQUESTED"}}),
+    );
+    s.docs.insert("onboarding", json!({"keys":{
+        "COMPOSIO_API_KEY":{"group":"integration","label":"Composio","description":"Gmail, Calendar, and app integrations"},
+        "EXA_API_KEY":{"group":"integration","label":"Exa","description":"Web search and webpage reading"}
+    }}));
 }
 
 pub fn preview_appearance(s: &mut State) {
@@ -619,11 +1229,484 @@ pub fn preview_memory(s: &mut State) {
     .expect("sample settings memory");
 }
 
+pub fn gate_preview(s: &mut State, scene: &str, dark: bool) {
+    match scene {
+        "general" => preview(s),
+        "appearance" => preview_appearance(s),
+        "accounts" => {
+            crate::onboarding::preview(s, "accounts");
+            s.setup_step = crate::onboarding::SetupStep::Key("MISTRAL_API_KEY".into());
+            s.fields.insert(
+                "MISTRAL_API_KEY".into(),
+                rune::TextEdit::new("synthetic-demo-only").secure(),
+            );
+            s.settings_errors.insert(
+                "MISTRAL_API_KEY".into(),
+                "Bud couldn’t verify this key. Check it and try again.".into(),
+            );
+        }
+        "integrations" => {
+            preview_integrations(s);
+            #[cfg(debug_assertions)]
+            if std::env::var_os("BUD_PREVIEW_LOGOS").is_some() {
+                s.store("connections/catalog", json!({"apps":[
+                    {"toolkit":"gmail","name":"Gmail","logo_url":"https://logos.composio.dev/api/gmail"},
+                    {"toolkit":"googlecalendar","name":"Google Calendar","logo_url":"https://logos.composio.dev/api/googlecalendar"}
+                ],"query":""}));
+            }
+            s.settings_errors.insert(
+                "connection-gmail".into(),
+                "Couldn’t connect Gmail. Try again.".into(),
+            );
+        }
+        _ => unreachable!(),
+    }
+    s.docs.entry("settings").or_insert_with(|| json!({}))["appearance"]["mode"] =
+        json!(if dark { "dark" } else { "light" });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::Env;
 
+    #[test]
+    fn settings_hover_is_one_shot_across_the_row_and_inactive_rail_only() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((1120., 780.), Env::default());
+        rt.frame(0.);
+        let ([x, y, w, h], _) = rt.presented("manage-accounts").unwrap();
+        rt.pointer_move(x + 12., y + h / 2.);
+        rt.frame(0.016);
+        let end = *rt
+            .state
+            .settings_motion
+            .get("manage-accounts")
+            .expect("row entered");
+        rt.pointer_move(x + w - 24., y + h / 2.);
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings_motion.get("manage-accounts"), Some(&end));
+        rt.frame(0.2);
+        assert!(!rt.state.settings_motion.contains_key("manage-accounts"));
+        rt.pointer_move(x + 180., y + h / 2.);
+        rt.frame(0.016);
+        assert!(!rt.state.settings_motion.contains_key("manage-accounts"));
+        let ([sx, sy, sw, sh], _) = rt.presented("Settings").unwrap();
+        rt.pointer_move(sx + sw / 2., sy + sh / 2.);
+        rt.frame(0.016);
+        assert!(!rt.state.settings_motion.contains_key("Settings"));
+        rt.set_system_reduced_motion(true);
+        rt.pointer_move(x + 12., y + h / 2.);
+        rt.frame(0.016);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("settings-motion"))
+        );
+    }
+    #[test]
+    fn stale_connection_cue_cannot_replay_as_retry() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            s.docs.get_mut("connections").unwrap()["statuses"]["gmail"] =
+                json!("CONNECT_REQUESTED");
+            cue(s, tx, "connect-gmail", "external-link");
+        });
+        rt.frame(0.016);
+        assert!(motion_active(&rt.state, "connect-gmail", "external-link"));
+        assert!(rt.find("settings-motion").is_some());
+        rt.update(|s, _| {
+            s.settings_errors
+                .insert("connection-gmail".into(), "Sign-in failed".into());
+        });
+        rt.frame(0.016);
+        assert!(!motion_active(&rt.state, "connect-gmail", "rotate-ccw"));
+        assert!(rt.find("settings-motion").is_none());
+        rt.update(|s, tx| {
+            s.settings_pending.insert("connection-gmail".into());
+            cue(s, tx, "connect-gmail", "refresh-cw");
+        });
+        rt.frame(0.016);
+        assert!(rt.find("settings-motion").is_some());
+        rt.update(|s, _| {
+            s.settings_pending.remove("connection-gmail");
+        });
+        rt.frame(0.016);
+        assert!(rt.find("settings-motion").is_none());
+    }
+
+    #[test]
+    fn refresh_motion_stops_as_soon_as_request_completes() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            s.settings_pending.insert("connections".into());
+            cue(s, tx, "refresh-connections", "refresh-cw");
+        });
+        rt.frame(0.016);
+        assert!(motion_active(
+            &rt.state,
+            "refresh-connections",
+            "refresh-cw"
+        ));
+        assert!(rt.find("settings-motion").is_some());
+        rt.update(|s, _| {
+            s.settings_pending.remove("connections");
+        });
+        rt.frame(0.016);
+        assert!(!motion_active(
+            &rt.state,
+            "refresh-connections",
+            "refresh-cw"
+        ));
+        assert!(rt.find("settings-motion").is_none());
+    }
+
+    #[test]
+    fn settings_rail_only_animates_on_inactive_press() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s.page = Page::Home;
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        let ([x, y, w, h], _) = rt.presented("Settings").unwrap();
+        rt.pointer_move(x + w / 2., y + h / 2.);
+        rt.frame(0.016);
+        assert!(!rt.state.settings_motion.contains_key("Settings"));
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        rt.pointer_up(x + w / 2., y + h / 2.);
+        rt.frame(0.016);
+        assert!(rt.state.page == Page::Settings);
+        assert!(rt.state.settings_motion.contains_key("Settings"));
+        rt.frame(0.3);
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        rt.pointer_up(x + w / 2., y + h / 2.);
+        rt.frame(0.016);
+        assert!(!rt.state.settings_motion.contains_key("Settings"));
+    }
+
+    #[test]
+    fn approved_settings_gate_keeps_width_and_secure_errors_in_scope() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for dark in [false, true] {
+                for scene in ["general", "appearance", "accounts", "integrations"] {
+                    let mut rt = crate::app()
+                        .init(move || {
+                            let mut s = State::default();
+                            gate_preview(&mut s, scene, dark);
+                            s
+                        })
+                        .headless_runtime(size, Env::default());
+                    rt.set_system_reduced_motion(true);
+                    rt.frame(0.);
+                    let key = if scene == "accounts" {
+                        "accounts-grid"
+                    } else {
+                        "settings-grid"
+                    };
+                    let ([x, _, w, _], _) = rt.presented(key).unwrap();
+                    assert!((w - 592.).abs() < 0.5);
+                    assert!((x - (52. + (size.0 - 60. - 592.) / 2.)).abs() < 0.6);
+                    if scene == "accounts" {
+                        assert!(rt.find("api-key-error").is_some());
+                        assert!(rt.find("error").is_none());
+                        assert!(rt.find("settings-tabs").is_none());
+                        let ([ex, _, ew, _], _) = rt.presented("MISTRAL_API_KEY").unwrap();
+                        assert!(ex + ew <= x + w - 16.);
+                    } else if scene == "integrations" {
+                        assert!(rt.find("error-gmail").is_some());
+                        assert!(rt.find("connect-gmail").is_some());
+                        assert!(rt.find("settings-tabs").is_none());
+                        assert!(rt.find("error").is_none());
+                    }
+                    assert!(rt.duplicate_keys().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn connected_apps_escape_clears_unsaved_secret_and_returns_focus() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("select-COMPOSIO_API_KEY");
+        for key in [rune::Key::Text("not-a-live-key".into()), rune::Key::Escape] {
+            rt.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            rt.frame(0.016);
+        }
+        assert!(rt.find("COMPOSIO_API_KEY").is_none());
+        assert!(rt.state.field("COMPOSIO_API_KEY").is_empty());
+        assert_eq!(rt.presented_focus_key(), Some("select-COMPOSIO_API_KEY"));
+    }
+
+    #[test]
+    fn provider_editor_cannot_open_while_an_account_action_is_pending() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                s.busy = true;
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("select-COMPOSIO_API_KEY");
+        assert!(rt.find("COMPOSIO_API_KEY").is_none());
+    }
+
+    #[test]
+    fn appearance_uses_one_nearby_value_column_at_compact_and_wide_sizes() {
+        for width in [720.0, 1560.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_appearance(&mut s);
+                    s
+                })
+                .headless_runtime((width, 640.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let ([pane_x, _, pane_w, _], _) = rt.presented("appearance-tab").unwrap();
+            let ([mode_x, _, mode_w, _], _) = rt.presented("appearance-mode").unwrap();
+            let ([theme_x, _, theme_w, _], _) = rt.presented("appearance-theme").unwrap();
+            assert!((mode_x + mode_w - theme_x - theme_w).abs() < 0.5);
+            assert!((mode_x + mode_w - (pane_x + pane_w - 16.)).abs() < 1.5);
+            assert!(mode_x + mode_w <= pane_x + pane_w + 0.5);
+        }
+    }
+
+    #[test]
+    fn appearance_commit_failure_retains_selection_and_retry_persists() {
+        let path = std::env::temp_dir().join(format!("bud-appearance-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        let state_path = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                preview_appearance(&mut s);
+                s.load_ui_state(state_path);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("theme-next");
+        rt.frame(0.);
+        assert_eq!(rt.state.doc("settings")["appearance"]["theme"], "studio");
+        assert!(rt.state.settings_errors.contains_key("appearance-theme"));
+        assert!(!motion_active(&rt.state, "theme-next", "chevron-right"));
+        assert!(rt.find("appearance-error").is_some());
+
+        std::fs::remove_dir(&path).unwrap();
+        rt.click("theme-next");
+        rt.frame(0.);
+        assert_eq!(rt.state.doc("settings")["appearance"]["theme"], "stone");
+        assert!(!rt.state.settings_errors.contains_key("appearance-theme"));
+        let mut reloaded = State::default();
+        reloaded.load_ui_state(path.clone());
+        assert_eq!(reloaded.doc("settings")["appearance"]["theme"], "stone");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn appearance_carousels_cycle_wrap_and_keep_their_hit_targets_stable() {
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_appearance(&mut s);
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            let initial = rt.presented("backdrop-next").unwrap().0;
+            assert!(rt.find("appearance-preview-backdrop-plain").is_some());
+            assert!(rt.find("workspace-backdrop").is_none());
+            for (_, selected) in crate::backdrop::OPTIONS.iter().skip(1) {
+                rt.click("backdrop-next");
+                rt.frame(0.);
+                rt.settle_all();
+                assert_eq!(
+                    rt.state.doc("settings")["appearance"]["backdrop"],
+                    *selected
+                );
+                assert!(
+                    rt.find(&format!("appearance-preview-backdrop-{selected}"))
+                        .is_some()
+                );
+                assert!(rt.find("workspace-backdrop").is_some());
+                assert_eq!(rt.presented("backdrop-next").unwrap().0, initial);
+            }
+            rt.click("backdrop-next");
+            rt.frame(0.);
+            rt.settle_all();
+            assert_eq!(rt.state.doc("settings")["appearance"]["backdrop"], "plain");
+            assert!(rt.find("workspace-backdrop").is_none());
+            rt.click("backdrop-previous");
+            rt.frame(0.);
+            rt.settle_all();
+            assert_eq!(rt.state.doc("settings")["appearance"]["backdrop"], "fluted");
+            rt.click("theme-next");
+            rt.frame(0.);
+            rt.settle_all();
+            assert_eq!(rt.state.doc("settings")["appearance"]["theme"], "stone");
+            rt.click("theme-previous");
+            rt.frame(0.);
+            rt.settle_all();
+            assert_eq!(rt.state.doc("settings")["appearance"]["theme"], "studio");
+            assert_eq!(rt.state.doc("settings")["appearance"]["backdrop"], "fluted");
+        }
+    }
+
+    #[test]
+    fn connected_apps_aligns_actions_and_keeps_the_key_editor_inside_its_column() {
+        for width in [720.0, 1560.0] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_integrations(&mut s);
+                    s
+                })
+                .headless_runtime((width, 640.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let ([x, _, pane_w, _], _) = rt.presented("integrations-tab").unwrap();
+            assert!(pane_w <= 592.1 && x + pane_w <= width);
+            let right = |rt: &rune::Runtime<State>, key| {
+                let ([x, _, w, _], _) = rt.presented(key).unwrap();
+                x + w
+            };
+            let trail = right(&rt, "connect-gmail");
+            assert!((trail - right(&rt, "connect-calendar")).abs() < 1.);
+            assert!((trail - right(&rt, "select-COMPOSIO_API_KEY")).abs() < 1.);
+            rt.click("select-COMPOSIO_API_KEY");
+            assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+            assert!(right(&rt, "COMPOSIO_API_KEY") <= trail + 0.5);
+            rt.click("Cancel");
+            assert!(rt.find("COMPOSIO_API_KEY").is_none());
+            assert!(rt.find("select-EXA_API_KEY").is_some());
+        }
+    }
+
+    #[test]
+    fn disconnect_is_explicit_and_cancel_restores_the_same_control() {
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_integrations(&mut s);
+                    s.docs.insert(
+                        "connections",
+                        json!({"statuses":{"gmail":"ACTIVE","calendar":"CONNECT_REQUESTED"}}),
+                    );
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            let ([x, y, w, h], _) = rt.presented("disconnect-gmail").unwrap();
+            rt.pointer_move(x + w / 2., y + h / 2.);
+            rt.frame(0.016);
+            assert!(!rt.state.settings_motion.contains_key("disconnect-gmail"));
+            rt.frame(0.25);
+            assert!(!rt.state.settings_motion.contains_key("disconnect-gmail"));
+            rt.click("disconnect-gmail");
+            rt.frame(0.);
+            assert_eq!(rt.presented_focus_key(), Some("cancel-disconnect-gmail"));
+            assert!(rt.find("disconnect-gmail").is_none());
+            assert_eq!(rt.state.doc("connections")["statuses"]["gmail"], "ACTIVE");
+            rt.click("cancel-disconnect-gmail");
+            rt.frame(0.);
+            assert_eq!(rt.presented_focus_key(), Some("disconnect-gmail"));
+            assert!(rt.find("confirm-gmail").is_none());
+            assert_eq!(rt.state.doc("connections")["statuses"]["gmail"], "ACTIVE");
+        }
+    }
+
+    #[test]
+    fn connection_refresh_does_not_shift_keys_or_change_hit_locations() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_integrations(&mut s);
+                let _ = s.docs.remove("connections");
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        let key = rt.presented("select-COMPOSIO_API_KEY").unwrap().0;
+        let refresh = rt.presented("refresh-connections").unwrap().0;
+        rt.update(|s, _| {
+            s.docs.insert(
+                "connections",
+                json!({"statuses":{
+                    "gmail":"ACTIVE","calendar":"CONNECT_REQUESTED"
+                }}),
+            );
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.presented("select-COMPOSIO_API_KEY").unwrap().0, key);
+        assert_eq!(rt.presented("refresh-connections").unwrap().0, refresh);
+        assert!(rt.find("connect-calendar").is_some());
+    }
+
+    #[test]
+    fn connection_key_form_survives_rapid_tab_switching() {
+        for reduced_motion in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_integrations(&mut s);
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(reduced_motion);
+            rt.frame(0.);
+            for i in 0..5 {
+                rt.click("select-COMPOSIO_API_KEY");
+                rt.frame(i as f64 * 0.025 + 0.008);
+                assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
+                rt.click("Cancel");
+                rt.click("settings-subsection-back");
+                rt.click("Appearance");
+                assert!(rt.find("COMPOSIO_API_KEY").is_none());
+                rt.click("Permissions");
+                rt.click("permissions-integrations");
+            }
+            assert!(rt.find("select-COMPOSIO_API_KEY").is_some());
+        }
+    }
     #[test]
     fn subsection_navigation_preserves_keyboard_focus_at_minimum_width() {
         let mut rt = crate::app()
@@ -668,18 +1751,103 @@ mod tests {
             rt.frame(0.0);
             let ([left, _, width, _], _) = rt.presented("settings-grid").unwrap();
             let ([row_x, y, _, h], _) = rt.presented("Strict approvals").unwrap();
-            let ([_, following, _, next_h], _) = rt.presented("Model access").unwrap();
+            let ([_, following, _, next_h], _) = rt.presented("manage-accounts").unwrap();
             let ([_, _, hit_w, hit_h], _) = rt.presented("manage-accounts").unwrap();
-            assert!((left - row_x).abs() < 0.5 && (width - 592.0).abs() < 0.5);
-            assert!((h - 32.0).abs() < 0.5 && (next_h - 32.0).abs() < 0.5);
-            assert!((following - y - h - 4.0).abs() < 0.5);
-            assert_eq!((hit_w, hit_h), (32.0, 32.0));
+            assert!((left - row_x).abs() < 1.0 && (width - 592.0).abs() < 0.5);
+            assert!((h - 44.0).abs() < 0.5 && (next_h - 44.0).abs() < 0.5);
+            assert!((following - y - h - 0.5).abs() < 0.6);
+            assert!(
+                (hit_w - width).abs() <= 1.0 && (hit_h - 44.0).abs() < 0.5,
+                "{hit_w} {hit_h}"
+            );
             rt.click("Appearance");
             rt.click("Dark");
             assert!(rt.find("settings-tabs").is_some());
         }
     }
 
+    #[test]
+    fn memory_notes_use_the_same_inset_as_other_settings_rows() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for dark in [false, true] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview_memory(&mut s);
+                        s.docs.get_mut("settings").unwrap()["appearance"]["mode"] =
+                            json!(if dark { "dark" } else { "light" });
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.frame(0.);
+                for id in ["handoff-date", "draft-style"] {
+                    let ([row_x, _, row_w, _], _) = rt.presented(&format!("memory-{id}")).unwrap();
+                    let ([body_x, _, body_w, _], _) =
+                        rt.presented(&format!("memory-body-{id}")).unwrap();
+                    assert!((body_x - row_x - 16.).abs() < 1.);
+                    assert!(body_x + body_w <= row_x + row_w - 15.);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saving_owner_name_returns_focus_to_the_persistent_input() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let path =
+                std::env::temp_dir().join(format!("bud-owner-focus-{}", uuid::Uuid::new_v4()));
+            let state_path = path.clone();
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s);
+                    s.load_ui_state(state_path);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.frame(0.);
+            rt.click("owner-name");
+            rt.paste(" test");
+            rt.frame(0.);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Tab,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented_focus_key(), Some("save-owner"));
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+            assert!(string(rt.state.doc("settings"), "owner_name").contains("test"));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn name_save_only_appears_when_dirty_and_memory_has_no_duplicate_chat_control() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        assert!(rt.find("save-owner").is_none());
+        let original = rt.presented("owner-name").unwrap().0;
+        rt.click("owner-name");
+        rt.paste(" test");
+        rt.frame(0.);
+        assert!(rt.find("save-owner").is_some());
+        assert_eq!(rt.presented("owner-name").unwrap().0, original);
+        rt.click("Memory");
+        assert!(rt.find("memory-empty").is_some());
+        assert!(rt.find("Open chat").is_none());
+        assert!(rt.find("Chat").is_some());
+    }
     #[test]
     fn compact_settings_keeps_tabs_and_access_controls_reachable() {
         let mut s = State::default();
@@ -718,6 +1886,7 @@ mod tests {
         rt.click("settings-subsection-back");
         rt.click("permissions-computers");
         assert!(rt.find("refresh-macs").is_some());
+        rt.click("settings-subsection-back");
         rt.click("General");
         assert!(rt.find("default-model").is_none());
         rt.click("manage-accounts");
@@ -757,6 +1926,7 @@ mod tests {
         rt.click("Permissions");
         rt.click("permissions-integrations");
         assert!(rt.find("refresh-connections").is_none());
+        rt.click("settings-subsection-back");
         rt.click("Memory");
         assert!(rt.find("memory-one").is_some());
         assert!(rt.find("memory-note").is_none());

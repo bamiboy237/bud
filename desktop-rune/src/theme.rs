@@ -1,10 +1,5 @@
-use std::sync::OnceLock;
-
 use rune::tok::{TextStyle, motion};
-use rune::{
-    Color, Cursor, El, ElementShader, ImageFilter, LineCap, Pixels, ShaderSpec, Shape, TextEdit,
-    col, el, row, text, text_input,
-};
+use rune::{Color, Cursor, El, LineCap, Shape, TextEdit, col, el, row, text, text_input};
 
 use crate::state::{State, string};
 
@@ -21,39 +16,25 @@ pub const KPI: TextStyle = TextStyle::new(24.0, 400.0)
     .lh(28.0)
     .features("tnum");
 pub const TITLE: TextStyle = TextStyle::new(19.0, 500.0).lh(26.0);
-pub const HERO: TextStyle = TextStyle::new(32.0, 500.0).tracking(-0.64).lh(38.0);
 pub const MARKDOWN_WEIGHT: f32 = 500.0;
 pub const CHEVRON: &str = "M5 8l5 5 5-5";
-pub const ICON_UP: &str = "M10 16V4 M5.5 8.5L10 4l4.5 4.5";
-pub const ICON_DOWN: &str = "M10 4v12 M5.5 11.5L10 16l4.5-4.5";
 pub const ICON_FORWARD: &str = "M7.5 4.5l5.5 5.5-5.5 5.5";
 pub const ICON_EDIT: &str = "M4 16l1-4 8.5-8.5 3 3L8 15z M12 5l3 3";
-pub const ICON_MORE: &str = "M4 10h.2 M10 10h.2 M16 10h.2";
 pub const ICON_CLOSE: &str = "M5 5l10 10 M15 5L5 15";
 pub const ICON_PLUS: &str = "M10 4v12 M4 10h12";
 pub const ICON_OPEN: &str = "M8 4H4v12h12v-4 M10 10l6-6 M10.5 4H16v5.5";
-pub const ICON_COPY: &str = "M7 7h10v10H7z M13 5V3H3v10h2";
 pub const ICON_BACK: &str = "M12.5 4.5L7 10l5.5 5.5";
 pub const CHECK: &str = "M4.75 10.5L8.25 14L15.25 6.5";
 static SEND_ICON: rune::Icon =
     rune::Icon::svg("send", include_str!("../assets/icons-in-motion/send.svg"));
-pub const ICON_MAIL: &str = "M2.75 7C2.75 5.76 3.76 4.75 5 4.75H15C16.24 4.75 17.25 5.76 17.25 7V13C17.25 14.24 16.24 15.25 15 15.25H5C3.76 15.25 2.75 14.24 2.75 13V7Z M3.5 6.25L10 10.75L16.5 6.25";
-pub const ICON_CALENDAR: &str = "M3.25 6.5C3.25 5.26 4.26 4.25 5.5 4.25H14.5C15.74 4.25 16.75 5.26 16.75 6.5V14.5C16.75 15.74 15.74 16.75 14.5 16.75H5.5C4.26 16.75 3.25 15.74 3.25 14.5V6.5Z M3.25 8.25H16.75 M7 2.75V5.25 M13 2.75V5.25";
 pub const ICON_CHECK_CIRCLE: &str =
     "M16.75 10a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z M7.25 10.25L9.25 12.25L13 8";
 pub const ICON_CLOCK: &str =
     "M16.75 10a6.75 6.75 0 1 1-13.5 0 6.75 6.75 0 0 1 13.5 0Z M10 6.5V10L12.5 11.5";
-pub const ICON_COMMENT: &str = "M3.75 6.5C3.75 5.12 4.87 4 6.25 4H13.75C15.13 4 16.25 5.12 16.25 6.5V11.5C16.25 12.88 15.13 14 13.75 14H8.5L4.75 16.5V13.6C4.12 13.14 3.75 12.37 3.75 11.5V6.5Z";
-pub const ICON_COMPOSE: &str = "M11 4.25H5.75C4.65 4.25 3.75 5.15 3.75 6.25V14.25C3.75 15.35 4.65 16.25 5.75 16.25H13.75C14.85 16.25 15.75 15.35 15.75 14.25V9 M9.25 10.75L15.75 4.25";
 pub const ICON_SLIDERS: &str = "M3.75 6.5H16.25 M3.75 13.5H16.25 M9.5 6.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z M14.5 13.5a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z";
 pub const ICON_FILE: &str = "M5.25 3.5h5.5l4 4v9h-9.5z M10.75 3.5v4h4";
-pub const ICON_FOLDER: &str = "M3.25 5.75h4.5l1.5 1.75h7.5v8.75H3.25z";
-pub const ICON_IMAGE: &str =
-    "M3.5 5h13v10h-13z M6.75 8.5a1 1 0 1 0 0 .01 M4.5 13.5l3.5-3.2 2.5 2.3 2-1.8 3 2.7";
 pub const ICON_ALERT: &str = "M10 3.75l6.75 12H3.25z M10 8.5v3.25 M10 14v.1";
 pub const ICON_REFRESH: &str = "M15.75 10a5.75 5.75 0 1 1-1.6-3.98 M15.75 4.25v2.75h-2.75";
-pub const ICON_UNDO: &str = "M6.5 7.5H12a4 4 0 1 1 0 8H8.5 M6.5 7.5l2.5-2.5 M6.5 7.5l2.5 2.5";
-pub const ICON_LOCK: &str = "M5.5 9.25h9v7h-9z M7.25 9.25V7a2.75 2.75 0 1 1 5.5 0v2.25";
 pub const ICON_USER: &str =
     "M10 9.75a2.75 2.75 0 1 0 0-5.5 2.75 2.75 0 0 0 0 5.5z M4.75 16.25a5.25 5.25 0 0 1 10.5 0";
 
@@ -124,6 +105,7 @@ const DEFAULT_ICONS: IconTokens = IconTokens {
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub dark: bool,
+    pub preset: usize,
     pub compact: bool,
     pub reduced_motion: bool,
     pub canvas: Color,
@@ -150,6 +132,7 @@ pub struct Theme {
     pub emphasis: Color,
     pub secondary: Color,
     pub muted: Color,
+    pub disabled_ink: Color,
     pub rule: Color,
     pub strong_rule: Color,
     pub fill: Color,
@@ -199,53 +182,48 @@ impl Theme {
         let mut theme = match string(appearance, "theme") {
             "paper" => Self {
                 dark,
+                preset: 1,
                 compact: false,
                 reduced_motion: false,
-                rail: pick(0xF3F0EA, 0x0E0E0B),
-                canvas: pick(0xFDFDFC, 0x141412),
-                canvas_border: pick(0xE5E2DC, 0x2A2A24),
-                rail_icon: pick(0x5F5E5A, 0x8A8882),
-                card: pick(0xFFFFFF, 0x1E1E1B),
-                card_border: pick(0xE5E2DC, 0x31312D),
-                tint_header: pick(0xF3F0EA, 0x252521),
+                rail: pick(0xF4F4F1, 0x111110),
+                canvas: pick(0xFFFFFF, 0x0B0B0A),
+                canvas_border: pick(0x181816, 0xF5F5F2).alpha(if dark { 0.12 } else { 0.18 }),
+                rail_icon: pick(0x52524E, 0xB0B0AA),
+                card: pick(0xFFFFFF, 0x1E1E1C),
+                card_border: pick(0x181816, 0xF5F5F2).alpha(if dark { 0.14 } else { 0.20 }),
+                tint_header: pick(0xF8F8F6, 0x171715),
                 solid: false,
-                well: pick(0xF8F7F4, 0x191916),
-                code: hex_color(0x18181B),
-                code_border: hex_color(0x303036),
-                floating: pick(0xFFFFFF, 0x1B1B18),
-                user_bubble: pick(0xEAE7DF, 0x31312D),
-                send_idle: pick(0xE8E5DF, 0x31312D),
-                switch_off: pick(0x787772, 0x383832),
-                syntax_keyword: pick(0x405C99, 0xA4B6EB),
-                syntax_string: pick(0x2F6846, 0x9DC0A8),
-                syntax_literal: pick(0x775E39, 0xD0B891),
-                ink: pick(0x1A1A16, 0xF3F0EA),
-                row_ink: pick(0x22221D, 0xECE9E2),
-                prose: pick(0x2B2B25, 0xE4E1D9),
-                emphasis: pick(0x141412, 0xFDFDFC),
-                secondary: pick(0x5F5E5A, 0xADABA5),
-                muted: pick(0x787772, 0x8A8882),
-                rule: pick(0xE8E5DF, 0x2C2C27),
-                strong_rule: pick(0xD9D6CE, 0x3B3B35),
-                fill: pick(0xF3F0EA, 0x252521),
-                selected: pick(0xF3F0EA, 0x252521),
-                hover: pick(0xEAE7DF, 0x31312D),
-                primary: pick(0x1C1B1B, 0xD8D4C8),
-                on_primary: pick(0xFDFDFC, 0x141412),
-                accent: pick(0x1C1B1B, 0xD8D4C8),
-                good: pick(0x2F6846, 0x4ADE9F),
-                warn: pick(0x9A6315, 0xD4A14A),
-                error: pick(0xA54453, 0xEC7C8A),
-                rose: pick(0xA54453, 0xEC7C8A),
+                well: pick(0xF8F8F6, 0x171715),
+                code: hex_color(0x1E1E1C),
+                code_border: hex_color(0xF5F5F2).alpha(0.14),
+                floating: pick(0xFFFFFF, 0x1E1E1C),
+                user_bubble: pick(0xF4F4F1, 0x252522),
+                send_idle: pick(0xF8F8F6, 0x171715),
+                switch_off: pick(0xB5B5AE, 0x464642),
+                syntax_keyword: pick(0x1F1F1C, 0xEFECE6),
+                syntax_string: pick(0x3A5A40, 0x7FA886),
+                syntax_literal: pick(0x8A6220, 0xCFA65C),
+                ink: pick(0x181816, 0xF5F5F2),
+                row_ink: pick(0x181816, 0xF5F5F2),
+                prose: pick(0x181816, 0xF5F5F2),
+                emphasis: pick(0x181816, 0xF5F5F2),
+                secondary: pick(0x52524E, 0xB0B0AA),
+                muted: pick(0x787872, 0x767670),
+                disabled_ink: pick(0xB5B5AE, 0x464642),
+                rule: pick(0x181816, 0xF5F5F2).alpha(if dark { 0.10 } else { 0.12 }),
+                strong_rule: pick(0x181816, 0xF5F5F2).alpha(if dark { 0.14 } else { 0.22 }),
+                fill: pick(0xF8F8F6, 0x171715),
+                selected: pick(0xE6E6E1, 0x252522),
+                hover: pick(0xE6E6E1, 0x252522),
+                primary: pick(0x1F1F1C, 0xEFECE6),
+                on_primary: pick(0xFFFFFF, 0x111110),
+                accent: pick(0x1F1F1C, 0xEFECE6),
+                good: pick(0x3A5A40, 0x7FA886),
+                warn: pick(0x8A6220, 0xCFA65C),
+                error: pick(0x9E3B3B, 0xD98484),
+                rose: pick(0x9E3B3B, 0xD98484),
                 rose_bg: pick(0xF9E4E7, 0x4C242A),
-                series: [
-                    pick(0x3B6EF5, 0x5B86FA),
-                    pick(0x2F6846, 0x4ADE9F),
-                    pick(0x9A6315, 0xD4A14A),
-                    pick(0x6E648F, 0x9C92BD),
-                    pick(0x5F5E5A, 0xADABA5),
-                    pick(0xA54453, 0xEC7C8A),
-                ],
+                series: [Color::TRANSPARENT; 6],
                 space: DEFAULT_SPACE,
                 radius: DEFAULT_RADII,
                 icon: DEFAULT_ICONS,
@@ -254,53 +232,48 @@ impl Theme {
             },
             "stone" => Self {
                 dark,
+                preset: 2,
                 compact: false,
                 reduced_motion: false,
-                rail: pick(0xF5F4F2, 0x0C0C0E),
-                canvas: pick(0xFFFFFF, 0x141416),
-                canvas_border: pick(0xE6E6E2, 0x222226),
-                rail_icon: pick(0x6B6A66, 0x8A8A92),
-                card: pick(0xFFFFFF, 0x1A1A1D),
-                card_border: pick(0xE6E6E2, 0x26262A),
-                tint_header: pick(0xF1F4FA, 0x1D1F28),
+                rail: pick(0xECEFF2, 0x111418),
+                canvas: pick(0xF8FAFC, 0x0C0E11),
+                canvas_border: pick(0x475569, 0xE2E8F0).alpha(if dark { 0.12 } else { 0.18 }),
+                rail_icon: pick(0x525D6A, 0x9DA7B3),
+                card: pick(0xFFFFFF, 0x1D2229),
+                card_border: pick(0x475569, 0xE2E8F0).alpha(if dark { 0.14 } else { 0.20 }),
+                tint_header: pick(0xF1F4F7, 0x161A20),
                 solid: false,
-                well: pick(0xF7F7F5, 0x111114),
-                code: hex_color(0x18181B),
-                code_border: hex_color(0x303036),
-                floating: pick(0xFFFFFF, 0x18181B),
-                user_bubble: pick(0xEAE9E4, 0x29292E),
-                send_idle: pick(0xEBEBE7, 0x29292E),
-                switch_off: pick(0x9A9994, 0x2C2C32),
-                syntax_keyword: pick(0x3B5998, 0xA4B6EB),
-                syntax_string: pick(0x2F6846, 0xAAC3B0),
-                syntax_literal: pick(0x8A6329, 0xD0B891),
-                ink: pick(0x111110, 0xF2F2F5),
-                row_ink: pick(0x1A1A18, 0xECECF0),
-                prose: pick(0x1F1F1D, 0xE2E2E6),
-                emphasis: pick(0x0F0F0E, 0xF5F5F7),
-                secondary: pick(0x6B6A66, 0x9898A0),
-                muted: pick(0x7A7974, 0x84848C),
-                rule: pick(0xEBEBE7, 0x242428),
-                strong_rule: pick(0xDCDBD5, 0x2E2E34),
-                fill: pick(0xF4F3F0, 0x202024),
-                selected: pick(0xF4F3F0, 0x202024),
-                hover: pick(0xEAE9E4, 0x29292E),
-                primary: pick(0x161615, 0xF2F2F5),
-                on_primary: pick(0xFFFFFF, 0x111113),
-                accent: pick(0x3B6EF5, 0x4F7DF9),
-                good: pick(0x2F6846, 0x4ADE9F),
-                warn: pick(0x9A6315, 0xD4A14A),
-                error: pick(0xB42318, 0xF87171),
-                rose: pick(0x935858, 0xF87171),
+                well: pick(0xF1F4F7, 0x161A20),
+                code: hex_color(0x1D2229),
+                code_border: hex_color(0xE2E8F0).alpha(0.14),
+                floating: pick(0xFFFFFF, 0x1D2229),
+                user_bubble: pick(0xECEFF2, 0x232932),
+                send_idle: pick(0xF1F4F7, 0x161A20),
+                switch_off: pick(0xB0B9C3, 0x3E4650),
+                syntax_keyword: pick(0x3B4958, 0xC2CCD6),
+                syntax_string: pick(0x42685B, 0x759F90),
+                syntax_literal: pick(0x8E6E3E, 0xC4A56E),
+                ink: pick(0x1E242B, 0xE4E9EF),
+                row_ink: pick(0x1E242B, 0xE4E9EF),
+                prose: pick(0x1E242B, 0xE4E9EF),
+                emphasis: pick(0x1E242B, 0xE4E9EF),
+                secondary: pick(0x525D6A, 0x9DA7B3),
+                muted: pick(0x7A8694, 0x687380),
+                disabled_ink: pick(0xB0B9C3, 0x3E4650),
+                rule: pick(0x475569, 0xE2E8F0).alpha(if dark { 0.10 } else { 0.12 }),
+                strong_rule: pick(0x475569, 0xE2E8F0).alpha(if dark { 0.14 } else { 0.22 }),
+                fill: pick(0xF1F4F7, 0x161A20),
+                selected: pick(0xDDE3EA, 0x232932),
+                hover: pick(0xDDE3EA, 0x232932),
+                primary: pick(0x3B4958, 0xC2CCD6),
+                on_primary: pick(0xF8FAFC, 0x111418),
+                accent: pick(0x3B4958, 0xC2CCD6),
+                good: pick(0x42685B, 0x759F90),
+                warn: pick(0x8E6E3E, 0xC4A56E),
+                error: pick(0x964E54, 0xCC858B),
+                rose: pick(0x964E54, 0xCC858B),
                 rose_bg: pick(0xFBE9E8, 0x4A2226),
-                series: [
-                    pick(0x3B6EF5, 0x4F7DF9),
-                    pick(0x2F6846, 0x4ADE9F),
-                    pick(0x9A6315, 0xD4A14A),
-                    pick(0x6D5FC7, 0x9A8DF0),
-                    pick(0x6B6A66, 0x9898A0),
-                    pick(0xB42318, 0xF87171),
-                ],
+                series: [Color::TRANSPARENT; 6],
                 space: DEFAULT_SPACE,
                 radius: DEFAULT_RADII,
                 icon: DEFAULT_ICONS,
@@ -309,53 +282,48 @@ impl Theme {
             },
             _ => Self {
                 dark,
+                preset: 0,
                 compact: false,
                 reduced_motion: false,
-                rail: pick(0xF5F4F2, 0x1A1A15),
-                canvas: pick(0xF7F7F5, 0x0F0E0C),
-                canvas_border: pick(0xE6E6E2, 0x2D2C24),
+                rail: pick(0xF1EEE4, 0x141310),
+                canvas: pick(0xFEFCFA, 0x0F0E0C),
+                canvas_border: pick(0x828177, 0xE9E5DA).alpha(if dark { 0.12 } else { 0.18 }),
                 rail_icon: pick(0x66645C, 0xAEABA1),
-                card: pick(0xFFFFFF, 0x1A1A15),
-                card_border: pick(0xE6E6E2, 0x2D2C24),
-                tint_header: pick(0xFAF6F4, 0x201E1B),
+                card: pick(0xFFFFFF, 0x20201A),
+                card_border: pick(0x828177, 0xE9E5DA).alpha(if dark { 0.14 } else { 0.20 }),
+                tint_header: pick(0xF7F3EB, 0x1A1A15),
                 solid: false,
-                well: pick(0xF7F7F5, 0x20201A),
-                code: hex_color(0x18181B),
-                code_border: hex_color(0x303036),
-                floating: pick(0xFCFCFA, 0x1A1A15),
-                user_bubble: pick(0xECEBE6, 0x3C3C36),
-                send_idle: pick(0xE5E4DF, 0x3C3C36),
-                switch_off: pick(0xECE8DD, 0x494840),
-                syntax_keyword: pick(0x4E6280, 0x9FB2CF),
-                syntax_string: pick(0x4E6A52, 0x90B094),
+                well: pick(0xF7F3EB, 0x1A1A15),
+                code: hex_color(0x20201A),
+                code_border: hex_color(0xE9E5DA).alpha(0.14),
+                floating: pick(0xFFFFFF, 0x20201A),
+                user_bubble: pick(0xECE8DD, 0x27261F),
+                send_idle: pick(0xF7F3EB, 0x1A1A15),
+                switch_off: pick(0xBCB9AF, 0x494840),
+                syntax_keyword: pick(0x5F5F52, 0xC8C7B7),
+                syntax_string: pick(0x4E6A52, 0x7E9E82),
                 syntax_literal: pick(0x8C6F42, 0xC2A878),
                 ink: pick(0x393831, 0xE9E5DA),
                 row_ink: pick(0x393831, 0xE9E5DA),
-                prose: pick(0x393831, 0xDDD9CD),
-                emphasis: pick(0x20201B, 0xFAF8E7),
+                prose: pick(0x393831, 0xE9E5DA),
+                emphasis: pick(0x393831, 0xE9E5DA),
                 secondary: pick(0x66645C, 0xAEABA1),
-                muted: pick(0x66645C, 0xA09F93),
-                rule: pick(0xECECE8, 0x2B2A23),
-                strong_rule: pick(0xBCB9AF, 0x494840),
-                fill: pick(0xEFECE5, 0x27261F),
-                selected: pick(0xE5E3D2, 0x47483B),
-                hover: pick(0xE5E2DA, 0x302F27),
+                muted: pick(0x828177, 0x77766D),
+                disabled_ink: pick(0xBCB9AF, 0x494840),
+                rule: pick(0x828177, 0xE9E5DA).alpha(if dark { 0.10 } else { 0.12 }),
+                strong_rule: pick(0x828177, 0xE9E5DA).alpha(if dark { 0.14 } else { 0.22 }),
+                fill: pick(0xF7F3EB, 0x1A1A15),
+                selected: pick(0xE5E3D2, 0x27261F),
+                hover: pick(0xE5E3D2, 0x27261F),
                 primary: pick(0x5F5F52, 0xC8C7B7),
                 on_primary: pick(0xFAF8E7, 0x404135),
-                accent: pick(0x5E6847, 0xC8C7B7),
-                good: pick(0x4E6A52, 0x7E967E),
+                accent: pick(0x5F5F52, 0xC8C7B7),
+                good: pick(0x4E6A52, 0x7E9E82),
                 warn: pick(0x8C6F42, 0xC2A878),
                 error: pick(0x8D5555, 0xCE8D8D),
                 rose: pick(0x8D5555, 0xCE8D8D),
                 rose_bg: pick(0xFFDAD9, 0x6A3839),
-                series: [
-                    pick(0x5F6E82, 0x8FA3BD),
-                    pick(0x4E6A52, 0x7E967E),
-                    pick(0x8C6F42, 0xC2A878),
-                    pick(0x746B7D, 0xA89DB3),
-                    pick(0x58585F, 0xAEABA1),
-                    pick(0x8D5555, 0xCE8D8D),
-                ],
+                series: [Color::TRANSPARENT; 6],
                 space: DEFAULT_SPACE,
                 radius: DEFAULT_RADII,
                 icon: DEFAULT_ICONS,
@@ -382,6 +350,14 @@ impl Theme {
                 floating_shadow: Color::BLACK.alpha(0.13),
             }
         };
+        theme.series = [
+            theme.primary,
+            theme.secondary,
+            theme.muted,
+            theme.good,
+            theme.warn,
+            theme.error,
+        ];
         theme.interaction = InteractionTokens {
             hover: theme.fill,
             press: theme.hover,
@@ -412,17 +388,6 @@ impl Theme {
         self
     }
 
-    pub fn aether_sheet(mut self) -> Self {
-        if !self.dark {
-            self.rail = hex_color(0xF7F3EB);
-            self.canvas = self.card;
-            self.selected = self.card;
-            self.canvas_border = self.strong_rule.alpha(0.7);
-            self.rule = self.canvas_border;
-        }
-        self
-    }
-
     pub fn accessibility(
         mut self,
         reduced_motion: bool,
@@ -434,6 +399,7 @@ impl Theme {
         if contrast {
             self.secondary = self.ink;
             self.muted = self.ink;
+            self.disabled_ink = self.ink.alpha(0.65);
             self.rail_icon = self.ink;
             self.rule = self.ink.alpha(0.55);
             self.strong_rule = self.rule;
@@ -445,20 +411,20 @@ impl Theme {
     }
 
     pub fn log(self) -> Self {
+        let theme = ["studio", "paper", "stone"][self.preset];
+        let dark = Self::new(&serde_json::json!({"theme":theme,"mode":"dark"}), true);
         Self {
-            prose: hex_color(0xF4F4F5),
-            ink: hex_color(0xF4F4F5),
-            secondary: hex_color(0xD4D4D8),
-            muted: hex_color(0xB4B4BD),
-            rule: hex_color(0x353539),
-            syntax_keyword: hex_color(0x9EBFFF),
-            syntax_literal: hex_color(0xF7CD95),
-            syntax_string: hex_color(0xABE0BD),
-            interaction: InteractionTokens {
-                hover: Color::WHITE.alpha(0.10),
-                press: Color::WHITE.alpha(0.16),
-                focus_ring: self.accent,
-            },
+            prose: dark.ink,
+            ink: dark.ink,
+            secondary: dark.secondary,
+            muted: dark.muted,
+            rule: dark.rule,
+            primary: dark.primary,
+            on_primary: dark.on_primary,
+            syntax_keyword: dark.primary,
+            syntax_literal: dark.warn,
+            syntax_string: dark.good,
+            interaction: dark.interaction,
             ..self
         }
     }
@@ -606,13 +572,8 @@ fn primary_icon_frame(key: impl Into<String>, title: &str, t: Theme) -> El {
         .press_fill(t.primary.alpha(0.80))
 }
 
-pub fn primary_icon(key: impl Into<String>, title: &str, path: &str, t: Theme) -> El {
-    primary_icon_frame(key, title, t).child(icon_sized(
-        path,
-        t.icon.md,
-        t.icon.stroke,
-        t.on_primary,
-    ))
+pub fn catalog_primary_icon(key: impl Into<String>, title: &str, name: &str, t: Theme) -> El {
+    primary_icon_frame(key, title, t).child(catalog_icon(name, t.icon.md, t.on_primary))
 }
 
 pub fn send_glyph(t: Theme, color: Color) -> El {
@@ -624,7 +585,18 @@ pub fn send_glyph(t: Theme, color: Color) -> El {
 
 pub fn primary_send(key: impl Into<String>, title: &str, t: Theme, enabled: bool) -> El {
     let control = primary_icon_frame(key, title, t)
-        .child(send_glyph(t, t.on_primary))
+        .fill(if enabled { t.primary } else { t.send_idle })
+        .child(
+            send_glyph(
+                t,
+                if enabled {
+                    t.on_primary
+                } else {
+                    t.disabled_ink
+                },
+            )
+            .key("email-send-plane"),
+        )
         .disabled(!enabled)
         .press_on_return();
     if enabled && !t.reduced_motion {
@@ -644,6 +616,35 @@ pub fn ghost_icon(key: impl Into<String>, title: impl Into<String>, path: &str, 
         t.icon.stroke,
         t.secondary,
     ))
+}
+
+pub fn catalog_ghost_icon(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    name: &str,
+    t: Theme,
+) -> El {
+    icon_control(key, title.into(), t).child(catalog_icon(name, t.icon.md, t.secondary))
+}
+
+pub fn attachment_icon(s: &State, t: Theme) -> El {
+    let name = "paperclip";
+    let key = "attach-files";
+    let icon = crate::icon_motion::lookup(name).expect("catalog attachment icon");
+    let glyph = if !t.reduced_motion && crate::settings::motion_active(s, key, name) {
+        icon.play(
+            t.icon.md,
+            t.secondary,
+            rune::AnimPlayback::play()
+                .once()
+                .speed(icon.period_ms as f32 / 180.0)
+                .restart(s.settings_motion[key].token),
+        )
+        .key("attach-accepted-motion")
+    } else {
+        catalog_icon(name, t.icon.md, t.secondary).key("attach-still")
+    };
+    icon_control(key, "Add attachment".into(), t).child(glyph)
 }
 
 fn icon_control(key: impl Into<String>, title: String, t: Theme) -> El {
@@ -697,7 +698,7 @@ pub fn toggle(title: &str, on: bool, t: Theme) -> El {
         .help(title.to_owned())
         .size(40.0, 24.0)
         .radius(12.0)
-        .fill(if on { t.good } else { t.switch_off })
+        .fill(if on { t.primary } else { t.switch_off })
         .border(
             1.0,
             if on {
@@ -706,7 +707,7 @@ pub fn toggle(title: &str, on: bool, t: Theme) -> El {
                 t.strong_rule
             },
         )
-        .hover_fill(if on { t.good.alpha(0.90) } else { t.hover })
+        .hover_fill(if on { t.primary.alpha(0.90) } else { t.hover })
         .child(
             dot(Color::WHITE, 20.0)
                 .key("thumb")
@@ -739,14 +740,70 @@ pub fn floating(t: Theme) -> El {
     )
 }
 
-pub fn copy_icon(copied: bool, title: &str, t: Theme) -> El {
-    ghost_icon(
-        title,
-        if copied { "Copied" } else { title },
-        if copied { CHECK } else { ICON_COPY },
+pub fn copy_icon(s: &State, block_id: &str, title: &str, t: Theme) -> El {
+    let feedback = s.copied_blocks.get(block_id);
+    let copied = feedback.is_some();
+    let icon = crate::icon_motion::lookup(if copied { "check" } else { "copy" })
+        .expect("catalog copy feedback icon");
+    let glyph = if let Some(feedback) = feedback
+        && feedback.motion_until.is_some()
+        && !t.reduced_motion
+    {
+        icon.play(
+            t.icon.md,
+            t.primary,
+            rune::AnimPlayback::play()
+                .once()
+                .speed(icon.period_ms as f32 / (crate::state::COPY_MOTION_SECONDS as f32 * 1_000.))
+                .restart(feedback.token),
+        )
+        .key("copy-feedback-motion")
+    } else {
+        icon.still(t.icon.md, if copied { t.primary } else { t.secondary })
+            .key(if copied {
+                "copy-feedback-check"
+            } else {
+                "copy-feedback-idle"
+            })
+    };
+    crate::review_motion::interaction(
+        icon_control(title, (if copied { "Copied" } else { title }).to_owned(), t)
+            .press_on_return()
+            .child(glyph),
         t,
     )
 }
+pub fn confirmed_receipt_icon(s: &State, key: &str, size: f32, color: Color, t: Theme) -> El {
+    let clip = "shield-check";
+    let icon = crate::icon_motion::lookup(clip).expect("catalog confirmation icon");
+    if !t.reduced_motion && crate::settings::motion_active(s, key, clip) {
+        icon.play(
+            size,
+            color,
+            rune::AnimPlayback::play()
+                .once()
+                .speed(icon.period_ms as f32 / 180.0)
+                .restart(s.settings_motion[key].token),
+        )
+        .key("receipt-confirmed-motion")
+    } else {
+        catalog_icon(clip, size, color).key("receipt-confirmed-still")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn log_confirmed_copy_ink_has_contrast_in_every_theme() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let t = Theme::new(&serde_json::json!({"theme":preset,"mode":mode}), false).log();
+            let (fg, bg) = (t.primary.luminance(), t.code.luminance());
+            let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            assert!(contrast >= 4.5, "{preset} {mode}: {contrast}");
+        }
+    }
+}
+
 pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El {
     let key = key.into();
     let empty = TextEdit::default();
@@ -764,6 +821,13 @@ pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El 
         .py(4.0)
         .min_h(30.0)
         .on_edit(move |s: &mut State| s.fields.entry(key.clone()).or_default())
+}
+
+pub fn catalog_icon(name: &str, size: f32, color: Color) -> El {
+    crate::icon_motion::lookup(name)
+        .expect("approved native catalog icon")
+        .still(size, color)
+        .shrink_by(0.0)
 }
 
 pub fn icon(path: &str, color: Color) -> El {
@@ -785,7 +849,7 @@ pub fn dot(color: Color, size: f32) -> El {
         .fill(color)
 }
 
-pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
+pub fn icon_button(title: &str, glyph: El, t: Theme, active: bool) -> El {
     crate::review_motion::interaction(
         el().key(title.to_owned())
             .help(title.to_owned())
@@ -802,97 +866,98 @@ pub fn icon_button(title: &str, path: &str, t: Theme, active: bool) -> El {
             .hover_fill(t.fill)
             .press_fill(t.hover)
             .motion(motion::SNAPPY)
-            .child(icon(path, if active { t.ink } else { t.rail_icon })),
+            .child(glyph),
         t,
     )
 }
 
-const DITHER_COLS: u32 = 192;
-const DITHER_ROWS: u32 = 96;
-
-const BAYER8: [u8; 64] = [
-    0, 48, 12, 60, 3, 51, 15, 63, 32, 16, 44, 28, 35, 19, 47, 31, 8, 56, 4, 52, 11, 59, 7, 55, 40,
-    24, 36, 20, 43, 27, 39, 23, 2, 50, 14, 62, 1, 49, 13, 61, 34, 18, 46, 30, 33, 17, 45, 29, 10,
-    58, 6, 54, 9, 57, 5, 53, 42, 26, 38, 22, 41, 25, 37, 21,
-];
-
-const DITHER_WGSL: &str = r#"
-const BAYER8: array<f32, 64> = array<f32, 64>(
-    0.0,48.0,12.0,60.0,3.0,51.0,15.0,63.0,32.0,16.0,44.0,28.0,35.0,19.0,47.0,31.0,
-    8.0,56.0,4.0,52.0,11.0,59.0,7.0,55.0,40.0,24.0,36.0,20.0,43.0,27.0,39.0,23.0,
-    2.0,50.0,14.0,62.0,1.0,49.0,13.0,61.0,34.0,18.0,46.0,30.0,33.0,17.0,45.0,29.0,
-    10.0,58.0,6.0,54.0,9.0,57.0,5.0,53.0,42.0,26.0,38.0,22.0,41.0,25.0,37.0,21.0
-);
-@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
-    let pt = max(in.uv * u_rune.size, vec2<f32>(0.0));
-    let cell = vec2<u32>(floor(pt / 3.0));
-    let uv = vec2<f32>(cell) / max(floor(u_rune.size / 3.0), vec2<f32>(1.0));
-    let t = u_rune.time * 0.30;
-    let w1 = sin(uv.x * 3.4 + uv.y * 2.6 - t);
-    let w2 = cos(uv.x * 2.8 - uv.y * 3.6 + t * 0.82 + 0.7 * w1);
-    let w3 = sin((uv.x + uv.y) * 4.5 - t * 1.15 + 0.6 * w2);
-    let d = uv - vec2<f32>(0.52, 0.50);
-    let c = clamp((0.44 * w1 + 0.34 * w2 + 0.22 * w3 + min(0.22, dot(d, d) * 0.55) - 0.04) * 0.82, 0.0, 1.0);
-    if (c * c * (3.0 - 2.0 * c) * 0.76 <= (BAYER8[(cell.y & 7u) * 8u + (cell.x & 7u)] + 0.5) / 64.0) {
-        return vec4<f32>(0.0);
-    }
-    let lin = vec3<f32>(rune_param(0u), rune_param(1u), rune_param(2u));
-    let a = rune_param(3u);
-    if (u_rune.srgb_blend != 0u) { return vec4<f32>(rune_linear_to_srgb(lin) * a, a); }
-    return vec4<f32>(lin * a, a);
-}
-"#;
-
-fn dither_pixels() -> &'static Pixels {
-    static PIXELS: OnceLock<Pixels> = OnceLock::new();
-    PIXELS.get_or_init(|| {
-        let mut rgba = vec![0u8; (DITHER_COLS * DITHER_ROWS * 4) as usize];
-        let (ix, iy) = (
-            1.0 / (DITHER_COLS - 1) as f64,
-            1.0 / (DITHER_ROWS - 1) as f64,
-        );
-        for y in 0..DITHER_ROWS {
-            for x in 0..DITHER_COLS {
-                let (u, v) = (x as f64 * ix, y as f64 * iy);
-                let w1 = (u * 3.4 + v * 2.6).sin();
-                let w2 = (u * 2.8 - v * 3.6 + 0.7 * w1).cos();
-                let w3 = ((u + v) * 4.5 + 0.6 * w2).sin();
-                let (dx, dy) = (u - 0.52, v - 0.50);
-                let edge = ((dx * dx + dy * dy) * 0.55).min(0.22);
-                let c =
-                    (((0.44 * w1 + 0.34 * w2 + 0.22 * w3 + edge) - 0.04) * 0.82).clamp(0.0, 1.0);
-                let thr = (f64::from(BAYER8[((y & 7) * 8 + (x & 7)) as usize]) + 0.5) / 64.0;
-                if c * c * (3.0 - 2.0 * c) * 0.76 > thr {
-                    let off = ((y * DITHER_COLS + x) * 4) as usize;
-                    rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
-                }
-            }
-        }
-        Pixels::from_rgba(DITHER_COLS, DITHER_ROWS, rgba)
-    })
-}
-
-fn dither_shader_spec() -> &'static ShaderSpec {
-    static SPEC: OnceLock<ShaderSpec> = OnceLock::new();
-    SPEC.get_or_init(|| ShaderSpec::new(DITHER_WGSL))
-}
-
-/// Subtle 8x8 Bayer ordered-dithering backdrop with Metal live motion and CpuPainter fallback.
+/// Approved Bayer Drift, retained for explicitly decorated components.
 pub fn dither_backdrop(t: Theme) -> El {
-    let tint = t.ink.alpha(if t.dark { 0.055 } else { 0.042 });
-    let base = el()
-        .key("dither-backdrop")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .pixels(dither_pixels())
-        .image_filter(ImageFilter::Nearest)
-        .pixels_tint(tint);
-    if t.reduced_motion {
-        base
-    } else {
-        base.shader(
-            ElementShader::new(dither_shader_spec())
-                .clock(true)
-                .uniform_color(tint),
-        )
+    crate::backdrop::effect(
+        crate::backdrop::Effect::Bayer,
+        t,
+        1.,
+        false,
+        true,
+        [0.5, 0.4],
+    )
+}
+
+#[cfg(test)]
+mod stitch_palette_tests {
+    use super::*;
+    #[test]
+    fn approved_six_palettes_match_role_values() {
+        let roles = [
+            (
+                "studio",
+                "light",
+                [
+                    0xF1EEE4, 0xFEFCFA, 0xF7F3EB, 0xFFFFFF, 0x393831, 0x66645C, 0x828177, 0xBCB9AF,
+                    0x5F5F52, 0x4E6A52, 0x8C6F42, 0x8D5555,
+                ],
+            ),
+            (
+                "studio",
+                "dark",
+                [
+                    0x141310, 0x0F0E0C, 0x1A1A15, 0x20201A, 0xE9E5DA, 0xAEABA1, 0x77766D, 0x494840,
+                    0xC8C7B7, 0x7E9E82, 0xC2A878, 0xCE8D8D,
+                ],
+            ),
+            (
+                "paper",
+                "light",
+                [
+                    0xF4F4F1, 0xFFFFFF, 0xF8F8F6, 0xFFFFFF, 0x181816, 0x52524E, 0x787872, 0xB5B5AE,
+                    0x1F1F1C, 0x3A5A40, 0x8A6220, 0x9E3B3B,
+                ],
+            ),
+            (
+                "paper",
+                "dark",
+                [
+                    0x111110, 0x0B0B0A, 0x171715, 0x1E1E1C, 0xF5F5F2, 0xB0B0AA, 0x767670, 0x464642,
+                    0xEFECE6, 0x7FA886, 0xCFA65C, 0xD98484,
+                ],
+            ),
+            (
+                "stone",
+                "light",
+                [
+                    0xECEFF2, 0xF8FAFC, 0xF1F4F7, 0xFFFFFF, 0x1E242B, 0x525D6A, 0x7A8694, 0xB0B9C3,
+                    0x3B4958, 0x42685B, 0x8E6E3E, 0x964E54,
+                ],
+            ),
+            (
+                "stone",
+                "dark",
+                [
+                    0x111418, 0x0C0E11, 0x161A20, 0x1D2229, 0xE4E9EF, 0x9DA7B3, 0x687380, 0x3E4650,
+                    0xC2CCD6, 0x759F90, 0xC4A56E, 0xCC858B,
+                ],
+            ),
+        ];
+        for (name, mode, expected) in roles {
+            let t = Theme::new(&serde_json::json!({"theme":name,"mode":mode}), false);
+            assert_eq!(
+                [
+                    t.rail,
+                    t.canvas,
+                    t.well,
+                    t.card,
+                    t.ink,
+                    t.secondary,
+                    t.muted,
+                    t.disabled_ink,
+                    t.primary,
+                    t.good,
+                    t.warn,
+                    t.error
+                ],
+                expected.map(hex_color),
+                "{name} {mode}"
+            );
+        }
     }
 }

@@ -310,6 +310,42 @@ def fake_accounts(settings: Settings):
         )
 
     client = connections.client.return_value
+    if os.environ.get("BUD_TEST_PREVIEW") == "1":
+        from pydantic import SecretStr
+
+        settings.composio_api_key = SecretStr("preview-only")
+        statuses = {"gmail": "ACTIVE", "googlecalendar": "NOT_CONNECTED", "figma": "ACTIVE"}
+        catalog = [
+            ("gmail", "Gmail", "Email and drafts"),
+            ("googlecalendar", "Google Calendar", "Events and scheduling"),
+            ("figma", "Figma", "Design files and components"),
+            ("slack", "Slack", "Messages and channels"),
+            ("notion", "Notion", "Pages and databases"),
+        ]
+
+        def catalog_list(**kwargs):
+            query = (kwargs.get("search") or "").casefold()
+            return SimpleNamespace(
+                items=[
+                    SimpleNamespace(
+                        slug=slug, name=name, meta=SimpleNamespace(description=description)
+                    )
+                    for slug, name, description in catalog
+                    if query in (name + " " + description).casefold()
+                ]
+            )
+
+        def disconnect(name):
+            statuses[name] = "NOT_CONNECTED"
+            return True
+
+        connections.inventory.side_effect = lambda: (dict(statuses), [])
+        connections.stored.return_value = binding
+        connections.connect.side_effect = ConnectionError(
+            "Preview account. No real sign-in was attempted."
+        )
+        connections.disconnect.side_effect = disconnect
+        client.client.toolkits.list.side_effect = catalog_list
     client.create.return_value = SimpleNamespace(session_id="offline-search")
     client.client.tool_router.session.search.side_effect = rank
     api = client.client.tools

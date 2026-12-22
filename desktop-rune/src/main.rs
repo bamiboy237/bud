@@ -3,6 +3,7 @@
 mod actions;
 mod api;
 mod artifacts;
+mod backdrop;
 mod cards;
 mod chat;
 mod components;
@@ -28,6 +29,8 @@ mod schema;
 mod settings;
 mod state;
 mod theme;
+mod tool_connections;
+mod tool_logos;
 #[cfg(debug_assertions)]
 mod ui_audit;
 
@@ -35,10 +38,11 @@ use std::path::Path;
 
 use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
-use state::{Page, State, items, string};
+#[cfg(test)]
+use state::string;
+use state::{Page, State, items};
 use theme::{
-    BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, ghost_icon, icon_button, label,
-    space,
+    BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, icon_button, label, space,
 };
 
 const HOME: &str = "M3.5 9.25L10 3.75L16.5 9.25V15.25C16.5 16.08 15.83 16.75 15 16.75H5C4.17 16.75 3.5 16.08 3.5 15.25V9.25Z M8.25 16.75V11.75H11.75V16.75";
@@ -47,15 +51,69 @@ const BROWSER: &str = "M4 4.5h12v11H4z M4 8h12 M6.6 6.2h.1";
 const ROUTINES: &str = ICON_CLOCK;
 const SETTINGS: &str = ICON_SLIDERS;
 
+fn rail_clip(page: Page) -> Option<(&'static str, &'static str)> {
+    match page {
+        Page::Home => Some(("Home", "house")),
+        Page::Chat => Some(("Chat", "message-square")),
+        Page::Routines => Some(("Routines", "bell")),
+        Page::Settings => Some(("Settings", "sliders-horizontal")),
+        Page::Browser | Page::Gallery => None,
+    }
+}
+
+pub(crate) fn cue_rail_motion(s: &mut State, tx: &mut Tx, page: Page) {
+    if let Some((title, clip)) = rail_clip(page) {
+        settings::cue(s, tx, title, clip);
+    }
+}
+
 fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
-    let mut control = icon_button(
-        title,
-        glyph,
-        t,
-        s.page == page && (page != Page::Chat || !s.in_activity()),
-    )
+    let active = s.page == page && (page != Page::Chat || !s.in_activity());
+    let mut control = if page == Page::Settings {
+        settings::icon_control(s, t, title, title, "sliders-horizontal", glyph)
+            .size(36.0, 36.0)
+            .radius(8.0)
+            .a11y_selected(active)
+            .fill(if active {
+                t.fill
+            } else {
+                rune::Color::TRANSPARENT
+            })
+    } else {
+        let color = if active { t.ink } else { t.rail_icon };
+        let mark = if let Some((key, clip)) = rail_clip(page) {
+            let icon = crate::icon_motion::lookup(clip).expect("catalog rail icon");
+            if !t.reduced_motion && settings::motion_active(s, key, clip) {
+                icon.play(
+                    t.icon.md,
+                    color,
+                    rune::AnimPlayback::play()
+                        .once()
+                        .speed(icon.period_ms as f32 / 180.0)
+                        .restart(s.settings_motion[key].token),
+                )
+                .key("rail-motion")
+            } else {
+                icon.still(t.icon.md, color).key("rail-static")
+            }
+        } else {
+            theme::icon(glyph, color)
+        };
+        icon_button(title, mark, t, active)
+    }
     .press_on_return()
-    .on_press(move |s: &mut State, tx: &mut Tx| navigate_ui(s, tx, page));
+    .on_press(move |s: &mut State, tx: &mut Tx| {
+        if matches!(page, Page::Home | Page::Chat) && s.in_activity() {
+            s.open_primary_page_from_rail(page);
+            return;
+        }
+        let moved = s.page != page;
+        let private_boundary = s.page == Page::Browser || page == Page::Browser;
+        navigate_ui(s, tx, page);
+        if moved && s.page == page && !private_boundary {
+            cue_rail_motion(s, tx, page);
+        }
+    });
     if page == Page::Routines {
         let list = items(&s.doc("routines")["routines"]);
         let n = if list.is_empty() {
@@ -94,6 +152,9 @@ fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
     let private_boundary = s.page == Page::Browser || page == Page::Browser;
     let moved = s.page != page || s.onboarding_open;
     s.navigate(page);
+    if page == Page::Settings {
+        s.settings_motion.remove("Settings");
+    }
     if private_boundary {
         tx.instant();
     } else if moved {
@@ -129,24 +190,13 @@ fn sidebar(s: &State, t: Theme) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
-    let theme = Theme::new(appearance, cx.system_dark());
-    let account_setup = s.needs_onboarding || s.onboarding_open;
-    let aether_sheet = s.needs_onboarding
-        && !theme.dark
-        && !matches!(string(appearance, "theme"), "paper" | "stone");
-    let theme = if aether_sheet {
-        theme.aether_sheet()
-    } else if s.needs_onboarding {
-        theme
-    } else {
-        theme.compact_workspace()
-    };
+    let theme = Theme::new(appearance, cx.system_dark()).compact_workspace();
     let t = theme.accessibility(
         cx.system_reduced_motion(),
         cx.system_reduced_transparency(),
         cx.system_increased_contrast(),
     );
-    let width = cx.window_size().0;
+    let (width, height) = cx.window_size();
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -160,21 +210,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 button("Connect", t, true).on_press(State::connect)
             })
     } else if s.needs_onboarding || s.onboarding_open {
-        onboarding::view(s, t).key("onboarding-page")
+        onboarding::view(s, t, height).key("onboarding-page")
     } else {
         match s.page {
             Page::Home => home::view(s, t, width < 840.0).key("home-page"),
-            Page::Chat => chat::view(s, t).key("chat-page"),
+            Page::Chat => chat::view(s, t, height).key("chat-page"),
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
             Page::Gallery => gallery::view(s, t, width).key("gallery-page"),
         }
-    };
-    let page = if !account_setup && !s.session.is_empty() && s.page != Page::Browser {
-        review_motion::reveal_without_exit(page, t)
-    } else {
-        page
     };
     let mut panel = col()
         .key("workspace")
@@ -188,52 +233,62 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .radius(12.0)
         .clip_rounded(12.0)
         .items_center()
+        .children(if t.solid {
+            None
+        } else {
+            backdrop::surface(appearance["backdrop"].as_str().unwrap_or("plain"), t, false)
+                .map(|el| el.key("workspace-backdrop"))
+        })
         .child(page);
     panel = review_motion::surface(panel, t);
-    if let Some((_, accepted)) = &s.approval_in_flight {
-        panel = panel.child(
-            row()
-                .key("approval-status")
-                .w_full()
-                .px(18.0)
-                .py(6.0)
-                .child(label(
-                    if *accepted {
-                        "Approval received. Waiting for the result…"
-                    } else {
-                        "Submitting approval…"
-                    },
-                    META,
-                    t.secondary,
-                )),
-        );
-    }
-    if let Some(error) = &s.error
-        && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
-    {
-        panel = panel.child(
-            row()
-                .key("error")
-                .w_full()
-                .px(18.0)
-                .py(9.0)
-                .items_center()
-                .gap(12.0)
-                .fill(t.card)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_h(88.0)
-                        .scroll(ScrollSpec::default())
-                        .child(theme::paragraph(error, t.error).wrap_anywhere()),
-                )
-                .child(
-                    ghost_icon("Dismiss", "Dismiss error", crate::theme::ICON_CLOSE, t)
-                        .on_press(|s: &mut State| s.error = None),
-                ),
-        );
+    if !chat::has_primary_composer(s) {
+        if let Some((_, accepted)) = &s.approval_in_flight {
+            panel = panel.child(
+                row()
+                    .key("approval-status")
+                    .w_full()
+                    .px(18.0)
+                    .py(6.0)
+                    .child(label(
+                        if *accepted {
+                            "Approval received. Waiting for the result…"
+                        } else {
+                            "Submitting approval…"
+                        },
+                        META,
+                        t.secondary,
+                    )),
+            );
+        }
+        if let Some(error) = &s.error
+            && !s.needs_onboarding
+            && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
+        {
+            panel = panel.child(
+                row()
+                    .key("error")
+                    .w_full()
+                    .px(18.0)
+                    .py(9.0)
+                    .items_center()
+                    .gap(12.0)
+                    .fill(t.card)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], t.rule)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_h(88.0)
+                            .scroll(ScrollSpec::default())
+                            .child(theme::paragraph(error, t.error).wrap_anywhere()),
+                    )
+                    .child(
+                        theme::catalog_ghost_icon("Dismiss", "Dismiss error", "x", t)
+                            .press_on_return()
+                            .on_press(|s: &mut State| s.error = None),
+                    ),
+            );
+        }
     }
     let mut app = row().w_full().h_full().fill(t.rail);
     app = if !s.session.is_empty() && !s.needs_onboarding && !artifacts::is_open(s) {
@@ -246,6 +301,56 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return app.child(home::snooze_menu(t));
     }
     app
+}
+
+// Feedback inside the primary Chat dock keeps its input anchored to the
+// bottom edge. Activity and other workspaces retain the shell's existing
+// feedback location rather than losing an error on a page without a composer.
+pub(crate) fn chat_shell_feedback(s: &State, t: Theme) -> Vec<El> {
+    let mut rows = Vec::new();
+    if let Some((_, accepted)) = &s.approval_in_flight {
+        rows.push(
+            label(
+                if *accepted {
+                    "Waiting for the result…"
+                } else {
+                    "Submitting approval…"
+                },
+                META,
+                t.secondary,
+            )
+            .key("approval-status")
+            .role("status")
+            .w_full()
+            .wrap_anywhere(),
+        );
+    }
+    if let Some(error) = &s.error
+        && !s.needs_onboarding
+        && !matches!(&s.setup_step, onboarding::SetupStep::Key(_))
+    {
+        rows.push(
+            row()
+                .key("error")
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    label(error, META, t.error)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .max_lines(3)
+                        .help(error.clone()),
+                )
+                .child(
+                    theme::catalog_ghost_icon("Dismiss", "Dismiss error", "x", t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| s.error = None),
+                ),
+        );
+    }
+    rows
 }
 
 fn scroll(body: El) -> El {
@@ -279,7 +384,14 @@ fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn spec() -> AppSpec<State> {
     AppSpec {
-        poll: Some(home::poll),
+        poll: Some(|s, now, tx| {
+            let composer = chat::poll_send_motion(s, now);
+            let copied = s.poll_copied(now);
+            let before = s.settings_motion.len();
+            s.settings_motion.retain(|_, cue| cue.until > now);
+            let settings = before != s.settings_motion.len();
+            home::poll(s, now, tx) || composer || settings || copied
+        }),
         min_size: Some((720.0, 510.0)),
         fonts: &[
             include_bytes!("../assets/fonts/InstrumentSans.ttf"),
@@ -293,6 +405,7 @@ fn spec() -> AppSpec<State> {
             ("home_refined_v3", home::preview),
             ("home-dark", home::preview_dark),
             ("chat", chat::preview),
+            ("chat-empty", chat::preview_empty),
             ("chat_refined_v3", chat::preview),
             ("chat_activity_expanded_v2", chat::preview_activity_expanded),
             ("review-working", |s| chat::preview_review(s, "working")),
@@ -370,6 +483,45 @@ fn spec() -> AppSpec<State> {
                     serde_json::json!("dark");
             }),
             ("chat-code", chat::preview_code),
+            ("chat-composer-busy", |s| {
+                chat::preview_composer_state(s, "busy")
+            }),
+            ("chat-composer-failure", |s| {
+                chat::preview_composer_state(s, "failure")
+            }),
+            ("chat-global-approval", |s| {
+                chat::preview_review(s, "awaiting-approval");
+                s.draft = TextEdit::new("Keep this follow-up.");
+                s.approval_in_flight = Some(("fixture-send".into(), false));
+            }),
+            ("chat-global-error", |s| {
+                chat::preview_review(s, "awaiting-approval");
+                s.draft = TextEdit::new("Keep this follow-up.");
+                s.error = Some("Couldn’t complete the approval. Please try again.".into());
+            }),
+            ("chat-composer-queue", |s| {
+                chat::preview_composer_state(s, "queue")
+            }),
+            ("chat-composer-long-error", |s| {
+                chat::preview_composer_state(s, "long-error")
+            }),
+            ("chat-composer-attachment", |s| {
+                chat::preview_composer_state(s, "attachment")
+            }),
+            ("chat-table", chat::preview_table),
+            ("chat-copy-confirmed", |s| {
+                chat::preview_code(s);
+                s.snapshot.pending_approvals.clear();
+                s.activities.clear();
+                s.copied_blocks.insert(
+                    "code-turn-8-1".into(),
+                    state::CopyFeedback {
+                        token: 1,
+                        motion_until: None,
+                        until: 1.5,
+                    },
+                );
+            }),
             ("routines", routines::preview),
             ("gallery", gallery::preview_dark),
             ("gallery-icons", icon_gallery::preview),
@@ -381,6 +533,59 @@ fn spec() -> AppSpec<State> {
             ("calendar", decisions::preview),
             ("guide", artifacts::preview_gallery),
             ("settings", settings::preview),
+            ("gate-general-light", |s| {
+                settings::gate_preview(s, "general", false)
+            }),
+            ("gate-general-dark", |s| {
+                settings::gate_preview(s, "general", true)
+            }),
+            ("gate-appearance-light", |s| {
+                settings::gate_preview(s, "appearance", false)
+            }),
+            ("gate-appearance-error", |s| {
+                settings::gate_preview(s, "appearance", false);
+                s.settings_errors.insert(
+                    "appearance-theme".into(),
+                    "Couldn’t save this setting. Try again.".into(),
+                );
+            }),
+            ("gate-appearance-dark", |s| {
+                settings::gate_preview(s, "appearance", true)
+            }),
+            ("gate-appearance-bayer-dark", |s| {
+                settings::gate_preview(s, "appearance", true);
+                s.docs.get_mut("settings").unwrap()["appearance"]["backdrop"] =
+                    serde_json::json!("bayer");
+            }),
+            ("gate-appearance-bayer-light", |s| {
+                settings::gate_preview(s, "appearance", false);
+                s.docs.get_mut("settings").unwrap()["appearance"]["backdrop"] =
+                    serde_json::json!("bayer");
+            }),
+            ("gate-accounts-light", |s| {
+                settings::gate_preview(s, "accounts", false)
+            }),
+            ("gate-accounts-dark", |s| {
+                settings::gate_preview(s, "accounts", true)
+            }),
+            ("gate-integrations-light", |s| {
+                settings::gate_preview(s, "integrations", false)
+            }),
+            ("gate-integrations-dark", |s| {
+                settings::gate_preview(s, "integrations", true)
+            }),
+            #[cfg(debug_assertions)]
+            ("gate-tool-source-dark", |s| {
+                tool_connections::preview_source(s, true, false, false)
+            }),
+            #[cfg(debug_assertions)]
+            ("gate-tool-source-open-light", |s| {
+                tool_connections::preview_source(s, false, true, false)
+            }),
+            #[cfg(debug_assertions)]
+            ("gate-tool-source-confirm-dark", |s| {
+                tool_connections::preview_source(s, true, true, true)
+            }),
             ("settings-general", settings::preview),
             ("settings-appearance", settings::preview_appearance),
             ("settings-permissions", settings::preview_permissions),
@@ -398,15 +603,7 @@ fn spec() -> AppSpec<State> {
             ("onboarding-accounts", |s| {
                 onboarding::preview(s, "accounts")
             }),
-            ("settings-integrations", |s| {
-                settings::preview(s);
-                s.tab = state::Tab::Integrations;
-                s.docs.insert(
-                    "connections",
-                    serde_json::json!({"statuses":{"gmail":"ACTIVE"}}),
-                );
-                s.docs.insert("onboarding", serde_json::json!({"keys":{}}));
-            }),
+            ("settings-integrations", settings::preview_integrations),
             ("settings-computers", |s| {
                 settings::preview(s);
                 s.tab = state::Tab::Computers;
@@ -440,7 +637,16 @@ fn spec() -> AppSpec<State> {
                 routines::start_form(s);
             }),
         ],
-        ..AppSpec::new("Bud", (1120.0, 780.0), State::default, view)
+        ..AppSpec::new(
+            if std::env::var_os("BUD_DESKTOP_PREVIEW").is_some() {
+                "Bud Preview"
+            } else {
+                "Bud"
+            },
+            (1120.0, 780.0),
+            State::default,
+            view,
+        )
     }
 }
 
@@ -498,11 +704,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-catalog-adoption")) {
+        let path = args.next().ok_or("Expected an output directory")?;
+        return motion_demo::capture_catalog_adoption(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-nitpick-pass")) {
+        let path = args.next().ok_or("Expected an output directory")?;
+        return motion_demo::capture_nitpick_pass(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-settings-icons")) {
+        let path = args.next().ok_or("Expected output directory")?;
+        motion_demo::capture_settings_icons(std::path::Path::new(&path))?;
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-direct-edit")) {
+        let path = args
+            .next()
+            .ok_or("Expected output directory for --demo-direct-edit.")?;
+        return motion_demo::capture_direct_edit(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-stitch")) {
+        let path = args
+            .next()
+            .ok_or("Expected output directory for --demo-stitch.")?;
+        motion_demo::capture_stitch(std::path::Path::new(&path))?;
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-backdrops")) {
+        let path = args
+            .next()
+            .ok_or("Expected output directory for --demo-backdrops.")?;
+        return motion_demo::capture_backdrops(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
     if command.as_deref() == Some(std::ffi::OsStr::new("--demo-motion")) {
         let path = args
             .next()
             .ok_or("Expected an output directory for --demo-motion.")?;
         return motion_demo::capture(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-settings-send")) {
+        let path = args
+            .next()
+            .ok_or("Expected a directory for --demo-settings-send.")?;
+        return motion_demo::capture_settings_send(Path::new(&path));
+    }
+    #[cfg(debug_assertions)]
+    if command.as_deref() == Some(std::ffi::OsStr::new("--demo-setup-motion")) {
+        let path = args
+            .next()
+            .ok_or("Expected an output directory for --demo-setup-motion.")?;
+        return motion_demo::capture_setup(Path::new(&path));
     }
     #[cfg(debug_assertions)]
     if command.as_deref() == Some(std::ffi::OsStr::new("--demo-icon-motion")) {
@@ -591,31 +849,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_feedback_is_per_control_confirmed_and_transient() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                chat::preview_code(&mut s);
+                s.snapshot.pending_approvals.clear();
+                s.activities.clear();
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        rt.update(|s, tx| s.copy_text("first".into(), "Copied text".into(), tx));
+        assert!(rt.state.copied_blocks.is_empty());
+        rt.frame(0.0);
+        assert_eq!(clipboard.content().unwrap().text(), "Copied text");
+        let first_token = rt.state.copied_blocks["first"].token;
+        assert!(rt.state.copied_blocks["first"].motion_until.is_some());
+        rt.update(|s, tx| s.copy_text("second".into(), "Second text".into(), tx));
+        rt.frame(0.0);
+        assert!(rt.state.copied_blocks.contains_key("first"));
+        assert!(rt.state.copied_blocks.contains_key("second"));
+        rt.update(|s, tx| s.copy_text("first".into(), "Again".into(), tx));
+        rt.frame(0.0);
+        assert_ne!(rt.state.copied_blocks["first"].token, first_token);
+        clipboard.fail_writes(Some("denied"));
+        rt.update(|s, tx| s.copy_text("second".into(), "Failed".into(), tx));
+        rt.frame(0.0);
+        assert!(rt.state.copied_blocks.contains_key("first"));
+        assert!(!rt.state.copied_blocks.contains_key("second"));
+        assert!(rt.state.error.is_some());
+        assert_eq!(clipboard.content().unwrap().text(), "Again");
+        assert!(rt.state.poll_copied(0.25));
+        assert!(rt.state.copied_blocks["first"].motion_until.is_none());
+        assert!(rt.state.poll_copied(1.6));
+        assert!(rt.state.copied_blocks.is_empty());
+    }
+
+    #[test]
+    fn rail_motion_only_cues_confirmed_navigation() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                home::preview(&mut s);
+                s
+            })
+            .headless_runtime((1120.0, 780.0), Env::default());
+        rt.frame(0.0);
+        rt.click("Home");
+        assert!(!rt.state.settings_motion.contains_key("Home"));
+        rt.click("Chat");
+        assert!(rt.state.page == Page::Chat);
+        assert_eq!(rt.state.settings_motion["Chat"].clip, "message-square");
+        let token = rt.state.settings_motion_token;
+        rt.click("Chat");
+        assert_eq!(rt.state.settings_motion_token, token);
+    }
+
+    #[test]
     fn studio_stitch_palettes_keep_chat_and_routines_roles_distinct() {
         let light = Theme::new(&serde_json::json!({"theme":"studio","mode":"light"}), false);
         for (actual, expected) in [
-            (light.rail, "#f5f4f2ff"),
-            (light.canvas, "#f7f7f5ff"),
+            (light.rail, "#f1eee4ff"),
+            (light.canvas, "#fefcfaff"),
             (light.card, "#ffffffff"),
             (light.ink, "#393831ff"),
             (light.secondary, "#66645cff"),
             (light.selected, "#e5e3d2ff"),
-            (light.tint_header, "#faf6f4ff"),
+            (light.tint_header, "#f7f3ebff"),
             (light.primary, "#5f5f52ff"),
             (light.on_primary, "#faf8e7ff"),
-            (light.user_bubble, "#ecebe6ff"),
-            (light.floating, "#fcfcfaff"),
-            (light.send_idle, "#e5e4dfff"),
+            (light.user_bubble, "#ece8ddff"),
+            (light.floating, "#ffffffff"),
+            (light.send_idle, "#f7f3ebff"),
             (light.good, "#4e6a52ff"),
-            (light.switch_off, "#ece8ddff"),
+            (light.switch_off, "#bcb9afff"),
         ] {
             assert_eq!(actual.hex(), expected);
         }
-        let sheet = light.aether_sheet();
-        assert_eq!(sheet.rail.hex(), "#f7f3ebff");
-        assert_eq!(sheet.canvas.hex(), "#ffffffff");
-        assert_eq!(sheet.selected.hex(), "#ffffffff");
-        assert_eq!(sheet.canvas_border.hex(), "#bcb9afb3");
         let dark = Theme::new(&serde_json::json!({"theme":"studio","mode":"dark"}), false);
         for (foreground, background) in [
             (dark.ink, dark.user_bubble),
@@ -673,7 +986,7 @@ mod tests {
         let rgb = &pixels[start..start + 3];
         assert!(
             rgb.iter()
-                .zip([0xEC, 0xEB, 0xE6])
+                .zip([0xEC, 0xE8, 0xDD])
                 .all(|(&actual, expected)| actual.abs_diff(expected) <= 2),
             "sampled bubble RGB {rgb:?}"
         );
@@ -910,12 +1223,12 @@ mod tests {
             mods: Default::default(),
         });
         rt.frame(0.0);
-        assert!(rt.find("email-revise-email-jordan").is_some());
+        assert!(rt.find("email-reset-email-jordan").is_some());
         for destination in ["Chat", "Home"] {
             rt.click(destination);
             rt.frame(0.0);
-            assert!(rt.find("email-revise-email-jordan").is_some());
-            assert!(rt.find("email-send-email-jordan").is_none());
+            assert!(rt.find("email-reset-email-jordan").is_some());
+            assert!(rt.find("email-send-email-jordan").is_some());
         }
         rt.click("review-back");
         assert!(rt.find("home-queue").is_some());
@@ -981,7 +1294,30 @@ mod tests {
     }
 
     #[test]
-    fn home_has_one_reading_grid_and_other_workspaces_keep_their_gutter() {
+    fn first_approval_preserves_home_grid_and_preexisting_row_width() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                home::preview(&mut s);
+                s.snapshot.pending_approvals.clear();
+                s.docs.insert("home", serde_json::json!({}));
+                s
+            })
+            .headless_runtime((1120., 780.), Env::default());
+        rt.frame(0.);
+        let greeting = rt.presented("home-greeting").unwrap().0;
+        let queue = rt.presented("home-queue-pane").unwrap().0;
+        rt.update(|s, _| home::preview(s));
+        rt.frame(0.04);
+        let updated_greeting = rt.presented("home-greeting").unwrap().0;
+        let updated_queue = rt.presented("home-queue-pane").unwrap().0;
+        assert_eq!(greeting[0], updated_greeting[0]);
+        assert_eq!(queue, updated_queue);
+        assert!(rt.find("approval-email-jordan").is_some());
+    }
+
+    #[test]
+    fn workspace_grids_keep_their_alignment() {
         fn near(a: f32, b: f32) {
             assert!((a - b).abs() < 0.75, "{a} != {b}");
         }
@@ -994,7 +1330,7 @@ mod tests {
                 })
                 .headless_runtime(size, Env::default());
             rt.frame(0.0);
-            let ([base_x, base_y, _, _], _) = rt.presented("workspace").unwrap();
+            let ([base_x, base_y, base_w, _], _) = rt.presented("workspace").unwrap();
             let ([greeting_x, greeting_y, _, greeting_h], _) =
                 rt.presented("home-greeting").unwrap();
             let ([queue_x, queue_y, queue_w, _], _) = rt.presented("home-queue").unwrap();
@@ -1018,16 +1354,19 @@ mod tests {
             rt.settle_all();
             rt.frame(0.0);
             let ([tabs_x, tabs_y, _, _], _) = rt.presented("settings-tabs").unwrap();
-            let ([name_x, _, _, _], _) = rt.presented("Owner name").unwrap();
-            near(tabs_x - base_x, theme::WORKSPACE_GUTTER);
-            near(tabs_y, greeting_y);
+            let ([name_x, _, _, _], _) = rt.presented("name-group").unwrap();
+            near(
+                tabs_x,
+                base_x + (size.0 - 60.0 - settings::PANE_WIDTH) / 2.0,
+            );
+            near(tabs_y, greeting_y + 40.0);
             near(name_x, tabs_x);
             rt.click("Routines");
             rt.settle_all();
             rt.frame(0.0);
-            let ([routines_x, routines_y, _, _], _) =
+            let ([routines_x, routines_y, routines_w, _], _) =
                 rt.presented("routine-index-heading").unwrap();
-            near(routines_x, tabs_x);
+            near(routines_x + routines_w / 2.0, base_x + base_w / 2.0);
             near(routines_y, greeting_y);
         }
     }
