@@ -109,12 +109,41 @@ pub(crate) fn custom_answer_id(s: &State) -> Option<&str> {
     .then_some(id)
 }
 
+pub(crate) fn answer_fields_composing(s: &State, id: &str) -> bool {
+    if custom_answer_id(s) == Some(id) {
+        return s.field_is_composing(&format!("custom-answer-{id}"));
+    }
+    let Some(request) = s
+        .snapshot
+        .pending_approvals
+        .iter()
+        .find(|request| string(request, "approval_id") == id)
+    else {
+        return false;
+    };
+    let Some(questions) = decode(&request["args"]) else {
+        return false;
+    };
+    let standalone = questions.len() == 1
+        && s.snapshot.pending_approvals.len() == 1
+        && questions[0].context.is_none();
+    !standalone
+        && (0..questions.len()).any(|index| s.field_is_composing(&format!("answer-{id}-{index}")))
+}
+
 pub(crate) fn cancel_custom_answer(s: &mut State) {
+    if let Some(id) = custom_answer_id(s) {
+        s.cancel_field_composition(&format!("custom-answer-{id}"));
+    }
     s.fields.remove(CUSTOM_MODE);
 }
 
 pub(crate) fn submit_custom_answer(s: &mut State, tx: &mut Tx, id: &str, answer: &str) {
-    if s.busy || custom_answer_id(s) != Some(id) || !bounded(answer, MAX_ANSWER_CHARS) {
+    if s.busy
+        || custom_answer_id(s) != Some(id)
+        || answer_fields_composing(s, id)
+        || !bounded(answer, MAX_ANSWER_CHARS)
+    {
         return;
     }
     let Some(questions) = decode(&s.snapshot.pending_approvals[0]["args"]) else {
@@ -142,7 +171,7 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
         && s.snapshot.pending_approvals.len() == 1
         && questions[0].context.is_none();
     let custom_active = custom_answer_id(s) == Some(id);
-    let locked = s.busy || s.approval_in_flight.is_some();
+    let locked = s.busy || s.approval_in_flight.is_some() || answer_fields_composing(s, id);
     let mut answers = Vec::with_capacity(questions.len());
     let mut body = col().key(format!("approval-{id}")).w_full().gap(8.0);
     let mut standalone_multiple = None;
@@ -192,6 +221,9 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                                 .wrap_anywhere(),
                         )
                         .on_press(move |st: &mut State, tx: &mut Tx| {
+                            if locked || st.field_is_composing(&edit) {
+                                return;
+                            }
                             if st.field(&edit).trim().is_empty() {
                                 st.fields.insert(edit.clone(), TextEdit::new(&option));
                             }
@@ -270,6 +302,7 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
                         })
                     ).child(content)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
+                        if locked { return; }
                         if commit {
                             if !s.busy && s.session == session && s.snapshot.pending_approvals.contains(&request) {
                                 dispatch(s, tx, ComponentAction::SubmitQuestion {
@@ -354,23 +387,36 @@ pub fn view(s: &State, request: &Value, t: Theme) -> El {
     let id = id.to_owned();
     let payload = json!({"answers": answers, "origin": origin_json()});
     let enabled = complete && !locked;
-    let footer = row().w_full().max_w(400.0).justify_end().child(
-        crate::cards::approval_button("Continue", t, enabled)
-            .press_on_return()
-            .key(format!("answer-submit-{id}"))
-            .disabled(!enabled)
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    ComponentAction::SubmitQuestion {
-                        session: session.clone(),
-                        approval_id: id.clone(),
-                        payload: payload.clone(),
-                    },
-                );
-            }),
-    );
+    let intent_key = format!("answer-submit-{id}");
+    let button = crate::cards::approval_button("Continue", t, enabled)
+        .press_on_return()
+        .key(&intent_key)
+        .disabled(!enabled);
+    let button = if enabled {
+        button.on_press(move |s: &mut State, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                ComponentAction::SubmitQuestion {
+                    session: session.clone(),
+                    approval_id: id.clone(),
+                    payload: payload.clone(),
+                },
+            );
+        })
+    } else {
+        button
+    };
+    let footer =
+        row()
+            .w_full()
+            .max_w(400.0)
+            .justify_end()
+            .child(crate::cards::review_intent_button(
+                button,
+                &intent_key,
+                enabled,
+            ));
     if let Some((group, options)) = standalone_multiple {
         return body.child(
             group.child(
@@ -679,4 +725,64 @@ fn long_option_selection_keeps_label_geometry_and_focus_stable() {
         );
         assert!(!rt.state.busy);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn inline_question_continue_waits_for_its_own_native_ime_candidate() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            s.api = Some(api);
+            preview(&mut s);
+            s.fields.insert(
+                "answer-deck-audience-0".into(),
+                TextEdit::new("Client review"),
+            );
+            s
+        })
+        .headless_runtime((1120., 780.), rune::Env::default());
+    rt.frame(0.0);
+    rt.click("answer-deck-audience-0");
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(answer_fields_composing(&rt.state, "deck-audience"));
+    assert!(!answer_fields_composing(&rt.state, "unrelated-request"));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Continue") && node.is_disabled())
+    );
+    let [x, y, w, h] = rt.presented("answer-submit-deck-audience").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    if rt.state.field_is_composing("answer-deck-audience-0") {
+        rt.ime(rune::Ime::Commit(" committed".into()));
+        rt.frame(0.0);
+    }
+    assert!(!rt.state.field_is_composing("answer-deck-audience-0"));
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "disabled Continue cannot submit after preedit blur"
+    );
+    rt.click("answer-deck-audience-0");
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(!answer_fields_composing(&rt.state, "deck-audience"));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Continue") && !node.is_disabled())
+    );
 }

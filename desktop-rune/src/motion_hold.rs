@@ -150,7 +150,7 @@ pub fn control(s: &State, t: Theme, title: &str, visible: &str, guard: &Guard) -
         .disabled(!enabled)
         .click_slop(SLOP)
         .on_any_press(move |s: &mut State, button, p, tx| {
-            if !within(p) || !tx.is_hovered(&start.key) {
+            if !enabled || !within(p) || !tx.is_hovered(&start.key) {
                 tx.live_only();
                 return;
             }

@@ -339,6 +339,16 @@ impl State {
         self.fields.get(key).map_or("", |edit| edit.text.trim())
     }
 
+    pub(crate) fn field_is_composing(&self, key: &str) -> bool {
+        self.fields.get(key).is_some_and(TextEdit::is_composing)
+    }
+
+    pub(crate) fn cancel_field_composition(&mut self, key: &str) {
+        if let Some(edit) = self.fields.get_mut(key).filter(|edit| edit.is_composing()) {
+            edit.ime(&rune::Ime::Preedit(String::new(), None, Vec::new()));
+        }
+    }
+
     pub fn patch_preferences(&mut self, patch: Value) -> bool {
         let previous = self.doc("settings").clone();
         let settings = self.docs.entry("settings").or_insert_with(|| json!({}));
@@ -1270,7 +1280,9 @@ impl State {
             }
         }
         let handled = crate::home::review_before_resolution(self, &event, snapshot.as_ref())
-            .is_some_and(|(id, label)| crate::home::begin_resolution(self, tx, &id, label));
+            .is_some_and(|(id, label)| {
+                crate::home::begin_resolution(self, tx, &id, label, Some(&event))
+            });
         if let Some(next) = &snapshot
             && self
                 .approval_hold

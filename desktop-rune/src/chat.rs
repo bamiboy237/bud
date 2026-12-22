@@ -94,6 +94,29 @@ fn composer_send(
     }
 }
 
+// A pointer release belongs to the control that was pressed down. A
+// disabled Send pressed during preedit must not inherit the ready-to-send
+// handler if the native input method commits on focus loss before release.
+fn composer_send_intent(button: El, composing: bool) -> El {
+    let shell = row()
+        .key(if composing {
+            "send-ime-composing"
+        } else {
+            "send-ime-ready"
+        })
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .child(button);
+    if composing {
+        // The unavailable control should keep the editing field focused, too.
+        shell
+            .preserve_focus_on_press(true)
+            .on_press(|_: &mut State, tx: &mut Tx| tx.live_only())
+    } else {
+        shell
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn disabled_send_does_not_cover_the_latest_reply_with_a_tooltip() {
@@ -1413,15 +1436,22 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| s.send_message());
-    let send = composer_send(
+    let button = composer_send(
         "send",
         "Send",
         enabled,
         s.sending,
         s.send_motion_until.map(|_| s.send_motion_token),
         t,
-    )
-    .on_press(State::send_message);
+    );
+    let send = composer_send_intent(
+        if enabled {
+            button.on_press(State::send_message)
+        } else {
+            button
+        },
+        s.draft.is_composing(),
+    );
     let mut dock = crate::review_motion::surface(
         content(READING_WIDTH)
             .key("composer-dock")
@@ -1687,12 +1717,15 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
     let key = format!("custom-answer-{id}");
     let empty = TextEdit::default();
     let edit = s.fields.get(&key).unwrap_or(&empty);
-    let enabled = !s.busy && !s.sending && !edit.text.trim().is_empty();
+    let enabled = !s.busy && !s.sending && !edit.is_composing() && !edit.text.trim().is_empty();
     let submit = {
         let key = key.clone();
         let id = id.to_owned();
         move |s: &mut State, tx: &mut Tx| {
-            if !s.sending && crate::questions::custom_answer_id(s) == Some(id.as_str()) {
+            if !s.sending
+                && !s.field_is_composing(&key)
+                && crate::questions::custom_answer_id(s) == Some(id.as_str())
+            {
                 let answer = s.field(&key).to_owned();
                 crate::questions::submit_custom_answer(s, tx, &id, &answer);
             }
@@ -1704,6 +1737,7 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             tx.focus("draft", false);
         }
     };
+    let escape_field = key.clone();
     let field = text_input(edit, COMPOSER_BODY)
         .key(key.clone())
         .label("Your answer")
@@ -1725,7 +1759,7 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
         .py(2.0)
         .gap(6.0)
         .on_key_preview(move |s: &mut State, event, tx| {
-            if event.key == Key::Escape && !s.busy {
+            if event.key == Key::Escape && !s.busy && !s.field_is_composing(&escape_field) {
                 cancel(s, tx);
                 return true;
             }
@@ -1739,6 +1773,9 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
                 t,
             )
             .size(32.0, 32.0)
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
+            .press_on_return()
             .disabled(s.busy)
             .on_press(cancel),
         )
@@ -1751,12 +1788,18 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(
-            controls.child(
-                composer_send("send-custom-answer", "Send answer", enabled, false, None, t)
-                    .on_press(submit),
-            ),
-        )
+        .child(controls.child(composer_send_intent(
+            {
+                let button =
+                    composer_send("send-custom-answer", "Send answer", enabled, false, None, t);
+                if enabled {
+                    button.on_press(submit)
+                } else {
+                    button
+                }
+            },
+            edit.is_composing(),
+        )))
 }
 
 // The same inline model is used by prose paragraphs and table cells. A styled
@@ -3343,6 +3386,18 @@ fn delayed_send_scenario(compose_after_send: bool) {
         !rt.state.can_send(),
         "pointer Send must wait for the candidate too"
     );
+    let [x, y, w, h] = rt.presented("send").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sending,
+        "disabled Send must not inherit a release after IME blur"
+    );
+    rt.update(|s, _| s.draft = TextEdit::new("First send"));
+    rt.click("draft");
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.0);
     rt.key(enter());
     rt.frame(0.02);
     assert!(!rt.state.sending, "Return sent before composition finished");
@@ -3641,7 +3696,7 @@ fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
         })
         .headless_runtime((720.0,510.0),rune::Env::default());
     let accept_request = |id: i64| {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let conn = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,
@@ -3653,7 +3708,8 @@ fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
                 Err(e) => panic!("no task GET: {e}"),
             }
         };
-        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        conn.set_nonblocking(false).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(&conn);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -3675,7 +3731,7 @@ fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
         write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     };
     let wait = |rt: &mut rune::Runtime<State>| {
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while rt.state.task_fetch.is_some() {
             assert!(Instant::now() < deadline, "task GET did not complete");
             rt.frame(1.0 / 60.0);
@@ -3763,4 +3819,147 @@ fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
     rt.frame(0.0);
     assert!(rt.find("task-detail").is_none());
     assert_eq!(rt.presented_focus_key(), Some("queued-task-1"));
+}
+
+#[cfg(test)]
+#[test]
+fn custom_answer_waits_for_native_ime_commit_and_cancel_keeps_other_choices_reachable() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            crate::questions::preview_custom_answer(&mut s);
+            s.api = Some(api);
+            s
+        })
+        .headless_runtime((1120., 780.), rune::Env::default());
+    rt.frame(0.0);
+    let key = "custom-answer-interview";
+    let focus_end = |rt: &mut rune::Runtime<State>| {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::End,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+    };
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing(key));
+    assert_eq!(rt.state.field(key), "Product design lead");
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Send answer") && node.is_disabled())
+    );
+    rt.update(|s, tx| {
+        dispatch(
+            s,
+            tx,
+            ComponentAction::SubmitQuestion {
+                session: s.session.clone(),
+                approval_id: "interview".into(),
+                payload: json!({"answers":[{"header":"Role","selected":[],"custom":"old draft"}]}),
+            },
+        );
+    });
+    assert!(!rt.state.busy);
+    let [x, y, w, h] = rt.presented("send-custom-answer").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "pointer must not submit an active candidate"
+    );
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing(key));
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "IME Enter may commit a candidate, but must not submit"
+    );
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        crate::questions::custom_answer_id(&rt.state),
+        Some("interview"),
+        "first Escape belongs to IME candidate"
+    );
+    // Independent explicit Cancel attempt; native navigation may commit a preedit.
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(!rt.state.field_is_composing(key));
+    assert_eq!(rt.state.field(key), "Product design lead");
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.click("cancel-custom-answer");
+    assert!(crate::questions::custom_answer_id(&rt.state).is_none());
+    assert!(!rt.state.field_is_composing(key));
+    assert!(!rt.state.busy, "Cancel never answers the question");
+    // Rune commits a candidate on a non-text pointer press. Preserve whatever
+    // the platform has committed, as the previous Cancel behavior retained
+    // the draft for reopening. The visible reopened text must match the POST.
+    let retained = rt.state.field(key).to_owned();
+    assert!(retained == "Product design lead" || retained == "Product design leadcandidate");
+    rt.click("answer-interview-0-custom");
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit(" II".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit(" II".into()));
+    rt.frame(0.0);
+    let final_text = format!("{retained} II");
+    assert_eq!(rt.state.field(key), final_text);
+    let path = format!(
+        "POST /sessions/{}/approvals/interview/answer HTTP/1.1",
+        rt.state.session
+    );
+    rt.click("send-custom-answer");
+    assert!(rt.state.busy);
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, &path);
+    assert_eq!(payload["answers"][0]["custom"], final_text);
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"answered\":true}",
+    )
+    .unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

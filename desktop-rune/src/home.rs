@@ -263,7 +263,13 @@ fn visible_review(s: &State) -> (Option<String>, Vec<String>) {
     (selected, ids)
 }
 
-pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'static str) -> bool {
+pub(crate) fn begin_resolution(
+    s: &mut State,
+    tx: &mut Tx,
+    id: &str,
+    label: &'static str,
+    event: Option<&crate::api::Event>,
+) -> bool {
     if s.page != Page::Home || s.in_activity() {
         return false;
     }
@@ -282,7 +288,7 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
     let explicitly_selected = s.home_selected.as_deref() == Some(id);
     let queue = collect_queue(s, s.doc("home"));
     let item = queue.iter().find(|item| item.id == id);
-    let summary = item.map_or_else(String::new, receipt_summary);
+    let summary = item.map_or_else(String::new, |item| receipt_summary(item, event));
     let completion = (label == "Approved")
         .then(|| id.strip_prefix("approval:").zip(item))
         .flatten()
@@ -324,11 +330,30 @@ pub(crate) fn begin_resolution(s: &mut State, tx: &mut Tx, id: &str, label: &'st
     true
 }
 
-fn receipt_summary(item: &QueueItem<'_>) -> String {
+fn receipt_summary(item: &QueueItem<'_>, event: Option<&crate::api::Event>) -> String {
     let tool = string(item.data, "tool").to_ascii_lowercase();
     let args = &item.data["args"];
     if is_email_tool(string(item.data, "tool")) || tool == "gmail_create_email_draft" {
-        let (to, subject, _, _, _) = cards::email_origin(item.data);
+        // A child/routine resolution notification carries only id + decision,
+        // not the effective mail arguments. Never present its earlier draft's
+        // address as the confirmed destination after a possible direct edit.
+        let mut edited = None;
+        if let Some(event) = event {
+            if let Some(args) = event.data.get("args_override") {
+                if !args.is_object() {
+                    return "Email".into();
+                }
+                let mut effective = item.data.clone();
+                effective["args"] = args.clone();
+                if !cards::reviewable(&effective) {
+                    return "Email".into();
+                }
+                edited = Some(effective);
+            } else if event.kind == "approval.resolved" && event.data["approved"] == true {
+                return "Email".into();
+            }
+        }
+        let (to, subject, _, _, _) = cards::email_origin(edited.as_ref().unwrap_or(item.data));
         return match (to.is_empty(), subject.is_empty()) {
             (false, false) => format!("Email to {to} · {subject}"),
             (false, true) => format!("Email to {to}"),
@@ -467,7 +492,7 @@ pub fn snooze_menu(t: Theme) -> El {
         menu = menu.child(button(title, t, false).w_full().press_on_return().on_press(
             move |s: &mut State, tx: &mut Tx| {
                 if let Some(key) = s.snooze_target.take() {
-                    begin_resolution(s, tx, &key, "Moved to Later");
+                    begin_resolution(s, tx, &key, "Moved to Later", None);
                     if seconds > 0 {
                         s.snooze_until
                             .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
@@ -2321,4 +2346,61 @@ fn compact_home_focus_ring_stays_inside_the_scroll_clip() {
     assert_eq!(rt.presented_focus_key(), Some("queue-approval:file"));
     assert!(!rt.state.sending);
     assert_eq!(rt.state.snapshot.pending_approvals.len(), 1);
+}
+#[cfg(test)]
+#[test]
+fn approved_email_receipt_never_repeats_a_destination_superseded_by_direct_edit() {
+    for (kind, args_override, expected) in [
+        (
+            "approval.granted",
+            Some(
+                json!({"to":["edited@example.test"],"subject":"Updated subject","body":"Owner's exact message."}),
+            ),
+            "Sent email to edited@example.test · Updated subject",
+        ),
+        ("approval.resolved", None, "Sent email"),
+        (
+            "approval.granted",
+            Some(json!({"subject":"Malformed override"})),
+            "Sent email",
+        ),
+    ] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((1120., 780.), rune::Env::default());
+        rt.frame(0.0);
+        let mut data = json!({"approval_id":"email-jordan","approved":true});
+        if let Some(args) = args_override {
+            data["args_override"] = args;
+        }
+        rt.update(move |s,tx| {
+            let snapshot=Snapshot{
+                pending_approvals:s.snapshot.pending_approvals[1..].to_vec(),
+                transcript:serde_json::from_value(json!([
+                    {"role":"assistant","text":"Delivered.","approval_receipts":[
+                        {"approval_id":"email-jordan","decision":"approved","status":"confirmed","label":"Sent email"}
+                    ]}
+                ])).unwrap(),
+                ..Snapshot::default()
+            };
+            assert!(s.apply_live_event(crate::api::Event{kind:kind.into(),data,seq:1,live:false},Some(snapshot),tx));
+        });
+        for _ in 0..25 {
+            rt.frame(0.016);
+        }
+        let receipt = rt
+            .elements()
+            .into_iter()
+            .find(|node| node.key.as_deref() == Some("home-resolution-receipt"))
+            .unwrap();
+        assert_eq!(
+            receipt.text.as_deref(),
+            Some(expected),
+            "{kind} must report only authoritative final destination"
+        );
+    }
 }

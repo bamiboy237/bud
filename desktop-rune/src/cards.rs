@@ -926,10 +926,22 @@ fn exact_review(id: &str, mut fields: Vec<ReviewField>, t: Theme) -> El {
         }))
 }
 
+// IME preedit is visible but not yet committed into the reviewed argument.
+pub(crate) fn approval_fields_composing(s: &State, item: &Value) -> bool {
+    let id = string(item, "approval_id");
+    (s.flags.contains(&format!("revise-open-{id}"))
+        && s.field_is_composing(&format!("revise-{id}")))
+        || (is_mail(string(item, "tool"))
+            && ["to", "subject", "body"]
+                .iter()
+                .any(|field| s.field_is_composing(&format!("draft-{id}-{field}"))))
+}
+
 pub(crate) fn can_approve(s: &State, item: &Value) -> bool {
     let id = string(item, "approval_id");
     if s.busy
         || s.approval_in_flight.is_some()
+        || approval_fields_composing(s, item)
         || !s.snapshot.pending_approvals.contains(item)
         || !reviewable(item)
         || !s.field(&format!("revise-{id}")).is_empty()
@@ -998,6 +1010,9 @@ fn editable_mail_arg<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
 /// The API receives only changed user-authored fields and the exact original
 /// argument object. The server validates the schema and persists the override.
 fn mail_edit(s: &State, item: &Value) -> Option<Value> {
+    if approval_fields_composing(s, item) {
+        return None;
+    }
     let id = string(item, "approval_id");
     let (to, subject, body, _, _) = email_origin(item);
     let mut edit = serde_json::Map::new();
@@ -1068,6 +1083,7 @@ pub(crate) fn can_approve_with_edit(s: &State, item: &Value, edit: Option<&Value
     let id = string(item, "approval_id");
     !s.busy
         && s.approval_in_flight.is_none()
+        && !approval_fields_composing(s, item)
         && s.snapshot.pending_approvals.contains(item)
         && reviewable(item)
         && s.field(&format!("revise-{id}")).is_empty()
@@ -1344,6 +1360,8 @@ fn toggle_note(s: &mut State, tx: &mut Tx, flag: &str, input: &str) {
         s.flags.insert(flag.to_owned());
     } else if !s.flags.remove(flag) {
         s.flags.insert(flag.to_owned());
+    } else {
+        s.cancel_field_composition(input);
     }
     if s.flags.contains(flag) {
         tx.focus(input.to_owned(), false);
@@ -1371,6 +1389,15 @@ pub(crate) fn approval_button(title: &str, t: Theme, enabled: bool) -> El {
     button(title, palette, true).help(title).disabled(!enabled)
 }
 
+// A disabled native control must not acquire a later enabled press handler
+// when blur commits an IME candidate between pointer-down and pointer-up.
+pub(crate) fn review_intent_button(button: El, key: &str, enabled: bool) -> El {
+    row()
+        .key(format!("{key}-intent-{enabled}"))
+        .preserve_focus_on_press(!enabled)
+        .child(button)
+}
+
 fn directly_approve(
     s: &State,
     item: &Value,
@@ -1392,6 +1419,7 @@ fn directly_approve(
         item.to_string(),
         remember,
         edit.as_ref().map(Value::to_string),
+        approval_fields_composing(s, &item),
     )
         .hash(&mut revision);
     let control = if send_icon {
@@ -1404,11 +1432,15 @@ fn directly_approve(
     };
     row()
         .key(format!("{key}-revision-{:x}", revision.finish()))
-        .child(control.on_press(move |s: &mut State, tx: &mut Tx| {
-            if !tx.key_repeat() {
-                approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
-            }
-        }))
+        .child(if enabled {
+            control.on_press(move |s: &mut State, tx: &mut Tx| {
+                if !tx.key_repeat() {
+                    approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
+                }
+            })
+        } else {
+            control
+        })
 }
 
 fn confirmed_action(
@@ -1425,7 +1457,12 @@ fn confirmed_action(
     let item = item.clone();
     let enabled = can_approve_with_edit(s, &item, edit.as_ref());
     let mut revision = DefaultHasher::new();
-    (item.to_string(), edit.as_ref().map(Value::to_string)).hash(&mut revision);
+    (
+        item.to_string(),
+        edit.as_ref().map(Value::to_string),
+        approval_fields_composing(s, &item),
+    )
+        .hash(&mut revision);
     let revision = revision.finish();
     let flag = format!(
         "confirm:{}:{}:{revision:x}:{remember}",
@@ -1448,7 +1485,7 @@ fn confirmed_action(
                     .key(confirm)
                     .press_on_return()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if !tx.key_repeat() && s.flags.remove(&finish) {
+                        if enabled && !tx.key_repeat() && s.flags.remove(&finish) {
                             approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
                         }
                     }),
@@ -1466,8 +1503,12 @@ fn confirmed_action(
     let guard = crate::motion_hold::Guard::new(s, &key, &flag, &item).with_mail_edit(edit.clone());
     let keyboard_guard = guard.clone();
     let click_guard = guard.clone();
+    let control = crate::motion_hold::control(s, t, title, hold_title, &guard);
+    if !enabled {
+        return row().key(path).child(control);
+    }
     row().key(path).child(
-        crate::motion_hold::control(s, t, title, hold_title, &guard)
+        control
             .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
                 if crate::motion_hold::complete(s, &guard) {
                     s.flags.remove(&flag);
@@ -1674,7 +1715,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         body_col = mail_review_details(body_col, &effective, t);
     } else if !edited {
         body_col = mail_review_details(body_col, item, t);
-    } else {
+    } else if !approval_fields_composing(s, item) {
         body_col = body_col.child(
             label(
                 "Check the edited address or message before sending.",
@@ -1687,12 +1728,36 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     }
     if rev_open {
         let rev_txt = s.field(&rev_input_key).to_owned();
+        let note_enabled =
+            !edited && !locked && !rev_txt.is_empty() && !approval_fields_composing(s, item);
         let (s_rev, id_rev, r_key, r_open) = (
             s.session.clone(),
             id.to_owned(),
             rev_input_key.clone(),
             rev_open_key.clone(),
         );
+        let button = approval_button("Send note", t, note_enabled)
+            .key(format!("email-note-{id}"))
+            .press_on_return();
+        let button = if note_enabled {
+            button.on_press(move |st: &mut State, tx: &mut Tx| {
+                if st.busy || st.approval_in_flight.is_some() {
+                    return;
+                }
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::ReviseAction {
+                        session: s_rev.clone(),
+                        approval_id: id_rev.clone(),
+                        text: rev_txt.clone(),
+                        clear_keys: vec![r_key.clone(), r_open.clone()],
+                    },
+                );
+            })
+        } else {
+            button
+        };
         body_col = body_col.child(
             row()
                 .key(format!("email-note-row-{id}"))
@@ -1707,26 +1772,11 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         .single_line()
                         .disabled(locked),
                 )
-                .child(
-                    approval_button("Send note", t, !edited && !locked && !rev_txt.is_empty())
-                        .key(format!("email-note-{id}"))
-                        .press_on_return()
-                        .on_press(move |st: &mut State, tx: &mut Tx| {
-                            if st.busy || st.approval_in_flight.is_some() {
-                                return;
-                            }
-                            dispatch(
-                                st,
-                                tx,
-                                ComponentAction::ReviseAction {
-                                    session: s_rev.clone(),
-                                    approval_id: id_rev.clone(),
-                                    text: rev_txt.clone(),
-                                    clear_keys: vec![r_key.clone(), r_open.clone()],
-                                },
-                            );
-                        }),
-                ),
+                .child(review_intent_button(
+                    button,
+                    &format!("mail-note-{id}"),
+                    note_enabled,
+                )),
         );
     }
 
@@ -2121,12 +2171,30 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
 
     if rev_open {
         let rev_txt = s.field(&rev_input_key).to_owned();
+        let note_enabled = !locked && !rev_txt.is_empty() && !approval_fields_composing(s, item);
         let (s_rev, id_rev, r_key, r_open) = (
             s.session.clone(),
             id.to_owned(),
             rev_input_key.clone(),
             rev_open_key.clone(),
         );
+        let button = approval_button("Send note", t, note_enabled).press_on_return();
+        let button = if note_enabled {
+            button.on_press(move |st: &mut State, tx: &mut Tx| {
+                dispatch(
+                    st,
+                    tx,
+                    ComponentAction::ReviseAction {
+                        session: s_rev.clone(),
+                        approval_id: id_rev.clone(),
+                        text: rev_txt.clone(),
+                        clear_keys: vec![r_key.clone(), r_open.clone()],
+                    },
+                );
+            })
+        } else {
+            button
+        };
         let mut drawer = col()
             .key(format!("approval-note-{id}"))
             .w_full()
@@ -2150,22 +2218,11 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                         .single_line()
                         .read_only(locked),
                     )
-                    .child(
-                        approval_button("Send note", t, !locked && !rev_txt.is_empty())
-                            .press_on_return()
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                dispatch(
-                                    st,
-                                    tx,
-                                    ComponentAction::ReviseAction {
-                                        session: s_rev.clone(),
-                                        approval_id: id_rev.clone(),
-                                        text: rev_txt.clone(),
-                                        clear_keys: vec![r_key.clone(), r_open.clone()],
-                                    },
-                                );
-                            }),
-                    ),
+                    .child(review_intent_button(
+                        button,
+                        &format!("approval-note-{id}"),
+                        note_enabled,
+                    )),
             );
         if grantable {
             let rk = rem_key.clone();
@@ -3380,4 +3437,228 @@ fn standalone_mail_header_body_and_send_fit_in_short_window() {
             "header, exact-body viewport, send and composer must fit simultaneously (header={hy}, body={by}/{bh}, send={sy}/{sh}, composer={cy})"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn exact_mail_waits_for_native_ime_commit_for_each_editable_field() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    for (field, committed) in [("to", "x"), ("subject", " updated"), ("body", " updated")] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let item = serde_json::json!({"approval_id":"ime-mail","tool":"send_email","args":{"to":["recipient@example.test"],"subject":"Draft","body":"Original body."}});
+        let original = match field {
+            "to" => "recipient@example.test",
+            "subject" => "Draft",
+            _ => "Original body.",
+        };
+        let mut rt = app
+            .init(move || {
+                let mut s = State::with_handle(handle);
+                crate::chat::preview_empty(&mut s);
+                s.api = Some(api);
+                s.snapshot.pending_approvals = vec![item];
+                s
+            })
+            .headless_runtime((1120., 780.), rune::Env::default());
+        rt.frame(0.0);
+        let key = format!("draft-ime-mail-{field}");
+        let focus_end = |rt: &mut rune::Runtime<State>| {
+            rt.update(|_, tx| tx.focus(key.clone(), true));
+            rt.frame(0.0);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::End,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+        };
+        focus_end(&mut rt);
+        rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+        rt.frame(0.0);
+        assert!(
+            rt.state.fields[&key].is_composing(),
+            "native field is composing"
+        );
+        assert_eq!(rt.state.fields[&key].text, original);
+        assert!(!can_approve(
+            &rt.state,
+            &rt.state.snapshot.pending_approvals[0]
+        ));
+        assert!(mail_edit(&rt.state, &rt.state.snapshot.pending_approvals[0]).is_none());
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Send email") && node.is_disabled())
+        );
+        // Direct invocation of the approval dispatch cannot bypass the UI guard either.
+        rt.update(|s,tx| {
+            dispatch(s,tx,ComponentAction::ApproveAction {
+                session:s.session.clone(),approval_id:"ime-mail".into(),remember:false
+            });
+            dispatch(s,tx,ComponentAction::ApproveEditedMail {
+                session:s.session.clone(),approval_id:"ime-mail".into(),
+                edit:serde_json::json!({"body":"should not send","original_args":s.snapshot.pending_approvals[0]["args"]})
+            });
+        });
+        assert!(!rt.state.busy);
+        assert!(rt.state.approval_in_flight.is_none());
+        // Click while the candidate is still active, not after Enter commits it.
+        let [x, y, w, h] = rt.presented("email-send-ime-mail").unwrap().0;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.busy,
+            "pointer released pending IME must not dispatch"
+        );
+        // Start an independent keyboard attempt: some IMEs commit on focus loss.
+        rt.update(|s, _| {
+            s.fields.insert(key.clone(), TextEdit::new(original));
+        });
+        focus_end(&mut rt);
+        rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+        rt.frame(0.0);
+        assert!(rt.state.field_is_composing(&key));
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(
+            !rt.state.busy,
+            "the candidate's Enter must not submit an email"
+        );
+        rt.update(|s, _| {
+            s.fields.insert(key.clone(), TextEdit::new(original));
+        });
+        focus_end(&mut rt);
+        // Canceling a candidate retains the exact original value and permits review.
+        rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+        rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        rt.frame(0.0);
+        assert!(!rt.state.fields[&key].is_composing());
+        assert_eq!(rt.state.fields[&key].text, original);
+        assert!(can_approve(
+            &rt.state,
+            &rt.state.snapshot.pending_approvals[0]
+        ));
+        // Now commit real owner text and send the exact edited request to a local test listener.
+        rt.ime(rune::Ime::Preedit(committed.into(), None, Vec::new()));
+        rt.ime(rune::Ime::Commit(committed.into()));
+        rt.frame(0.0);
+        let exact = format!("{original}{committed}");
+        assert_eq!(rt.state.fields[&key].text, exact);
+        let item = &rt.state.snapshot.pending_approvals[0];
+        let edit = mail_edit(&rt.state, item).unwrap();
+        assert!(can_approve_with_edit(&rt.state, item, Some(&edit)));
+        assert_eq!(edit[field], exact);
+        rt.click("email-send-ime-mail");
+        assert!(rt.state.busy);
+        let (mut conn, payload) = crate::actions::take_test_post(
+            &listener,
+            "POST /sessions/empty-conversation/approvals/ime-mail HTTP/1.1",
+        );
+        assert_eq!(payload["approved"], true);
+        assert_eq!(payload["email_edit"][field], exact);
+        assert_eq!(
+            payload["email_edit"]["original_args"]["body"],
+            "Original body."
+        );
+        conn.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"applied\":true}",
+        )
+        .unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn heightened_email_confirmation_cannot_arm_while_native_ime_is_composing() {
+    let mut rt=crate::app().init(|| {
+        let mut s=State::default();
+        crate::chat::preview_empty(&mut s);
+        s.snapshot.pending_approvals=vec![serde_json::json!({
+            "approval_id":"ime-high","tool":"send_email","review":{"risk":"high","concern":"exfiltration"},
+            "args":{"to":["recipient@example.test"],"subject":"Draft","body":"Original body."}
+        })];
+        s
+    }).headless_runtime((1120.,780.),rune::Env::default());
+    rt.frame(0.0);
+    rt.click("email-send-ime-high");
+    assert!(rt.find("email-send-ime-high-confirm").is_some());
+    rt.click("draft-ime-high-body");
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing("draft-ime-high-body"));
+    assert!(rt.find("email-send-ime-high-confirm").is_none());
+    let [x, y, w, h] = rt.presented("email-send-ime-high").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.7);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(rt.find("email-send-ime-high-confirm").is_none());
+    assert!(rt.state.approval_in_flight.is_none());
+    assert!(
+        rt.state.error.is_none(),
+        "disabled hold must not attempt approval"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn email_note_cannot_submit_on_pointer_blur_during_native_ime_preedit() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt=app.init(move || {
+        let mut s=State::with_handle(handle);
+        s.api=Some(api);
+        crate::chat::preview_empty(&mut s);
+        s.snapshot.pending_approvals=vec![serde_json::json!({
+            "approval_id":"ime-note","tool":"send_email","args":{"to":["recipient@example.test"],"subject":"Draft","body":"Original body."}
+        })];
+        s.flags.insert("revise-open-ime-note".into());
+        s.fields.insert("revise-ime-note".into(),TextEdit::new("Please adjust the subject"));
+        s
+    }).headless_runtime((1120.,780.),rune::Env::default());
+    rt.frame(0.0);
+    rt.click("revise-ime-note");
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing("revise-ime-note"));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Send note") && node.is_disabled())
+    );
+    let [x, y, w, h] = rt.presented("email-note-ime-note").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    if rt.state.field_is_composing("revise-ime-note") {
+        rt.ime(rune::Ime::Commit(" committed".into()));
+        rt.frame(0.0);
+    }
+    assert!(!rt.state.field_is_composing("revise-ime-note"));
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "disabled Send note must not dispatch an earlier draft after preedit blur"
+    );
 }
