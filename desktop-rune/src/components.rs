@@ -82,7 +82,6 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
         return preview;
     }
     let status_col = t.lifecycle_color(spec.status.as_str());
-    let status_badge = badge(spec.status.label(), status_col, t);
     let mut ctx = RenderCtx {
         spec: &spec,
         state: s,
@@ -109,12 +108,16 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
 
     let mut header_tail = row().gap(6.0).items_center().shrink_by(0.0);
     if let Some(tid) = spec.task_id {
-        header_tail = header_tail.child(label(format!("Task #{tid}"), MICRO, t.muted));
+        header_tail = header_tail.child(label(format!("Task #{tid}"), MICRO, t.secondary));
     }
     if spec.revision > 1 {
-        header_tail = header_tail.child(label(format!("v{}", spec.revision), MICRO, t.muted));
+        header_tail = header_tail.child(label(format!("v{}", spec.revision), MICRO, t.secondary));
     }
-    header_tail = header_tail.child(status_badge);
+    // A completed result is the surface's resting state, not an exception
+    // that needs a badge. Review / failure states retain their explicit status.
+    if spec.status != LifecycleState::Completed {
+        header_tail = header_tail.child(badge(spec.status.label(), status_col, t));
+    }
 
     let extra_meta = (
         spec.summary.as_deref(),
@@ -301,7 +304,11 @@ impl RenderCtx<'_> {
                     .gap(t.space.xs)
                     .radius(t.radius.lg)
                     .fill(t.well)
-                    .child(label(title, MICRO, t.muted).truncate_fade())
+                    .child(
+                        label(title, MICRO, t.secondary)
+                            .truncate_fade()
+                            .help_when_truncated(title.clone()),
+                    )
                     .child(label(value, KPI, t.ink).truncate_fade());
                 if let Some(d) = delta {
                     out = out.child(row().w_full().child(badge(
@@ -436,7 +443,7 @@ impl RenderCtx<'_> {
             .gap(5.0)
             .children(items.iter().enumerate().map(|(idx, item)| {
                 let val = format!(
-                    "{} · {:.0}%",
+                    "{} ({:.0}%)",
                     fmt_val(item.value, unit),
                     (item.value / total) * 100.0
                 );
@@ -464,11 +471,11 @@ impl RenderCtx<'_> {
                 columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.muted)),
+                    .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.secondary)),
             );
         let mut tbl = col().w_full().child(hdr);
         if rows.is_empty() {
-            tbl = tbl.child(label("No entries.", META, t.muted).px(10.0).py(10.0));
+            tbl = tbl.child(label("No entries.", META, t.secondary).px(10.0).py(10.0));
         }
         for (idx, cells) in rows.iter().enumerate() {
             if idx > 0 {
@@ -495,7 +502,7 @@ impl RenderCtx<'_> {
                 .w_full()
                 .gap(5.0)
                 .child(tbl)
-                .child(label(c, META, t.muted)),
+                .child(label(c, META, t.secondary)),
             None => tbl,
         }
     }
@@ -551,7 +558,7 @@ impl RenderCtx<'_> {
                 row()
                     .w_full()
                     .items_center()
-                    .child(label(range, META, t.muted).grow(1.0))
+                    .child(label(range, META, t.secondary).grow(1.0))
                     .child(label(format!("Latest {last}"), TABULAR, t.ink)),
             );
         }
@@ -664,7 +671,11 @@ impl RenderCtx<'_> {
                         .min_w(0.0)
                         .gap(1.0)
                         .child(label(title, LABEL, t.ink).truncate_fade())
-                        .child(label(path, MICRO.mono(), t.muted).truncate_fade()),
+                        .child(
+                            label(path, MICRO.mono(), t.secondary)
+                                .truncate_fade()
+                                .help_when_truncated(path.to_owned()),
+                        ),
                 )
                 .child(
                     row()
@@ -818,7 +829,14 @@ impl RenderCtx<'_> {
                 .child(indicator)
                 .child(copy);
             if let Some(detail) = opt.detail.as_deref() {
-                row_el = row_el.child(label(detail, META, t.muted).shrink_by(0.0));
+                row_el = row_el.child(
+                    label(
+                        detail,
+                        META,
+                        if opt.disabled { t.muted } else { t.secondary },
+                    )
+                    .shrink_by(0.0),
+                );
             }
             row_el = row_el.on_press(move |st: &mut State, tx: &mut Tx| {
                 st.flags.remove(&skip_flag);
@@ -898,7 +916,11 @@ impl RenderCtx<'_> {
                     .py(10.0)
                     .radius(t.radius.md)
                     .fill(t.well)
-                    .child(label("Nothing scheduled for this window.", META, t.muted)),
+                    .child(label(
+                        "Nothing scheduled for this window.",
+                        META,
+                        t.secondary,
+                    )),
             );
         }
         for ev in items {
@@ -941,12 +963,12 @@ impl RenderCtx<'_> {
                         .child(badge(status_label, status_color, t)),
                 )
                 .child(
-                    label(meta_parts.join(" · "), META, t.secondary)
+                    label(meta_parts.join(", "), META, t.secondary)
                         .w_full()
                         .wrap_anywhere(),
                 );
             if let Some(summary) = ev.summary.as_deref() {
-                detail = detail.child(label(summary, META, t.muted).w_full().wrap_anywhere());
+                detail = detail.child(label(summary, META, t.secondary).w_full().wrap_anywhere());
             }
             if !self.state.in_activity() && matches!(ev.status.as_str(), "confirmed" | "tentative")
             {
@@ -1018,7 +1040,7 @@ impl RenderCtx<'_> {
                     .py(10.0)
                     .radius(t.radius.md)
                     .fill(t.well)
-                    .child(label("No photos in this set.", META, t.muted)),
+                    .child(label("No photos in this set.", META, t.secondary)),
             );
         }
 
@@ -1043,20 +1065,39 @@ impl RenderCtx<'_> {
                     .border(1.0, if picked { t.accent } else { t.rule })
                     .child(
                         row()
+                            .key(format!("{group_key}-placeholder-{idx}"))
                             .w_full()
                             .h(58.0)
+                            .min_w(0.0)
                             .radius(t.radius.md)
+                            .clip_rounded(t.radius.md)
                             .fill(t.card)
-                            .center()
+                            .items_center()
+                            .px(8.0)
                             .gap(6.0)
                             .child(catalog_icon("image", t.icon.md, t.secondary))
-                            .child(label(
-                                photo.metadata.as_deref().unwrap_or(&photo.path),
-                                MICRO,
-                                t.muted,
-                            )),
+                            .child(
+                                label(
+                                    photo.metadata.as_deref().unwrap_or(&photo.path),
+                                    MICRO,
+                                    t.secondary,
+                                )
+                                .key(format!("{group_key}-metadata-{idx}"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate_fade()
+                                .help_when_truncated(
+                                    photo.metadata.as_deref().unwrap_or(&photo.path),
+                                ),
+                            ),
                     )
-                    .child(label(&photo.title, LABEL, t.ink).truncate_fade());
+                    .child(
+                        label(&photo.title, LABEL, t.ink)
+                            .w_full()
+                            .min_w(0.0)
+                            .truncate_fade()
+                            .help_when_truncated(&photo.title),
+                    );
                 if let Some(cap) = photo.caption.as_deref() {
                     tile = tile.child(label(cap, META, t.secondary).w_full().wrap_anywhere());
                 }
@@ -1067,6 +1108,14 @@ impl RenderCtx<'_> {
                         .items_center()
                         .child(
                             inline(if picked { "Selected" } else { "Select" }, t)
+                                .key(format!("{group_key}-select-{idx}"))
+                                .label(format!(
+                                    "{} {}",
+                                    if picked { "Deselect" } else { "Select" },
+                                    photo.path
+                                ))
+                                .checked(picked)
+                                .press_on_return()
                                 .h(24.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
                                     st.choices
@@ -1086,11 +1135,12 @@ impl RenderCtx<'_> {
                         .child(space())
                         .child(
                             crate::theme::catalog_ghost_icon(
-                                "Open",
-                                "Open file",
+                                format!("{group_key}-open-{idx}"),
+                                format!("Open {}", photo.path),
                                 "external-link",
                                 t,
                             )
+                            .press_on_return()
                             .disabled(self.state.busy)
                             .on_press(
                                 move |st: &mut State, tx: &mut Tx| {
@@ -1106,11 +1156,12 @@ impl RenderCtx<'_> {
                         )
                         .child(
                             crate::theme::catalog_ghost_icon(
-                                "Reveal",
-                                "Show in Finder",
+                                format!("{group_key}-reveal-{idx}"),
+                                format!("Show {} in Finder", photo.path),
                                 "folder-open",
                                 t,
                             )
+                            .press_on_return()
                             .disabled(self.state.busy)
                             .on_press(
                                 move |st: &mut State, tx: &mut Tx| {
@@ -1230,7 +1281,7 @@ fn receipt_status(decision: &str, status: &str) -> (&'static str, &'static str) 
         ("approved", "confirmed") => ("Confirmed", "shield-check"),
         ("expired", _) => ("Expired", "clock-3"),
         ("denied", _) | (_, "denied") => ("Declined", "circle-x"),
-        ("approved", _) => ("Approved · unconfirmed", "clock-3"),
+        ("approved", _) => ("Approved, unconfirmed", "clock-3"),
         _ => ("Recorded", "clock-3"),
     }
 }
@@ -1266,7 +1317,7 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
         )
         .child(label(status_text, META, tone).shrink_by(0.0));
     let head = if detail.is_some() || timestamp.is_some() {
-        action(&format!("{} · {status_text}", view.title), t)
+        action(&format!("{}, {status_text}", view.title), t)
             .key(format!("{}-details", view.key))
             .w_full()
             .min_h(28.0)
@@ -1302,7 +1353,7 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
         if let Some(at) = timestamp {
             receipt = receipt.child(
                 label(
-                    format!("Decision · {}", at.format("%b %-d, %Y · %-I:%M %p %:z")),
+                    format!("Decision: {}", at.format("%b %-d, %Y, %-I:%M %p %:z")),
                     META,
                     t.secondary,
                 )
@@ -1430,6 +1481,34 @@ pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
         )
 }
 
+/// A completed job has stopped working; only its filed outcome says what
+/// it delivered. Keep earlier reports with no outcome neutral.
+pub(crate) fn task_status(task: &Value, t: Theme) -> (&'static str, Color) {
+    match string(task, "status") {
+        "completed" => match string(task, "outcome") {
+            "delivered" if task["outcome_checked"].as_bool() == Some(true) => ("Delivered", t.good),
+            "delivered" => ("Reported delivered", t.secondary),
+            "partly_delivered" if task["outcome_checked"].as_bool() == Some(true) => {
+                ("Partly delivered", t.warn)
+            }
+            "partly_delivered" => ("Reported partial delivery", t.warn),
+            "not_delivered" => ("Not delivered", t.warn),
+            _ => ("Finished", t.secondary),
+        },
+        "queued" => ("Queued", t.secondary),
+        "paused" => ("Paused", t.warn),
+        "running" => ("Working", t.accent),
+        "awaiting_approval" => ("Needs approval", t.warn),
+        "awaiting_input" | "needs_you" => ("Needs input", t.warn),
+        "needs_review" => ("Needs review", t.warn),
+        "stopping" => ("Stopping", t.secondary),
+        "failed" => ("Failed", t.error),
+        "cancelled" => ("Cancelled", t.secondary),
+        "interrupted" => ("Interrupted", t.warn),
+        _ => ("Status unavailable", t.secondary),
+    }
+}
+
 pub fn task_bar(s: &State, t: Theme) -> Option<El> {
     if s.snapshot.background_items.is_empty() && s.snapshot.tasks.is_empty() {
         return None;
@@ -1458,7 +1537,7 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
                     .min_w(0.0)
                     .truncate_fade(),
             )
-            .child(label(Theme::lifecycle_label(status), META, t.muted).shrink_by(0.0));
+            .child(label(Theme::lifecycle_label(status), META, t.secondary).shrink_by(0.0));
         if item_id > 0 {
             bar = bar.child(
                 inline("Cancel task", t)
@@ -1478,14 +1557,16 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
             .or_else(|| task["title"].as_str())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("Queued request");
-        let task_status = task["status"]
-            .as_str()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(s.snapshot.status.as_str());
+        let (status, tone) = task_status(task, t);
         let bar = if let Some(tid) = task["task_id"].as_i64().filter(|id| *id > 0) {
-            action(text, t)
+            action(&format!("{text}, {status}"), t)
                 .key(format!("queued-task-{tid}"))
-                .on_press(move |s: &mut State| crate::chat::open_task(s, tid))
+                .help(format!("{text}: {status}"))
+                .press_on_return()
+                .disabled(s.task_fetch.is_some_and(|(_, id)| id == tid))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    crate::chat::open_task(s, tid, tx.by_keys())
+                })
         } else {
             row().key(format!("queued-task-missing-{idx}"))
         };
@@ -1497,14 +1578,18 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
                 .radius(t.radius.md)
                 .fill(t.well)
                 .items_center()
-                .child(dot(t.lifecycle_color(task_status), 6.0))
+                .child(dot(tone, 6.0).key("task-status-mark"))
                 .child(
                     label(text, META, t.ink)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate_fade(),
                 )
-                .child(label(Theme::lifecycle_label(task_status), MICRO, t.muted).shrink_by(0.0)),
+                .child(
+                    label(status, MICRO, t.secondary)
+                        .key("task-status-label")
+                        .shrink_by(0.0),
+                ),
         );
     }
     Some(list)
@@ -1516,6 +1601,54 @@ mod tests {
     use crate::state::Page;
     use rune::Env;
     use serde_json::json;
+
+    #[test]
+    fn task_status_uses_filed_outcome_only_for_finished_jobs() {
+        for palette in ["studio", "paper", "stone"] {
+            for mode in ["light", "dark"] {
+                let t = crate::theme::Theme::new(&json!({"theme":palette,"mode":mode}), false);
+                for (status, outcome, expected, color) in [
+                    ("completed", "delivered", "Delivered", t.good),
+                    ("completed", "partly_delivered", "Partly delivered", t.warn),
+                    ("completed", "not_delivered", "Not delivered", t.warn),
+                    ("completed", "", "Finished", t.secondary),
+                    ("completed", "unrecognized", "Finished", t.secondary),
+                    ("queued", "delivered", "Queued", t.secondary),
+                    ("running", "not_delivered", "Working", t.accent),
+                    ("paused", "not_delivered", "Paused", t.warn),
+                    ("awaiting_approval", "", "Needs approval", t.warn),
+                    ("needs_review", "", "Needs review", t.warn),
+                    ("failed", "delivered", "Failed", t.error),
+                    ("cancelled", "delivered", "Cancelled", t.secondary),
+                    ("", "delivered", "Status unavailable", t.secondary),
+                ] {
+                    assert_eq!(
+                        super::task_status(
+                            &json!({"status":status,"outcome":outcome,"outcome_checked":true}),
+                            t
+                        ),
+                        (expected, color)
+                    );
+                }
+                for checked in [serde_json::Value::Bool(false), serde_json::Value::Null] {
+                    assert_eq!(
+                        super::task_status(
+                            &json!({"status":"completed","outcome":"delivered","outcome_checked":checked}),
+                            t
+                        ),
+                        ("Reported delivered", t.secondary)
+                    );
+                    assert_eq!(
+                        super::task_status(
+                            &json!({"status":"completed","outcome":"partly_delivered","outcome_checked":checked}),
+                            t
+                        ),
+                        ("Reported partial delivery", t.warn)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_native_receipts_with_a_current_session_grant_offer_undo() {
@@ -1640,5 +1773,61 @@ mod tests {
             .headless_runtime((720.0, 510.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("surface-fallback").is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn photo_selection_metadata_cannot_bleed_past_tile_after_returning_from_review() {
+    let path = format!("Saturday/{}.jpg", "a".repeat(150));
+    for size in [(720., 510.), (1120., 780.)] {
+        let long = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                crate::decisions::preview_photo_review(&mut s);
+                s.snapshot.surfaces[0]["root"]["items"][0]["path"] = serde_json::json!(long);
+                s.snapshot.surfaces[0]["root"]["items"][0]["title"] = serde_json::json!(
+                    "Very long international research conference photo from an overnight experiment"
+                );
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.click("share-preview-saturday-photos-1-back");
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let group = "saturday-photos-1";
+        rt.update(|_, tx| tx.scroll_into_view(format!("{group}-item-0")));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [x, _, w, _] = rt.presented(&format!("{group}-placeholder-0")).unwrap().0;
+        let [mx, _, mw, _] = rt.presented(&format!("{group}-metadata-0")).unwrap().0;
+        assert!(
+            mx >= x && mx + mw <= x + w + 0.5,
+            "metadata escaped its tile: {mx}/{mw} vs {x}/{w}"
+        );
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(format!("Open {path}").as_str()))
+        );
+        if let Ok(dir) = std::env::var("BUD_PHOTO_PROOF_DIR") {
+            rt.set_viewport(size, 2.0);
+            let dims = (size.0 as u32 * 2, size.1 as u32 * 2);
+            let pixels = crate::cpu_frame(&mut rt, dims).unwrap();
+            rune::render::write_png(
+                &std::path::Path::new(&dir).join(format!("photo-selection-worst-{}.png", size.0)),
+                dims.0,
+                dims.1,
+                &pixels,
+            )
+            .unwrap();
+        }
     }
 }

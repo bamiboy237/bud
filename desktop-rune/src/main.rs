@@ -40,7 +40,7 @@ use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 #[cfg(test)]
 use state::string;
-use state::{Page, State, items};
+use state::{Page, State};
 use theme::{
     BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, icon_button, label, space,
 };
@@ -67,7 +67,14 @@ pub(crate) fn cue_rail_motion(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
-fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
+fn nav_icon(
+    s: &State,
+    t: Theme,
+    title: &str,
+    glyph: &str,
+    page: Page,
+    increased_contrast: bool,
+) -> El {
     let active = s.page == page && (page != Page::Chat || !s.in_activity());
     let mut control = if page == Page::Settings {
         settings::icon_control(s, t, title, title, "sliders-horizontal", glyph)
@@ -102,7 +109,18 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
         icon_button(title, mark, t, active)
     }
     .press_on_return()
+    // The selected route is a no-op; its pointer press must not blur a field
+    // (including a secure key or private takeover input) either.
+    .preserve_focus_on_press(
+        s.page == page && (page == Page::Settings || page == Page::Browser && !s.onboarding_open),
+    )
     .on_press(move |s: &mut State, tx: &mut Tx| {
+        // Reselecting Browser or Settings is not Refresh or Back. Keep
+        // unsent fields and the current surface until an explicit departure.
+        if s.page == page && (page == Page::Settings || page == Page::Browser && !s.onboarding_open)
+        {
+            return;
+        }
         if matches!(page, Page::Home | Page::Chat) && s.in_activity() {
             s.open_primary_page_from_rail(page);
             return;
@@ -114,12 +132,18 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
             cue_rail_motion(s, tx, page);
         }
     });
+    // Increase Contrast deliberately flattens inactive/active glyph ink.
+    // Retain a visible selected cue without changing the normal rail style.
+    if increased_contrast && active {
+        control = control.border(1.0, t.ink);
+    }
     if page == Page::Routines {
-        let list = items(&s.doc("routines")["routines"]);
-        let n = if list.is_empty() {
-            s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
-        } else {
+        // An authoritative empty collection means no reviews. Home's summary
+        // is a fallback only until the routine inventory has been hydrated.
+        let n = if let Some(list) = s.doc("routines")["routines"].as_array() {
             list.iter().filter(|r| routines::needs_review(r)).count() as u64
+        } else {
+            s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
         };
         if n > 0 {
             let status = format!(
@@ -162,7 +186,7 @@ fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
-fn sidebar(s: &State, t: Theme) -> El {
+fn sidebar(s: &State, t: Theme, increased_contrast: bool) -> El {
     let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
     review_motion::surface(
         col()
@@ -174,16 +198,30 @@ fn sidebar(s: &State, t: Theme) -> El {
             .gap(4.0)
             .items_center()
             .fill(t.rail)
-            .child(nav_icon(s, t, "Home", HOME, Page::Home))
-            .child(nav_icon(s, t, "Chat", CHAT, Page::Chat))
-            .child(nav_icon(s, t, "Routines", ROUTINES, Page::Routines))
+            .child(nav_icon(s, t, "Home", HOME, Page::Home, increased_contrast))
+            .child(nav_icon(s, t, "Chat", CHAT, Page::Chat, increased_contrast))
+            .child(nav_icon(
+                s,
+                t,
+                "Routines",
+                ROUTINES,
+                Page::Routines,
+                increased_contrast,
+            ))
             .child(if show_browser {
-                nav_icon(s, t, "Browser", BROWSER, Page::Browser)
+                nav_icon(s, t, "Browser", BROWSER, Page::Browser, increased_contrast)
             } else {
                 rune::el().key("browser-route-space")
             })
             .child(space().key("sidebar-spacer"))
-            .child(nav_icon(s, t, "Settings", SETTINGS, Page::Settings)),
+            .child(nav_icon(
+                s,
+                t,
+                "Settings",
+                SETTINGS,
+                Page::Settings,
+                increased_contrast,
+            )),
         t,
     )
 }
@@ -191,12 +229,13 @@ fn sidebar(s: &State, t: Theme) -> El {
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let appearance = &s.doc("settings")["appearance"];
     let theme = Theme::new(appearance, cx.system_dark()).compact_workspace();
-    let t = theme.accessibility(
+    let mut t = theme.accessibility(
         cx.system_reduced_motion(),
         cx.system_reduced_transparency(),
         cx.system_increased_contrast(),
     );
     let (width, height) = cx.window_size();
+    t.short_viewport = height < 600.0;
     let page = if s.session.is_empty() {
         col()
             .key("connection")
@@ -214,7 +253,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.page {
             Page::Home => home::view(s, t, width < 840.0).key("home-page"),
-            Page::Chat => chat::view(s, t, height).key("chat-page"),
+            Page::Chat => chat::view(s, t, width, height).key("chat-page"),
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
@@ -239,7 +278,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             backdrop::surface(appearance["backdrop"].as_str().unwrap_or("plain"), t, false)
                 .map(|el| el.key("workspace-backdrop"))
         })
-        .child(page);
+        // A route change is an immediate content boundary. Never retain the
+        // outgoing page's private pixels; motion belongs to the selected rail
+        // icon and to transitions within the current page.
+        .child(
+            page.transition(rune::Transition::none())
+                .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT),
+        );
     panel = review_motion::surface(panel, t);
     if !chat::has_primary_composer(s) {
         if let Some((_, accepted)) = &s.approval_in_flight {
@@ -249,15 +294,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .px(18.0)
                     .py(6.0)
-                    .child(label(
-                        if *accepted {
-                            "Approval received. Waiting for the result…"
-                        } else {
-                            "Submitting approval…"
-                        },
-                        META,
-                        t.secondary,
-                    )),
+                    .child(
+                        label(
+                            if *accepted {
+                                "Approval received. Waiting for the result…"
+                            } else {
+                                "Submitting approval…"
+                            },
+                            META,
+                            t.secondary,
+                        )
+                        .role("status")
+                        .w_full()
+                        .wrap_anywhere(),
+                    ),
             );
         }
         if let Some(error) = &s.error
@@ -280,7 +330,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .min_w(0.0)
                             .max_h(88.0)
                             .scroll(ScrollSpec::default())
-                            .child(theme::paragraph(error, t.error).wrap_anywhere()),
+                            .child(theme::paragraph(error, t.error).role("alert")),
                     )
                     .child(
                         theme::catalog_ghost_icon("Dismiss", "Dismiss error", "x", t)
@@ -292,7 +342,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut app = row().w_full().h_full().fill(t.rail);
     app = if !s.session.is_empty() && !s.needs_onboarding && !artifacts::is_open(s) {
-        app.child(sidebar(s, t))
+        app.child(sidebar(s, t, cx.system_increased_contrast()))
     } else {
         app.pl(8.0)
     };
@@ -337,6 +387,7 @@ pub(crate) fn chat_shell_feedback(s: &State, t: Theme) -> Vec<El> {
                 .gap(4.0)
                 .child(
                     label(error, META, t.error)
+                        .role("alert")
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap_anywhere()
@@ -376,7 +427,7 @@ fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape && artifacts::back(s) {
-        tx.animated();
+        tx.instant();
         return true;
     }
     false
@@ -909,6 +960,237 @@ mod tests {
     }
 
     #[test]
+    fn reselecting_browser_keeps_takeover_draft_but_departure_clears_it() {
+        for reduced in [false, true] {
+            for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = app()
+                    .init(|| {
+                        let mut s = State::default();
+                        computer_flow::preview_user_takeover(&mut s);
+                        s.fields.insert(
+                            "browser-address".into(),
+                            TextEdit::new("https://example.com/unfinished"),
+                        );
+                        s.fields.insert(
+                            "browser-input".into(),
+                            TextEdit::new("Synthetic unsent input"),
+                        );
+                        s
+                    })
+                    .headless_runtime(viewport, Env::default());
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                assert!(rt.presented("browser-preview").is_some());
+                let preview = rt.presented("browser-preview").unwrap().0;
+                rt.update(|_, tx| tx.focus("browser-address", true));
+                rt.frame(0.0);
+                assert_eq!(rt.presented_focus_key(), Some("browser-address"));
+                for _ in 0..4 {
+                    rt.click("Browser");
+                    rt.frame(0.016);
+                    assert!(rt.state.page == Page::Browser);
+                    assert_eq!(
+                        rt.state.field("browser-address"),
+                        "https://example.com/unfinished"
+                    );
+                    assert_eq!(rt.state.field("browser-input"), "Synthetic unsent input");
+                    assert_eq!(rt.presented_focus_key(), Some("browser-address"));
+                    assert_eq!(rt.presented("browser-preview").unwrap().0, preview);
+                    assert!(rt.find("Resume").is_some());
+                }
+                rt.click("Chat");
+                rt.frame(0.016);
+                assert!(rt.state.field("browser-address").is_empty());
+                assert!(rt.state.field("browser-input").is_empty());
+                assert!(rt.presented("browser-preview").is_none());
+                rt.click("Browser");
+                rt.frame(0.016);
+                assert!(rt.presented("browser-preview").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reselecting_settings_keeps_account_editor_until_explicit_departure() {
+        for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = app()
+                .init(|| {
+                    let mut s = State::default();
+                    settings::gate_preview(&mut s, "accounts", false);
+                    s
+                })
+                .headless_runtime(viewport, Env::default());
+            rt.frame(0.0);
+            let key = "MISTRAL_API_KEY";
+            let original = rt.state.field(key).to_owned();
+            assert!(!original.is_empty());
+            assert!(rt.find(key).is_some());
+            let error = rt.state.settings_errors[key].clone();
+            rt.click(key);
+            assert_eq!(rt.presented_focus_key(), Some(key));
+            for _ in 0..3 {
+                rt.click("Settings");
+                rt.frame(0.016);
+                assert!(rt.state.onboarding_open);
+                assert_eq!(rt.state.field(key), original);
+                assert_eq!(rt.state.settings_errors[key], error);
+                assert!(rt.find(key).is_some());
+                assert_eq!(rt.presented_focus_key(), Some(key));
+            }
+            // The selected rail never stole the secure editor's keyboard focus.
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.016);
+            assert!(rt.state.field(key).is_empty());
+            assert!(rt.find(key).is_none());
+            // Restore the fixture to check the independent explicit Back path.
+            rt.update(|s, _| settings::gate_preview(s, "accounts", false));
+            rt.frame(0.016);
+            // Explicit Back still discards the secure input and returns to the host page.
+            rt.click("account-access-done");
+            rt.frame(0.016);
+            assert!(!rt.state.onboarding_open);
+            assert!(rt.state.field(key).is_empty());
+            assert!(rt.find(key).is_none());
+            // Restore the fixture, then actually leave by another route.
+            rt.update(|s, _| settings::gate_preview(s, "accounts", false));
+            rt.frame(0.016);
+            assert!(rt.find(key).is_some());
+            rt.click("Chat");
+            rt.frame(0.016);
+            assert!(!rt.state.onboarding_open);
+            assert!(rt.state.field(key).is_empty());
+            rt.click("Settings");
+            rt.frame(0.016);
+            assert!(rt.find(key).is_none());
+        }
+    }
+
+    #[test]
+    fn shell_feedback_announces_status_and_error_on_every_primary_route() {
+        use rune::accesskit::{Live, Role};
+        for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+            for (page, name) in [
+                (Page::Home, "Home"),
+                (Page::Chat, "Chat"),
+                (Page::Routines, "Routines"),
+                (Page::Settings, "Settings"),
+            ] {
+                let mut rt = app()
+                    .init(move || {
+                        let mut s = State::default();
+                        home::preview(&mut s);
+                        s.page = page;
+                        s.approval_in_flight = Some(("fixture".into(), false));
+                        s
+                    })
+                    .headless_runtime(viewport, Env::default());
+                rt.frame(0.0);
+                let count = rt
+                    .accessibility_tree()
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::Status
+                            && node.live() == Some(Live::Polite)
+                            && node.label() == Some("Submitting approval…")
+                    })
+                    .count();
+                assert_eq!(count, 1, "{name} should announce approval exactly once");
+                rt.update(|s, _| {
+                    s.approval_in_flight = None;
+                    s.error = Some("Synthetic approval failure.".into());
+                });
+                rt.frame(0.0);
+                let count = rt
+                    .accessibility_tree()
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::Alert
+                            && node.live() == Some(Live::Assertive)
+                            && node.label() == Some("Synthetic approval failure.")
+                    })
+                    .count();
+                assert_eq!(count, 1, "{name} should announce failure exactly once");
+                assert!(rt.find("Dismiss").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn increased_contrast_restores_selected_rail_outline_without_moving_controls() {
+        for mode in ["light", "dark"] {
+            let mut rt = app()
+                .init(move || {
+                    let mut s = State::default();
+                    home::preview(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] =
+                        serde_json::json!(mode);
+                    s
+                })
+                .headless_runtime((720.0, 510.0), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let geometry =
+                ["Home", "Chat", "Routines", "Settings"].map(|key| rt.presented(key).unwrap().0);
+            rt.set_system_increased_contrast(true);
+            rt.frame(0.0);
+            let pixels = cpu_frame(&mut rt, (720, 510)).unwrap();
+            let pixel = |x: usize, y: usize| &pixels[(y * 720 + x) * 4..][..3];
+            // Sample matching edge positions on selected and unselected 36pt controls.
+            let selected = pixel(26, 9);
+            let unselected = pixel(26, 49);
+            let contrast = selected
+                .iter()
+                .zip(unselected)
+                .map(|(a, b)| i16::from(*a).abs_diff(i16::from(*b)) as u32)
+                .sum::<u32>();
+            assert!(
+                contrast > 150,
+                "Selected rail outline is not distinct: {selected:?} vs {unselected:?}"
+            );
+            assert_eq!(
+                ["Home", "Chat", "Routines", "Settings"].map(|key| rt.presented(key).unwrap().0),
+                geometry
+            );
+        }
+    }
+
+    #[test]
+    fn routine_rail_badge_uses_loaded_inventory_even_when_empty() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                routines::preview(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("pending-routines").is_some());
+        let rail = rt.presented("Routines").unwrap().0;
+        rt.update(|s, _| {
+            s.docs
+                .insert("routines", serde_json::json!({"routines":[]}));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("pending-routines").is_none());
+        assert_eq!(rt.presented("Routines").unwrap().0, rail);
+        rt.update(|s, _| {
+            s.docs.remove("routines");
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("pending-routines").is_some(),
+            "retain the summary fallback before hydration"
+        );
+        assert_eq!(rt.presented("Routines").unwrap().0, rail);
+    }
+
+    #[test]
     fn studio_stitch_palettes_keep_chat_and_routines_roles_distinct() {
         let light = Theme::new(&serde_json::json!({"theme":"studio","mode":"light"}), false);
         for (actual, expected) in [
@@ -994,7 +1276,7 @@ mod tests {
             rt.accessibility_tree()
                 .nodes
                 .iter()
-                .any(|(_, node)| { node.label() == Some("Checked 2 files · Read 1 email") })
+                .any(|(_, node)| { node.label() == Some("Checked 2 files and read 1 email") })
         );
         for key in [
             "activity-source-4-0",
@@ -1026,8 +1308,8 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label().is_some_and(|label| label.contains(value)))
         };
-        assert!(has("Email Alex · alex@example.com"));
-        assert!(has("Northwind follow-up · Fri, Dec 18"));
+        assert!(has("Email Alex, alex@example.com"));
+        assert!(has("Northwind follow-up, Fri, Dec 18"));
         assert!(!has("Confirmed"));
     }
 
@@ -1173,7 +1455,7 @@ mod tests {
         assert_eq!(
             labels
                 .iter()
-                .filter(|text| **text == "Search · Downloads · 12 found")
+                .filter(|text| **text == "Searched Downloads (12 found) and checked 3 files")
                 .count(),
             1
         );
@@ -1294,7 +1576,7 @@ mod tests {
     }
 
     #[test]
-    fn first_approval_preserves_home_grid_and_preexisting_row_width() {
+    fn first_approval_preserves_the_centered_home_lane() {
         let mut rt = app()
             .init(|| {
                 let mut s = State::default();
@@ -1304,16 +1586,23 @@ mod tests {
                 s
             })
             .headless_runtime((1120., 780.), Env::default());
+        rt.set_system_reduced_motion(true);
         rt.frame(0.);
         let greeting = rt.presented("home-greeting").unwrap().0;
-        let queue = rt.presented("home-queue-pane").unwrap().0;
-        rt.update(|s, _| home::preview(s));
-        rt.frame(0.04);
+        rt.update(|s, _| {
+            s.snapshot.pending_approvals = vec![serde_json::json!({
+                "approval_id":"file", "tool":"workspace_create",
+                "args":{"path":"report.md","content":"Draft for approval."}
+            })];
+        });
+        rt.frame(0.);
         let updated_greeting = rt.presented("home-greeting").unwrap().0;
-        let updated_queue = rt.presented("home-queue-pane").unwrap().0;
         assert_eq!(greeting[0], updated_greeting[0]);
-        assert_eq!(queue, updated_queue);
-        assert!(rt.find("approval-email-jordan").is_some());
+        assert_eq!(greeting[2], updated_greeting[2]);
+        let card = rt.presented("approval-file").unwrap().0;
+        let work = rt.presented("workspace").unwrap().0;
+        assert!((card[0] + card[2] / 2. - (work[0] + work[2] / 2.)).abs() < 1.);
+        assert!(rt.find("queue-approval:file").is_none());
     }
 
     #[test]
@@ -1347,7 +1636,8 @@ mod tests {
                 assert!(greeting_x > base_x + theme::WORKSPACE_GUTTER);
                 assert!(rt.find("approval-launch-decisions").is_none());
             } else {
-                near(greeting_x - base_x, theme::WORKSPACE_GUTTER);
+                near(queue_x + queue_w / 2.0, base_x + base_w / 2.0);
+                assert!(greeting_x >= base_x + theme::WORKSPACE_GUTTER);
                 assert!(rt.find("home-right").is_none());
             }
             rt.click("Settings");

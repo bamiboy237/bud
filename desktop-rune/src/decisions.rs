@@ -1,10 +1,10 @@
 use chrono::DateTime;
-use rune::{El, Tx, col, row};
+use rune::{El, ScrollSpec, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
     actions::{ComponentAction, answer_path, dispatch, origin_json},
-    cards::{approve_reviewed, can_approve, review_details, reviewable},
+    cards::{approval_button, approve_reviewed, can_approve, review_details, reviewable},
     schema::{PhotoEntry, bounded, safe_rel_path},
     state::{State, items, string},
     theme::{
@@ -25,9 +25,10 @@ fn heading(symbol: El, title: &str, t: Theme) -> El {
 fn panel(id: &str, t: Theme) -> El {
     card(t)
         .key(format!("approval-{id}"))
-        .max_w(400.0)
-        .radius(13.0)
-        .gap(7.0)
+        .w_full()
+        .max_w(520.0)
+        .radius(t.radius.card)
+        .gap(8.0)
 }
 
 fn warm(light: &str, dark: rune::Color, t: Theme) -> rune::Color {
@@ -101,8 +102,8 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> Option<El> {
             };
             let date = DateTime::parse_from_rfc3339(string(args, start)).ok();
             let mut body = panel(string(item, "approval_id"), t)
-                .max_w(380.0)
-                .padding(10.0)
+                .max_w(420.0)
+                .padding(12.0)
                 .child(
                     row()
                         .w_full()
@@ -160,7 +161,7 @@ pub fn approval(s: &State, item: &Value, t: Theme) -> Option<El> {
                 item,
                 "Allow once",
                 "Don’t allow",
-                true,
+                None,
                 t,
             )))
         }
@@ -282,7 +283,8 @@ fn contact(s: &State, item: &Value, t: Theme) -> Option<El> {
 fn answer_button(el: El, s: &State, item: &Value, answer: Value) -> El {
     let session = s.session.clone();
     let request = item.clone();
-    el.disabled(s.busy)
+    el.disabled(s.busy || s.approval_in_flight.is_some())
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st.busy && st.session == session && st.snapshot.pending_approvals.contains(&request)
             {
@@ -299,16 +301,27 @@ fn answer_button(el: El, s: &State, item: &Value, answer: Value) -> El {
         })
 }
 
-fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool, t: Theme) -> El {
+fn decision_buttons(
+    s: &State,
+    item: &Value,
+    yes: &str,
+    no: &str,
+    extra: Option<El>,
+    t: Theme,
+) -> El {
     let id = string(item, "approval_id");
     let request = item.clone();
     let session = s.session.clone();
     let cancel = inline(no, t)
         .h(28.0)
         .key(format!("decision-cancel-{id}"))
-        .disabled(s.busy)
+        .disabled(s.busy || s.approval_in_flight.is_some())
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
-            if !st.busy && st.session == session && st.snapshot.pending_approvals.contains(&request)
+            if !st.busy
+                && st.approval_in_flight.is_none()
+                && st.session == session
+                && st.snapshot.pending_approvals.contains(&request)
             {
                 dispatch(
                     st,
@@ -322,10 +335,10 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
         });
     let session = s.session.clone();
     let request = item.clone();
-    let confirm = button(yes, t, true)
+    let confirm = approval_button(yes, t, can_approve(s, item))
         .h(28.0)
         .key(format!("decision-confirm-{id}"))
-        .disabled(!can_approve(s, item))
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st
                 .flags
@@ -334,20 +347,18 @@ fn decision_buttons(s: &State, item: &Value, yes: &str, no: &str, stacked: bool,
                 approve_reviewed(st, tx, &session, &request, false);
             }
         });
-    if stacked {
-        return col()
-            .w_full()
-            .gap(6.0)
-            .child(confirm.w_full())
-            .child(cancel.w_full().center());
-    }
-    row()
+    let mut actions = row()
+        .key(format!("decision-actions-{id}"))
         .w_full()
         .flex_wrap()
-        .justify_end()
-        .gap(8.0)
-        .child(cancel)
-        .child(confirm)
+        .items_center()
+        .gap(8.0);
+    if let Some(extra) = extra {
+        actions = actions.child(extra).child(crate::theme::space());
+    } else {
+        actions = actions.justify_end();
+    }
+    actions.child(cancel).child(confirm)
 }
 
 fn event_time(start: &str, end: &str) -> Option<String> {
@@ -369,7 +380,7 @@ fn event_time(start: &str, end: &str) -> Option<String> {
     let date = "%a, %b %-d, %Y";
     if start.date_naive() == end.date_naive() && start.offset() == end.offset() {
         Some(format!(
-            "{} · {} – {} {}",
+            "{}, {} – {} {}",
             start.format(date),
             clock(&start),
             clock(&end),
@@ -377,7 +388,7 @@ fn event_time(start: &str, end: &str) -> Option<String> {
         ))
     } else {
         Some(format!(
-            "{} · {} {} – {} · {} {}",
+            "{}, {} {} – {}, {} {}",
             start.format(date),
             clock(&start),
             start.offset(),
@@ -406,11 +417,11 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .collect::<Option<Vec<_>>>()?;
     let header = row()
         .w_full()
-        .px(10.0)
-        .py(6.0)
+        .px(12.0)
+        .py(8.0)
         .items_center()
-        .gap(7.0)
-        .fill(warm("#FAF8F4", t.well, t))
+        .gap(8.0)
+        .fill(t.well)
         .child(calendar_tile(
             DateTime::parse_from_rfc3339(string(args, start)).ok(),
             t,
@@ -435,7 +446,7 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .w_full()
         .gap(4.0)
         .child(
-            label(name, LABEL, t.ink)
+            label(name, CARD_HEAD, t.ink)
                 .w_full()
                 .wrap_anywhere()
                 .selectable(true),
@@ -456,7 +467,7 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
             return None;
         }
         format!(
-            "{} · {}",
+            "{} ({})",
             args["calendar_id"].as_str()?,
             args["timezone"].as_str()?
         )
@@ -474,9 +485,36 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                 .selectable(true),
         );
     }
-    if !attendees.is_empty() {
-        event_details = event_details
-            .child(paragraph(format!("Guests: {}", attendees.join(", ")), t.ink).selectable(true));
+    event_details = event_details.child(
+        paragraph(
+            if attendees.is_empty() {
+                "No guests".to_owned()
+            } else {
+                format!("Guests: {}", attendees.join(", "))
+            },
+            t.ink,
+        )
+        .selectable(true),
+    );
+    if let Some(description) = args["description"].as_str().filter(|text| !text.is_empty()) {
+        event_details = event_details.child(
+            col()
+                .key(format!("event-description-{id}"))
+                .w_full()
+                .gap(2.0)
+                .child(label("Description", META, t.secondary))
+                .child(
+                    col()
+                        .key(format!("event-description-scroll-{id}"))
+                        .w_full()
+                        .max_h(if t.short_viewport { 100.0 } else { 180.0 })
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(16.0)
+                        .child(paragraph(description, t.prose).selectable(true)),
+                ),
+        );
     }
     if !simulated {
         let updates = match args["send_updates"].as_str()? {
@@ -488,17 +526,12 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         event_details = event_details.child(label(updates, META, t.secondary).wrap_anywhere());
     }
     let shell = panel(id, t)
-        .max_w(404.0)
+        .max_w(480.0)
         .gap(0.0)
-        .clip_rounded(13.0)
+        .clip_rounded(t.radius.card)
         .child(header);
     let body = review_details(
-        col()
-            .w_full()
-            .padding(10.0)
-            .gap(6.0)
-            .child(event_details)
-            .child(hairline(t)),
+        col().w_full().padding(12.0).gap(8.0).child(event_details),
         item,
         t,
     );
@@ -507,24 +540,22 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
     if !s.flags.contains(&change) && s.field(&field).is_empty() {
         return Some(
             shell.child(
-                body.child(
-                    row().child(
+                body.child(decision_buttons(
+                    s,
+                    item,
+                    "Add to Calendar",
+                    "Cancel",
+                    Some(
                         inline("Change time", t)
-                            .h(32.0)
+                            .h(28.0)
                             .key(change.clone())
-                            .disabled(s.busy)
+                            .press_on_return()
+                            .disabled(s.busy || s.approval_in_flight.is_some())
                             .on_press(move |st: &mut State, tx: &mut Tx| {
                                 st.flags.insert(change.clone());
                                 tx.focus(field.clone(), false);
                             }),
                     ),
-                )
-                .child(decision_buttons(
-                    s,
-                    item,
-                    "Add to Calendar",
-                    "Cancel",
-                    false,
                     t,
                 )),
             ),
@@ -561,31 +592,37 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                         }),
                     )
                     .child(
-                        button("Request new time", t, true)
-                            .key(format!("time-submit-{id}"))
-                            .disabled(s.busy || s.field(&field).is_empty())
-                            .on_press(move |st: &mut State, tx: &mut Tx| {
-                                let value = st.field(&field);
-                                if !value.is_empty()
-                                    && !st.busy
-                                    && st.session == session
-                                    && st.snapshot.pending_approvals.contains(&request)
-                                {
-                                    let text = format!(
-                                        "Please propose a different time for this event: {value}"
-                                    );
-                                    dispatch(
-                                        st,
-                                        tx,
-                                        ComponentAction::ReviseAction {
-                                            session: session.clone(),
-                                            approval_id: string(&request, "approval_id").to_owned(),
-                                            text,
-                                            clear_keys: vec![change.clone(), field.clone()],
-                                        },
-                                    );
-                                }
-                            }),
+                        approval_button(
+                            "Request new time",
+                            t,
+                            !s.busy
+                                && s.approval_in_flight.is_none()
+                                && !s.field(&field).is_empty(),
+                        )
+                        .key(format!("time-submit-{id}"))
+                        .press_on_return()
+                        .on_press(move |st: &mut State, tx: &mut Tx| {
+                            let value = st.field(&field);
+                            if !value.is_empty()
+                                && !st.busy
+                                && st.session == session
+                                && st.snapshot.pending_approvals.contains(&request)
+                            {
+                                let text = format!(
+                                    "Please propose a different time for this event: {value}"
+                                );
+                                dispatch(
+                                    st,
+                                    tx,
+                                    ComponentAction::ReviseAction {
+                                        session: session.clone(),
+                                        approval_id: string(&request, "approval_id").to_owned(),
+                                        text,
+                                        clear_keys: vec![change.clone(), field.clone()],
+                                    },
+                                );
+                            }
+                        }),
                     ),
             ),
         ),
@@ -634,7 +671,7 @@ pub fn receipt(s: &State, receipt: &Value, t: Theme) -> Option<El> {
     if let Ok(at) = DateTime::parse_from_rfc3339(string(receipt, "decided_at")) {
         body = body.child(
             label(
-                format!("Decision · {}", at.format("%b %-d, %Y · %-I:%M %p %:z")),
+                format!("Decision: {}", at.format("%b %-d, %Y, %-I:%M %p %:z")),
                 META,
                 t.secondary,
             )
@@ -674,6 +711,26 @@ pub(crate) fn photo_review_key(s: &State, group: &str) -> String {
     format!("share-{}-{group}", s.session)
 }
 
+fn photos_back(key: &str, t: Theme) -> El {
+    let handoff = key.to_owned();
+    catalog_ghost_icon(
+        format!("{key}-back"),
+        "Back to selected photos",
+        "chevron-left",
+        t,
+    )
+    .press_on_return()
+    .on_press(move |st: &mut State, tx: &mut Tx| {
+        // Return to the original selection. The exact path selection and
+        // the manual draft remain unchanged unless Cancel was requested.
+        st.flags.remove(&handoff);
+        st.flags.remove(&format!("{handoff}-cancelled"));
+        let review = format!("{handoff}-review");
+        tx.focus(&review, true);
+        tx.scroll_into_view(review);
+    })
+}
+
 pub fn photo_handoff(
     s: &State,
     group: &str,
@@ -697,20 +754,35 @@ pub fn photo_handoff(
         let review = button(format!("Review {count}"), t, false)
             .key(format!("{key}-review"))
             .disabled(paths.is_empty())
-            .on_press(move |st: &mut State| {
+            .press_on_return()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.flags.remove(&format!("{open}-cancelled"));
                 st.flags.insert(open.clone());
+                let back = format!("{open}-back");
+                tx.focus(&back, true);
+                tx.scroll_into_view(back);
             });
         if s.flags.contains(&format!("{key}-cancelled")) {
             return card(t)
-                .max_w(432.0)
-                .padding(10.0)
+                .key(format!("{key}-cancelled-card"))
+                .w_full()
+                .max_w(520.0)
+                .padding(12.0)
                 .gap(8.0)
-                .child(heading(
-                    catalog_icon("image", t.icon.md, t.secondary),
-                    "Nothing was sent",
-                    t,
-                ))
-                .child(review);
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(photos_back(&key, t))
+                        .child(
+                            label("Nothing was sent", CARD_HEAD, t.ink)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(row().w_full().justify_end().child(review));
         }
         return review;
     }
@@ -720,79 +792,185 @@ pub fn photo_handoff(
     let mut body = card(t)
         .key(key.clone())
         .w_full()
-        .max_w(432.0)
-        .radius(13.0)
-        .padding(10.0)
-        .gap(7.0)
-        .child(heading(
-            icon(ICON_USER, t.secondary),
-            &format!("Share {count} manually"),
-            t,
-        ))
+        .max_w(520.0)
+        .padding(12.0)
+        .gap(8.0)
         .child(
-            input(s, recipient.clone(), "Recipient", t)
-                .single_line()
-                .max_len(160)
-                .w_full(),
+            row()
+                .key(format!("{key}-heading"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(photos_back(&key, t))
+                .child(
+                    label(format!("Share {count} manually"), CARD_HEAD, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
         )
         .child(
-            input(s, channel.clone(), "Email or messaging app", t)
-                .single_line()
-                .max_len(100)
-                .w_full(),
+            row()
+                .key(format!("{key}-envelope"))
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(label("Recipient", META, t.secondary))
+                        .child(
+                            input(s, recipient.clone(), "Recipient", t)
+                                .single_line()
+                                .max_len(160)
+                                .w_full(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(label("Channel", META, t.secondary))
+                        .child(
+                            input(s, channel.clone(), "Email or messaging app", t)
+                                .single_line()
+                                .max_len(100)
+                                .w_full(),
+                        ),
+                ),
         );
-    for files in paths.chunks(3) {
-        let mut grid = row().w_full().gap(6.0);
-        for path in files {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            grid = grid.child(
-                col()
-                    .grow(1.0)
-                    .w(0.0)
-                    .min_w(0.0)
-                    .h(90.0)
-                    .center()
-                    .gap(6.0)
-                    .radius(6.0)
-                    .fill(t.well)
-                    .child(catalog_icon("image", t.icon.md, t.secondary))
-                    .child(label(name, META, t.secondary).max_w(110.0).truncate_fade()),
-            );
-        }
-        for _ in files.len()..3 {
-            grid = grid.child(col().grow(1.0).w(0.0));
-        }
-        body = body.child(grid);
+    // These are exact workspace paths, not rendered images. Present a real
+    // file list and allow the person to inspect them in their chosen apps.
+    let mut files = col()
+        .key(format!("{key}-file-list"))
+        .w_full()
+        .max_h(if t.short_viewport { 132.0 } else { 224.0 })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(16.0)
+        .gap(4.0);
+    if paths.is_empty() {
+        files = files.child(label("No photos selected", META, t.secondary));
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let open_path = path.clone();
+        let reveal_path = path.clone();
+        let locked = s.busy || s.approval_in_flight.is_some();
+        files = files.child(
+            row()
+                .key(format!("{key}-file-{index}"))
+                .w_full()
+                .min_h(36.0)
+                .items_center()
+                .gap(4.0)
+                .radius(t.radius.sm)
+                .fill(t.well)
+                .px(8.0)
+                .py(2.0)
+                .child(
+                    label(path, META, t.ink)
+                        .key(format!("{key}-path-{index}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true),
+                )
+                .child(
+                    catalog_ghost_icon(
+                        format!("{key}-open-{index}"),
+                        format!("Open {path}"),
+                        "external-link",
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(locked)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::OpenWorkspaceFile {
+                                path: open_path.clone(),
+                            },
+                        );
+                    }),
+                )
+                .child(
+                    catalog_ghost_icon(
+                        format!("{key}-reveal-{index}"),
+                        format!("Show {path} in Finder"),
+                        "folder-open",
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(locked)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::RevealInFinder {
+                                path: reveal_path.clone(),
+                            },
+                        );
+                    }),
+                ),
+        );
     }
     body = body
-        .child(rune::auto_grow(
-            input(s, caption.clone(), "Caption", t)
-                .max_len(2000)
-                .w_full(),
-            2,
-            6,
-        ))
-        .child(hairline(t));
+        .child(
+            col()
+                .key(format!("{key}-files"))
+                .w_full()
+                .gap(4.0)
+                .child(label("Selected files", META, t.secondary))
+                .child(files),
+        )
+        .child(
+            col()
+                .key(format!("{key}-caption-field"))
+                .w_full()
+                .gap(4.0)
+                .child(label("Caption", META, t.secondary))
+                .child(
+                    rune::auto_grow(
+                        input(s, caption.clone(), "Caption", t)
+                            .max_len(2000)
+                            .wrap_anywhere()
+                            .w_full(),
+                        1,
+                        if t.short_viewport { 3 } else { 6 },
+                    )
+                    .key(format!("{key}-caption-viewport"))
+                    .scroll_edge_fade(16.0),
+                ),
+        );
     let copied = format!("{key}-copy");
     let cancel_copy = copied.clone();
     let fields = [recipient, channel, caption.clone()];
     body.child(
         row()
+            .key(format!("{key}-actions"))
             .w_full()
-            .flex_wrap()
-            .justify_end()
+            .items_center()
             .gap(8.0)
             .child(
                 catalog_ghost_icon(format!("{key}-cancel"), "Cancel photo handoff", "x", t)
-                    .on_press(move |st: &mut State| {
+                    .press_on_return()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         st.flags.remove(&open);
                         st.flags.insert(format!("{open}-cancelled"));
                         for field in &fields {
                             st.fields.remove(field);
                         }
                         st.clear_copied(&cancel_copy);
+                        tx.focus(format!("{open}-back"), true);
                     }),
             )
+            .child(crate::theme::space())
             .child(
                 copy_icon(s, &copied, "Copy caption", t)
                     .key(copied.clone())
@@ -954,4 +1132,210 @@ fn contact_choice_does_not_offer_send_or_approve() {
     assert!(rt.find("approval-ok-deck-audience").is_none());
     assert!(rt.find("send").is_some());
     assert!(!rt.state.can_send());
+}
+
+#[cfg(test)]
+#[test]
+fn calendar_review_keeps_exact_description_scrollable_and_decisions_visible() {
+    let text = "The attendee will see this exact event description.\n".repeat(30);
+    for size in [(720., 510.), (1120., 780.)] {
+        let draft = text.clone();
+        let mut rt =
+            crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    crate::questions::preview_chat(&mut s, "Calendar review", "Schedule an event.");
+                    s.snapshot.pending_approvals.push(json!({"approval_id":"external-calendar",
+                "tool":"GOOGLECALENDAR_CREATE_EVENT","args":{
+                    "summary":"Planning meeting","start_datetime":"2026-12-18T14:00:00-06:00",
+                    "end_datetime":"2026-12-18T14:30:00-06:00","calendar_id":"primary",
+                    "timezone":"America/Chicago","attendees":["review@example.invalid"],
+                    "send_updates":"all","create_meeting_room":false,"exclude_organizer":true,
+                    "description":draft
+                }}));
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let key = "event-description-scroll-external-calendar";
+        let [x, y, w, h] = rt.presented(key).unwrap().0;
+        assert!(h <= if size.1 < 600. { 100. } else { 180. });
+        let [_, ay, _, ah] = rt
+            .presented("decision-confirm-external-calendar")
+            .unwrap()
+            .0;
+        assert!(y + h <= ay && ay + ah <= size.1);
+        assert_eq!(rt.scroll_at_bottom(key), Some(false));
+        rt.wheel(x + w / 2., y + h / 2., -20000.);
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.scroll_at_bottom(key), Some(true));
+        assert_eq!(
+            rt.state.snapshot.pending_approvals[0]["args"]["description"],
+            text
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_photo_handoff_returns_to_selection_without_inventing_a_send() {
+    let group = "saturday-photos-1";
+    let key = "share-preview-saturday-photos-1";
+    let long_path = "Saturday/International research event/".to_owned() + &"x".repeat(100) + ".jpg";
+    for size in [(720., 510.), (1120., 780.)] {
+        for mode in ["light", "dark"] {
+            let long = long_path.clone();
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_photo_review(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"] =
+                        json!({"theme":"studio","mode":mode});
+                    s.snapshot.surfaces[0]["root"]["items"][0]["path"] = json!(long);
+                    s.choices.insert(
+                        "saturday-photos-1".into(),
+                        vec![
+                            s.snapshot.surfaces[0]["root"]["items"][0]["path"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                            "Saturday/IMG_0006.jpg".into(),
+                        ],
+                    );
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let selected = rt.state.choices[group].clone();
+            let caption = rt.state.field(&format!("{key}-caption")).to_owned();
+            assert!(rt.find(&format!("{key}-path-0")).is_some());
+            let nodes = rt.accessibility_tree();
+            assert!(
+                nodes
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(format!("Open {long_path}").as_str()))
+            );
+            assert!(nodes.nodes.iter().any(|(_,n)|n.label()==Some(format!("Show {long_path} in Finder").as_str())));
+            let [_, hy, _, hh] = rt.presented(&format!("{key}-heading")).unwrap().0;
+            let [_, cy, _, ch] = rt.presented(&format!("{key}-copy")).unwrap().0;
+            assert!(hy >= 0. && hy + hh < cy && cy + ch <= size.1);
+            if let Ok(dir) = std::env::var("BUD_PHOTO_PROOF_DIR") {
+                rt.set_viewport(size, 2.0);
+                let pixels =
+                    crate::cpu_frame(&mut rt, (size.0 as u32 * 2, size.1 as u32 * 2)).unwrap();
+                rune::render::write_png(
+                    &std::path::Path::new(&dir).join(format!("photo-review-{mode}-{}.png", size.0)),
+                    size.0 as u32 * 2,
+                    size.1 as u32 * 2,
+                    &pixels,
+                )
+                .unwrap();
+                rt.set_viewport(size, 1.0);
+                rt.frame(0.0);
+            }
+            rt.window_focus(true);
+            rt.update(|_, tx| tx.focus(format!("{key}-back"), true));
+            rt.frame(0.0);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(!rt.state.flags.contains(key));
+            assert!(rt.find(&format!("{group}-select-2")).is_some());
+            assert_eq!(rt.state.choices[group], selected);
+            assert_eq!(rt.state.field(&format!("{key}-caption")), caption);
+            assert_eq!(
+                rt.presented_focus_key(),
+                Some(format!("{key}-review").as_str())
+            );
+            rt.update(|_, tx| {
+                tx.scroll_into_view(format!("{group}-select-2"));
+                tx.focus(format!("{group}-select-2"), true);
+            });
+            rt.frame(0.0);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            assert!(rt.state.choices[group].contains(&"Saturday/IMG_0003.jpg".to_owned()));
+            assert_eq!(rt.state.choices[group].len(), 3);
+            rt.update(|_, tx| tx.scroll_into_view(format!("{key}-review")));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.click(&format!("{key}-review"));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.state.flags.contains(key));
+            assert!(rt.find(&format!("{key}-path-2")).is_some());
+            assert_eq!(rt.state.field(&format!("{key}-caption")), caption);
+            let selected = rt.state.choices[group].clone();
+            rt.click(&format!("{key}-cancel"));
+            rt.frame(0.0);
+            assert!(rt.state.flags.contains(&format!("{key}-cancelled")));
+            assert_eq!(rt.state.choices[group], selected);
+            assert!(rt.state.field(&format!("{key}-caption")).is_empty());
+            rt.click(&format!("{key}-back"));
+            rt.frame(0.0);
+            assert!(!rt.state.flags.contains(&format!("{key}-cancelled")));
+            assert!(rt.find(&format!("{group}-select-2")).is_some());
+            assert_eq!(rt.state.choices[group], selected);
+            assert!(!rt.state.sending && rt.state.snapshot.pending_approvals.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_photo_list_scrolls_in_short_windows_and_preserves_each_exact_path() {
+    let key = "share-preview-saturday-photos-1";
+    for mode in ["light", "dark"] {
+        for theme in ["studio", "paper", "stone"] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_photo_review(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"] =
+                        json!({"theme":theme,"mode":mode});
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let list = format!("{key}-file-list");
+            let [x, y, w, h] = rt.presented(&list).unwrap().0;
+            assert!(h <= 132.);
+            assert_eq!(rt.scroll_at_bottom(&list), Some(false));
+            rt.wheel(x + w / 2., y + h / 2., -20000.);
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.scroll_at_bottom(&list), Some(true));
+            let [_, py, _, ph] = rt.presented(&format!("{key}-path-5")).unwrap().0;
+            assert!(py + ph <= y + h + 1.);
+            let [_, hy, _, hh] = rt.presented(&format!("{key}-heading")).unwrap().0;
+            let [_, cy, _, ch] = rt.presented(&format!("{key}-copy")).unwrap().0;
+            assert!(hy >= 0. && hy + hh < cy && cy + ch <= 510.);
+            assert_eq!(
+                rt.state.snapshot.surfaces[0]["root"]["items"][5]["path"],
+                "Saturday/IMG_0006.jpg"
+            );
+            assert!(!rt.state.sending && rt.state.snapshot.pending_approvals.is_empty());
+        }
+    }
 }

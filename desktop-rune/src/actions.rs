@@ -144,7 +144,13 @@ fn submit_approval(
     let Some(path) = approval_path(s, &session, &approval_id, "") else {
         return;
     };
-    if s.busy || s.approval_in_flight.is_some() {
+    if s.busy
+        || s.approval_in_flight.is_some()
+        || s.snapshot.pending_approvals.iter().any(|item| {
+            string(item, "approval_id") == approval_id
+                && crate::cards::approval_fields_composing(s, item)
+        })
+    {
         return;
     }
     if s.api.is_none() || s.handle.is_none() {
@@ -220,6 +226,9 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             approval_id,
             payload,
         } => {
+            if crate::questions::answer_fields_composing(s, &approval_id) {
+                return;
+            }
             let Some(path) = answer_path(s, &session, &approval_id) else {
                 return;
             };
@@ -331,6 +340,12 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             text,
             clear_keys,
         } => {
+            if s.snapshot.pending_approvals.iter().any(|item| {
+                string(item, "approval_id") == approval_id
+                    && crate::cards::approval_fields_composing(s, item)
+            }) {
+                return;
+            }
             let Some(path) = approval_path(s, &session, &approval_id, "/revise") else {
                 return;
             };
@@ -395,7 +410,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             tx.animated();
         }
         ComponentAction::DismissItem { item_id } => {
-            crate::home::begin_resolution(s, tx, &item_id, "Marked done");
+            crate::home::begin_resolution(s, tx, &item_id, "Marked done", None);
             s.dismissed.insert(item_id.clone());
             s.last_dismissed = Some(item_id);
             s.save_ui_state();
@@ -439,6 +454,47 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             );
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn take_test_post(
+    listener: &std::net::TcpListener,
+    expected: &str,
+) -> (std::net::TcpStream, Value) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("No expected local POST: {e}"),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), expected);
+    let mut len = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse().unwrap();
+        }
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).unwrap();
+    (stream, serde_json::from_slice(&bytes).unwrap())
 }
 
 #[cfg(test)]

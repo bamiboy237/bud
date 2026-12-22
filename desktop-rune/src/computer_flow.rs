@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::{
     actions::{ComponentAction, approval_path, dispatch},
     api::Api,
-    review_motion::{interaction, reveal_without_exit},
+    review_motion::reveal_without_exit,
     state::{Page, State, items, string},
     theme::{
         CARD_HEAD, LABEL, META, ROW_TITLE, TITLE, Theme, WORKSPACE_TOP, action, button, card,
@@ -288,6 +288,11 @@ fn request(s: &mut State, post: Option<(&'static str, Value)>) {
                 s.clear_fields(&[URL, TEXT]);
                 s.computer.frame = None;
             }
+            if s.computer.selected != tab
+                && let Some(id) = tab.as_ref()
+            {
+                tx.scroll_into_view(format!("tab-{id}"));
+            }
             s.computer.selected = tab;
             if failed {
                 s.computer.error = Some("Action not confirmed. Check the tab before trying again.");
@@ -321,7 +326,17 @@ fn open_capture(s: &mut State, id: &str) {
     let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
         return;
     };
-    if s.computer.posting || !valid_frame(id) {
+    if s.computer.posting
+        || s.computer.control_pending
+        || s.doc(VIEW)["private"] == true
+        || s.doc(VIEW)["handoff_open"] == true
+        || !valid_frame(id)
+        || !s.snapshot.transcript.iter().any(|turn| {
+            turn.browser_frames
+                .iter()
+                .any(|frame| string(frame, "frame_id") == id)
+        })
+    {
         return;
     }
     s.computer.generation += 1;
@@ -451,7 +466,10 @@ fn private_preview_width(frame: &Image, window_height: f32) -> Option<f32> {
         // Keep tall captures readable in the existing scroll area.
         return None;
     }
-    let available_height = (window_height - 286.0).max(160.0);
+    // Reserve the final keyboard row and the workspace's bottom inset,
+    // not just its nominal screen rectangle.
+    let chrome = if window_height < 600.0 { 302.0 } else { 286.0 };
+    let available_height = (window_height - chrome).max(160.0);
     Some(available_height * width as f32 / height as f32)
 }
 
@@ -553,6 +571,7 @@ fn captures(s: &State, t: Theme) -> El {
         .transition_motion(Anim::INSTANT, Anim::INSTANT)
         .w_full()
         .gap(8.0);
+    let mut seen = std::collections::HashSet::new();
     for frame in s
         .snapshot
         .transcript
@@ -561,6 +580,9 @@ fn captures(s: &State, t: Theme) -> El {
         .flat_map(|turn| turn.browser_frames.iter().rev())
     {
         let id = string(frame, "frame_id").to_owned();
+        if !valid_frame(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
         let title = string(frame, "title");
         let title = if title.is_empty() {
             "Browser capture"
@@ -792,6 +814,146 @@ pub fn chat_preview(s: &State, t: Theme) -> Option<El> {
     Some(panel)
 }
 
+fn tab_title(tab: &Value, include_host: bool) -> String {
+    let title = string(tab, "title");
+    let host = string(tab, "host");
+    match (title.is_empty(), host.is_empty(), include_host) {
+        (true, true, _) => "Browser tab".into(),
+        (true, false, _) => host.to_owned(),
+        (false, false, true) => format!("{title} ({host})"),
+        _ => title.to_owned(),
+    }
+}
+
+fn select_tab(s: &mut State, tx: &mut Tx, id: &str) {
+    let doc = s.doc(VIEW);
+    if s.computer.posting
+        || s.computer.control_pending
+        || doc["private"] == true
+        || target(doc, Some(id)) != Some(id)
+        || s.computer.selected.as_deref() == Some(id) && s.computer.archived.is_none()
+    {
+        return;
+    }
+    s.computer.selected = Some(id.to_owned());
+    s.computer.frame = None;
+    tx.scroll_into_view(format!("tab-{id}"));
+    refresh(s);
+}
+
+fn tab_strip(s: &State, doc: &Value, id: &str, available: f32, t: Theme) -> El {
+    let private = doc["private"] == true;
+    let mut seen = std::collections::HashSet::new();
+    let tabs: Vec<_> = items(&doc["tabs"])
+        .iter()
+        .filter(|tab| {
+            let key = string(tab, "id");
+            valid_tab(key) && (!private || key == id) && seen.insert(key)
+        })
+        .collect();
+    if tabs.len() == 1 || private {
+        let tab = tabs.first().copied().unwrap_or(&Value::Null);
+        let title = tab_title(tab, false);
+        return row()
+            .key("browser-tabs")
+            .w_full()
+            .h(32.0)
+            .items_center()
+            .gap(8.0)
+            .child(icon(BROWSER, t.secondary))
+            .child(
+                label(&title, LABEL, t.ink)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .truncate_fade()
+                    .help_when_truncated(title.clone()),
+            );
+    }
+    let selected = tabs.iter().position(|tab| string(tab, "id") == id);
+    let mut strip = row().gap(4.0).items_center();
+    for tab in &tabs {
+        let key = string(tab, "id").to_owned();
+        let title = tab_title(tab, false);
+        let name = tab_title(tab, true);
+        let active = key == id;
+        let focus_key = format!("tab-{key}");
+        let button = inline(&title, t)
+            .key(focus_key.clone())
+            .label(name.clone())
+            .w(144.0)
+            .h(28.0)
+            .shrink_by(0.0)
+            .help(name)
+            .press_on_return()
+            .fill(if active {
+                t.selected
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .a11y_selected(active)
+            .disabled(s.computer.posting)
+            .on_focus_change(move |_: &mut State, focused, tx| {
+                if focused {
+                    tx.scroll_into_view(focus_key.clone());
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| select_tab(s, tx, &key));
+        strip = strip.child(button);
+    }
+    let mut out = row()
+        .key("browser-tabs")
+        .w_full()
+        .h(32.0)
+        .items_center()
+        .gap(4.0)
+        .child(
+            row()
+                .key("browser-tab-strip")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(32.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(9.0)
+                .child(strip),
+        );
+    if tabs.len() as f32 * 148.0 - 4.0 <= available {
+        return out;
+    }
+    for (key, title, glyph, adjacent) in [
+        (
+            "browser-tab-prev",
+            "Previous tab",
+            "chevron-left",
+            selected.and_then(|i| i.checked_sub(1)),
+        ),
+        (
+            "browser-tab-next",
+            "Next tab",
+            "chevron-right",
+            selected.and_then(|i| tabs.get(i + 1).map(|_| i + 1)),
+        ),
+    ] {
+        let adjacent = adjacent.map(|i| string(tabs[i], "id").to_owned());
+        let disabled = adjacent.is_none() || s.computer.posting;
+        let mut control_theme = t;
+        if disabled {
+            control_theme.secondary = t.disabled_ink;
+        }
+        out = out.child(
+            catalog_ghost_icon(key, title, glyph, control_theme)
+                .disabled(disabled)
+                .press_on_return()
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(id) = &adjacent {
+                        select_tab(s, tx, id);
+                    }
+                }),
+        );
+    }
+    out
+}
+
 pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     let doc = s.doc(VIEW);
     let flow = &s.computer;
@@ -800,10 +962,10 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     let selected = (!flow.control_pending)
         .then(|| target(doc, flow.selected.as_deref()))
         .flatten();
-    let width = if cx.window_size().0 < 1020.0 {
-        720.0
-    } else {
+    let width = if private && cx.window_size().0 >= 1020.0 {
         920.0
+    } else {
+        720.0
     };
     let mut body = col()
         .w_full()
@@ -833,12 +995,23 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 .child(
                     crate::theme::catalog_ghost_icon(
                         "refresh-browser",
-                        "Refresh browser",
+                        if flow.loading {
+                            "Refreshing browser"
+                        } else {
+                            "Refresh browser"
+                        },
                         "refresh-cw",
-                        t,
+                        if flow.posting || flow.loading {
+                            Theme {
+                                secondary: t.disabled_ink,
+                                ..t
+                            }
+                        } else {
+                            t
+                        },
                     )
                     .press_on_return()
-                    .disabled(flow.posting)
+                    .disabled(flow.posting || flow.loading)
                     .on_press(refresh),
                 ),
         );
@@ -866,9 +1039,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
         .radius(t.radius.md)
         .padding(10.0)
         .gap(8.0);
-    if !private {
-        panel = panel.max_w(520.0);
-    }
+
     if private {
         body = body.child(
             row()
@@ -906,60 +1077,13 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
         );
     }
     if let Some(id) = selected {
-        let mut tabs = row().w_full().flex_wrap().gap(6.0);
-        let single = private
-            || items(&doc["tabs"])
-                .iter()
-                .filter(|tab| valid_tab(string(tab, "id")))
-                .count()
-                == 1;
-        for tab in items(&doc["tabs"]) {
-            let key = string(tab, "id").to_owned();
-            if !valid_tab(&key) || private && key != id {
-                continue;
-            }
-            let title = string(tab, "title");
-            let host = string(tab, "host");
-            let name = if title.is_empty() {
-                if host.is_empty() {
-                    "Browser tab".to_owned()
-                } else {
-                    host.to_owned()
-                }
-            } else if host.is_empty() || single {
-                title.to_owned()
-            } else {
-                format!("{title} · {host}")
-            };
-            if single {
-                tabs = tabs.child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .child(icon(BROWSER, t.secondary))
-                        .child(label(name, LABEL, t.ink).min_w(0.0).truncate_fade()),
-                );
-                break;
-            }
-            tabs = tabs.child(interaction(
-                inline(&name, t)
-                    .key(format!("tab-{key}"))
-                    .max_w(260.0)
-                    .help(name)
-                    .press_on_return()
-                    .fill(if id == key { t.selected } else { t.card })
-                    .a11y_selected(id == key)
-                    .disabled(private || flow.posting)
-                    .on_press(move |s: &mut State| {
-                        s.computer.selected = Some(key.clone());
-                        s.computer.frame = None;
-                        refresh(s);
-                    }),
-                t,
-            ));
-        }
-        panel = panel.child(tabs);
+        panel = panel.child(tab_strip(
+            s,
+            doc,
+            id,
+            (cx.window_size().0 - 128.0).min(width - 22.0),
+            t,
+        ));
         if !private && flow.archived.is_none() {
             panel = panel.child(toolbar(s, t, selected));
         }
@@ -1048,10 +1172,11 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
     if !private
         && !flow.control_pending
         && doc["handoff_open"] != true
-        && s.snapshot
-            .transcript
-            .iter()
-            .any(|turn| !turn.browser_frames.is_empty())
+        && s.snapshot.transcript.iter().any(|turn| {
+            turn.browser_frames
+                .iter()
+                .any(|frame| valid_frame(string(frame, "frame_id")))
+        })
     {
         body = body
             .child(label("Captures from this chat", CARD_HEAD, t.ink))
@@ -1221,6 +1346,75 @@ mod tests {
             Some(fixture_browser_image()),
         );
         assert!(s.computer.inline_capture.is_none());
+    }
+
+    #[test]
+    fn desktop_tab_overflow_is_one_row_and_keeps_the_active_target_reachable() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            for reduced in [true, false] {
+                let mut rt = crate::app()
+                    .init(|| {
+                        let mut s = State::default();
+                        preview_active_desktop_control(&mut s);
+                        let tabs = s.docs.get_mut(VIEW).unwrap()["tabs"].as_array_mut().unwrap();
+                        for i in 2..=32 {
+                            tabs.push(json!({"id":format!("audit-{i}"),
+                                "title":format!("Research tab {i}: Aleksandra Wiśniewska-Kowalczyk · 東京研究チーム · Quarterly launch"),
+                                "host":"international-research.northwind.example.com"}));
+                        }
+                        // Invalid and duplicate backend IDs must not create conflicting targets.
+                        tabs.push(json!({"id":"../invalid", "title":"Invalid"}));
+                        tabs.push(json!({"id":"audit-2", "title":"Duplicate"}));
+                        s
+                    })
+                    .headless_runtime(size, rune::Env::default());
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                let ([x, y, w, h], _) = rt.presented("browser-tabs").unwrap();
+                let ([_, control_y, _, control_h], _) = rt.presented("Take over").unwrap();
+                assert!(
+                    h <= 34.0 && control_y + control_h < size.1,
+                    "tab row displaced controls"
+                );
+                assert!(x >= 0.0 && x + w <= size.0 && y >= 0.0);
+                assert!(rt.duplicate_keys().is_empty());
+                assert!(rt.find("tab-../invalid").is_none());
+                assert!(rt.presented("browser-preview").unwrap().0[1] < 200.0);
+                rt.click("browser-tab-next");
+                assert_eq!(rt.state.computer.selected.as_deref(), Some("audit-2"));
+                rt.frame(0.0);
+                for _ in 0..30 {
+                    rt.click("browser-tab-next");
+                    rt.frame(1.0 / 60.0);
+                }
+                assert_eq!(rt.state.computer.selected.as_deref(), Some("audit-32"));
+                for _ in 0..90 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let ([left, _, width, _], _) = rt.presented("tab-audit-32").unwrap();
+                let ([strip_left, _, strip_width, _], _) =
+                    rt.presented("browser-tab-strip").unwrap();
+                assert!(
+                    left >= strip_left - 1.0 && left + width <= strip_left + strip_width + 1.0,
+                    "active tab not fully visible: {left} {width} vs {strip_left} {strip_width}"
+                );
+                rt.click("browser-tab-prev");
+                assert_eq!(rt.state.computer.selected.as_deref(), Some("audit-31"));
+
+                // The private handoff must remove sibling titles immediately, even when animated.
+                rt.update(|s, tx| {
+                    s.docs.get_mut(VIEW).unwrap()["private"] = json!(true);
+                    s.docs.get_mut(VIEW).unwrap()["interactive"] = json!(true);
+                    s.docs.get_mut(VIEW).unwrap()["takeover_tab"] = json!("audit-31");
+                    tx.animated();
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.presented("browser-tab-strip").is_none());
+                assert!(rt.find("browser-tab-next").is_none());
+                assert!(rt.find("tab-audit-32").is_none());
+                assert!(rt.find("Resume").is_some());
+            }
+        }
     }
 
     #[test]

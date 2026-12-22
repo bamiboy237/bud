@@ -326,3 +326,39 @@ fn audit_send_motion_does_not_remount_after_editing_followup() {
         "clearing a new draft unexpectedly restarts last send"
     );
 }
+
+#[test]
+fn rail_navigation_never_paints_the_outgoing_workspace() {
+    for reduced in [false, true] {
+        let mut rt = chat_runtime("awaiting-approval", reduced);
+        // This real fixture contains an approval payload and an editable draft.
+        // Only the selected rail icon should animate across routes, not chat pixels.
+        press(&mut rt, "Home");
+        assert!(rt.state.page == crate::state::Page::Home);
+        for _ in 0..18 {
+            let old: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|el| {
+                    el.path.contains("chat-page") && el.exiting && el.opacity > 1.0 / 255.0
+                })
+                .collect();
+            assert!(old.is_empty(), "outgoing Chat still painted");
+            rt.frame(FRAME);
+        }
+        assert_eq!(rt.state.draft.text, "Keep this draft unchanged");
+        press(&mut rt, "Chat");
+        assert!(rt.state.page == crate::state::Page::Chat);
+        for _ in 0..18 {
+            assert!(
+                !rt.elements()
+                    .into_iter()
+                    .any(|el| el.path.contains("home-page")
+                        && el.exiting
+                        && el.opacity > 1.0 / 255.0)
+            );
+            rt.frame(FRAME);
+        }
+        assert_eq!(rt.state.draft.text, "Keep this draft unchanged");
+    }
+}

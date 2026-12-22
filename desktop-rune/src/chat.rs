@@ -1,16 +1,18 @@
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use reqwest::Method;
-use rune::{El, Key, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input};
+use rune::{
+    El, Key, Link, LinkPaint, ScrollSpec, Span, TextEdit, Tx, auto_grow, col, row, text_input,
+};
 use serde_json::{Value, json};
 
 use crate::{
     actions::{ComponentAction, dispatch},
     cards,
-    components::{permission_card, receipt_card, render_surface, task_bar},
+    components::{permission_card, receipt_card, render_surface, task_bar, task_status},
     state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
-        EMAIL_BODY as BODY, ICON_CLOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META, Theme, action,
-        content, ghost_icon, hairline, icon, inline, label, space,
+        BODY as COMPOSER_BODY, EMAIL_BODY as BODY, ICON_CLOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT,
+        META, Theme, action, content, ghost_icon, hairline, icon, inline, label, space,
     },
 };
 
@@ -65,9 +67,12 @@ fn composer_send(
             symbol
         }
     };
-    action(title, t)
+    let button = action(title, t)
         .key(key.to_owned())
-        .help(title.to_owned())
+        .help(if enabled { title } else { "" })
+        // Keep the editing caret for pointer sends, while preserving Tab / Return.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .press_on_return()
         .disabled(!enabled)
         .size(32.0, 32.0)
@@ -78,7 +83,65 @@ fn composer_send(
         .fill(if enabled { t.primary } else { t.send_idle })
         .hover_fill(t.primary.alpha(0.87))
         .press_fill(t.primary.alpha(0.76))
-        .child(glyph)
+        .child(glyph);
+    if enabled && !t.reduced_motion {
+        button.press_scale(0.97).press_motion(
+            rune::tok::motion::INSTANT,
+            rune::Curve::tween(0.12, rune::Easing::EASE_OUT),
+        )
+    } else {
+        button
+    }
+}
+
+// A pointer release belongs to the control that was pressed down. A
+// disabled action must not inherit the ready handler if the native input
+// method commits on focus loss (or a request settles) before release.
+fn committed_input_intent(button: El, blocked: bool) -> El {
+    let shell = row()
+        .key(if blocked {
+            "send-ime-composing"
+        } else {
+            "send-ime-ready"
+        })
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .child(button);
+    if blocked {
+        // The unavailable control should keep the editing field focused, too.
+        shell
+            .preserve_focus_on_press(true)
+            .on_press(|_: &mut State, tx: &mut Tx| tx.live_only())
+    } else {
+        shell
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn disabled_send_does_not_cover_the_latest_reply_with_a_tooltip() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("A message");
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    let [x, y, w, h] = rt.presented("send").unwrap().0;
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    rt.frame(0.01);
+    rt.frame(2.0);
+    assert_eq!(rt.help_tooltip().map(|(text, _)| text), Some("Send"));
+    rt.update(|s, _| s.draft = TextEdit::default());
+    rt.frame(0.01);
+    rt.frame(2.0);
+    assert!(
+        rt.help_tooltip().is_none(),
+        "inactive Send covered the latest reply"
+    );
 }
 
 #[cfg(test)]
@@ -158,6 +221,18 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
             y + h
         };
         let initial = bottom(&rt);
+        let [x, y, w, h] = rt.presented("transcript").unwrap().0;
+        let [px, py, pw, ph] = rt.presented("chat-empty-prompt").unwrap().0;
+        assert!((px + pw / 2.0 - x - w / 2.0).abs() < 1.0);
+        assert!((py + ph / 2.0 - y - h / 2.0).abs() < 1.0);
+        if let Some(folder) = std::env::var_os("BUD_CHAT_EMPTY_QA_DIR") {
+            let path =
+                std::path::PathBuf::from(folder).join(format!("chat-empty-{}.png", width as u32));
+            let size = (width as u32, height as u32);
+            let rgba = crate::cpu_frame(&mut rt, size).unwrap();
+            rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+        }
+
         assert!(initial > height - 40.0, "composer bottom: {initial}");
         rt.click("draft");
         rt.key(rune::KeyEvent {
@@ -173,6 +248,7 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
         rt.settle_all();
         rt.frame(0.65);
         assert!((bottom(&rt) - initial).abs() < 0.5);
+        assert!(rt.find("chat-empty").is_none());
         rt.update(|s, _| {
             s.snapshot.run_active = false;
             s.snapshot.transcript =
@@ -182,6 +258,83 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
         rt.frame(1.3);
         assert!((bottom(&rt) - initial).abs() < 0.5);
         assert_eq!(rt.presented_focus_key(), Some("draft"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn known_empty_chat_prompt_is_absent_during_hydration_and_error() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for (w, h) in [(720., 510.), (1120., 780.)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview_empty(&mut s);
+                        s.docs.insert(
+                            "settings",
+                            json!({"appearance":{"theme":preset,"mode":mode}}),
+                        );
+                        s
+                    })
+                    .headless_runtime((w, h), rune::Env::default());
+                rt.set_system_reduced_motion(mode == "dark");
+                rt.frame(0.0);
+                let dock = rt.presented("composer-dock").unwrap().0;
+                assert!(rt.find("chat-empty-prompt").is_some());
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some("What’s on your mind?"))
+                );
+                let capture = |rt: &mut rune::Runtime<State>, state: &str| {
+                    if let Some(base) = std::env::var_os("BUD_CHAT_EMPTY_QA_DIR") {
+                        let path = std::path::PathBuf::from(base)
+                            .join(format!("{preset}-{mode}-{}-{state}.png", w as u32));
+                        let size = (w as u32, h as u32);
+                        let rgba = crate::cpu_frame(rt, size).unwrap();
+                        rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+                    }
+                };
+                capture(&mut rt, "first");
+                rt.update(|s, _| {
+                    s.starting = true;
+                    s.busy = true;
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                capture(&mut rt, "loading-existing");
+                rt.update(|s,_| {
+                    s.starting=false;s.busy=false;
+                    s.snapshot.transcript=serde_json::from_value(json!([
+                        {"role":"user","seq":1,"text":"What changed in the review?"},
+                        {"role":"assistant","seq":2,"text":"The report is ready. All three milestones are confirmed."}
+                    ])).unwrap();
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                capture(&mut rt, "hydrated");
+                rt.update(|s, _| {
+                    s.snapshot.transcript.clear();
+                    s.stream_error = Some("Synthetic reconnect".into());
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert!(rt.find("chat-reconnecting").is_some());
+                rt.update(|s, _| {
+                    s.stream_error = None;
+                    s.snapshot.recent_runs.push(crate::state::RunOutcome {
+                        status: "failed".into(),
+                        kind: Some("network".into()),
+                    });
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+            }
+        }
     }
 }
 
@@ -224,8 +377,8 @@ pub(crate) fn has_primary_composer(s: &State) -> bool {
         && !showing_task
 }
 
-pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
-    if let Some(view) = crate::artifacts::view(s, t) {
+pub fn view(s: &State, t: Theme, viewport_width: f32, viewport_height: f32) -> El {
+    if let Some(view) = crate::artifacts::view(s, t, viewport_width) {
         return view;
     }
     if let Some(detail) = task_detail(s, t) {
@@ -233,11 +386,16 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     }
     let compact = viewport_height < 620.0;
     let inline_capture = crate::computer_flow::chat_preview(s, t);
+    let has_inline_capture = inline_capture.is_some();
     let mut timeline = content(READING_WIDTH)
         .key("chat-reading-column")
-        .pt(t.space.xxl + 4.0)
-        .pb(14.0)
-        .gap(14.0);
+        .pt(if compact {
+            t.space.xl
+        } else {
+            t.space.xxl + 4.0
+        })
+        .pb(t.space.xl)
+        .gap(t.space.sm);
     let mut activities = s.activities.as_slice();
     let mut review_slot = review_lane(s, t);
     for (index, turn) in s.snapshot.transcript.iter().enumerate() {
@@ -259,27 +417,45 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
             timeline =
                 timeline.children(drafts.iter().map(|item| cards::previous_draft(s, item, t)));
         }
+        // Keep short consecutive messages close without compressing the exchange
+        // between the owner and Bud. Attachments belong to the same turn.
+        let role_changed = index > 0 && s.snapshot.transcript[index - 1].role != turn.role;
+        let turn_margin = if role_changed { t.space.xl } else { 0.0 };
         let mut block = if turn.role == "user" {
             if let Some(activity) = cards::activity(s, group, t) {
                 timeline = timeline.child(activity);
             }
-            col().key(key).w_full().items_end().gap(6.0).child(
-                label(&turn.text, BODY, t.ink)
-                    .key("user-bubble")
-                    .max_w(540.0)
-                    .wrap_anywhere()
-                    .selectable(true)
-                    .px(11.0)
-                    .py(7.0)
-                    .radius(11.0)
-                    .fill(t.user_bubble),
-            )
+            col()
+                .key(key)
+                .w_full()
+                .items_end()
+                .gap(t.space.xs)
+                .mt(turn_margin)
+                .children(turn.attachments.iter().map(|file| attachment(file, t)))
+                .children((!turn.text.is_empty()).then(|| {
+                    label(&turn.text, BODY, t.ink)
+                        .key("user-bubble")
+                        .max_w(520.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true)
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(16.0)
+                        .fill(t.user_bubble)
+                }))
         } else {
-            let mut block = col().key(key.clone()).w_full().gap(8.0);
+            let mut block = col()
+                .key(key.clone())
+                .w_full()
+                .gap(t.space.sm)
+                .mt(turn_margin);
             if let Some(activity) = cards::activity(s, group, t) {
                 block = block.child(activity);
             }
-            block = block.child(markdown(s, &key, &turn.text, t));
+            if !turn.text.is_empty() {
+                block = block.child(markdown(s, &key, &turn.text, t));
+            }
             if let Some(drafts) = s
                 .snapshot
                 .transcript
@@ -311,8 +487,8 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
             }
             block
         };
-        for file in &turn.attachments {
-            block = block.child(attachment(file, t));
+        if turn.role != "user" {
+            block = block.children(turn.attachments.iter().map(|file| attachment(file, t)));
         }
         timeline = timeline.child(block);
         if turn.seq.is_some()
@@ -347,13 +523,13 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
         let id = format!("approval:{approval}");
         if s.snoozed.contains(&id) {
             timeline = timeline
-                .child(restore(id, "Review snoozed request", t).key(format!("review-{approval}")));
+                .child(restore(id, "snoozed review request", t).key(format!("review-{approval}")));
         } else if !ReviewLane::accepts(card) {
             timeline = timeline.child(
                 col()
                     .w_full()
                     .key(format!("review-{approval}"))
-                    .max_w(400.0)
+                    .max_w(520.0)
                     .child(cards::approval(s, card, t)),
             );
         }
@@ -384,6 +560,7 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
         timeline = timeline.child(frame);
     }
     if s.snapshot.run_active
+        && s.stream_error.is_none()
         && s.review_execution.is_empty()
         && !crate::file_flow::has_active_surface(s)
         && s.stream.is_empty()
@@ -420,7 +597,9 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     }
     if s.stream_error.is_some() {
         timeline = timeline.child(
-            label("Reconnecting to this conversation…", META, t.secondary).key("chat-reconnecting"),
+            label("Reconnecting…", META, t.secondary)
+                .key("chat-reconnecting")
+                .role("status"),
         );
     }
     let mut root = col().w_full().min_h(0.0).grow(1.0).items_center();
@@ -446,22 +625,117 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
                 .child(label("Activity", LABEL, t.ink)),
         );
     }
-    root = root.child(
-        col()
-            .key("transcript")
-            .w_full()
-            .grow(1.0)
-            .shrink()
-            .min_h(0.0)
-            .items_center()
-            .scroll(ScrollSpec::stick_bottom())
-            .child(timeline),
-    );
+    // The primary session id is committed only alongside its loaded snapshot.
+    // Keep the invitation out of reconnect, session-switch and error states.
+    let first_conversation = has_primary_composer(s)
+        && !s.starting
+        && !s.busy
+        && !has_inline_capture
+        && s.snapshot.transcript.is_empty()
+        && s.activities.is_empty()
+        && s.stream.is_empty()
+        && !s.snapshot.run_active
+        && !s.sending
+        && s.snapshot.pending_approvals.is_empty()
+        && s.snapshot.pending_setup.is_empty()
+        && s.snapshot.surfaces.is_empty()
+        && s.snapshot.tasks.is_empty()
+        && s.snapshot.background_items.is_empty()
+        && s.snapshot.queued_messages.is_empty()
+        && s.snapshot.recent_runs.is_empty()
+        && !s.snapshot.queue_paused
+        && s.review_execution.is_empty()
+        && s.error.is_none()
+        && s.stream_error.is_none()
+        && s.send_error.is_none()
+        && !matches!(
+            s.snapshot.status.as_str(),
+            "failed" | "cancelled" | "interrupted"
+        );
+    let tail_flag = format!("chat-tail-away:{}", s.session);
+    let scroll_flag = tail_flag.clone();
+    // The native viewport reports only threshold crossings, not every scroll
+    // frame. Pin the jump control over the transcript instead of stealing
+    // height from it or moving the composer when it appears.
+    let mut scroll_area = col()
+        .key("transcript-area")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(
+            col()
+                .key("transcript")
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_edge_fade(20.0)
+                .scroll_margin(20.0)
+                .on_scroll_tail_gap_if(48.0, move |s: &mut State, away| {
+                    if away {
+                        s.flags.insert(scroll_flag.clone())
+                    } else {
+                        s.flags.remove(&scroll_flag)
+                    }
+                })
+                .child(timeline),
+        );
+    if first_conversation {
+        scroll_area = scroll_area.child(
+            col()
+                .key("chat-empty")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    label("What’s on your mind?", crate::theme::TITLE, t.ink)
+                        .key("chat-empty-prompt")
+                        .role("heading")
+                        .level(1),
+                ),
+        );
+    }
+    if s.flags.contains(&tail_flag) {
+        scroll_area = scroll_area.child(
+            row()
+                .key("chat-tail-control")
+                .pin(Some(0.0), None, Some(0.0), Some(6.0))
+                .center()
+                .child(
+                    crate::theme::catalog_ghost_icon(
+                        "chat-jump-latest",
+                        "Jump to latest message",
+                        "arrow-down",
+                        t,
+                    )
+                    .radius(16.0)
+                    .fill(t.card)
+                    .border(1.0, t.card_border)
+                    .shadow(
+                        t.elevation.card_y,
+                        t.elevation.card_blur,
+                        t.elevation.card_shadow,
+                    )
+                    .wheel_passes_below()
+                    .press_on_return()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        tx.scroll_to_bottom("transcript");
+                        if !s.in_activity() && tx.by_keys() {
+                            tx.focus("draft", true);
+                        }
+                    }),
+                ),
+        );
+    }
+    root = root.child(scroll_area);
     if !s.in_activity()
         && let Some(tasks) = task_bar(s, t)
     {
         root = root.child(
             content(READING_WIDTH)
+                .key("task-bar-scroll")
                 .pb(6.0)
                 .max_h(if compact { 54.0 } else { 100.0 })
                 .scroll(ScrollSpec::default())
@@ -502,52 +776,92 @@ fn attachment(file: &Value, t: Theme) -> El {
     action(&format!("Open {name}"), t)
         .key(format!("attachment-{id}"))
         .max_w(420.0)
-        .gap(6.0)
-        .px(10.0)
-        .py(5.0)
-        .radius(t.radius.sm)
+        .min_w(0.0)
+        .min_h(32.0)
+        .gap(t.space.sm)
+        .px(t.space.md)
+        .radius(t.radius.md)
         .fill(t.well)
-        .child(icon(ICON_FILE, t.secondary))
-        .child(label(&name, META, t.prose).min_w(0.0).truncate_fade())
+        .help(format!("Open {name}"))
+        .press_on_return()
+        .child(icon(ICON_FILE, t.secondary).shrink_by(0.0))
+        .child(label(&name, META, t.prose).min_w(0.0).truncate_middle())
         .on_press(move |s: &mut State| s.open_attachment(&id, &name))
 }
 
 fn restore(id: String, title: &str, t: Theme) -> El {
-    inline(&format!("Restore · {title}"), t)
-        .key(format!("chat-restore-{id}"))
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                ComponentAction::RestoreItem {
-                    item_id: id.clone(),
-                },
-            );
-        })
+    inline(
+        &format!(
+            "Restore {}",
+            if title.trim().is_empty() {
+                "item"
+            } else {
+                title
+            }
+        ),
+        t,
+    )
+    .key(format!("chat-restore-{id}"))
+    .on_press(move |s: &mut State, tx: &mut Tx| {
+        dispatch(
+            s,
+            tx,
+            ComponentAction::RestoreItem {
+                item_id: id.clone(),
+            },
+        );
+    })
 }
 
-pub(crate) fn open_task(s: &mut State, tid: i64) {
-    if tid <= 0 || !s.snapshot.tasks.iter().any(|task| task["task_id"] == tid) {
+const TASK_FETCH_ERROR: &str = "Couldn’t load this task.";
+
+pub(crate) fn open_task(s: &mut State, tid: i64, keyboard: bool) {
+    if s.page != Page::Chat
+        || s.session.is_empty()
+        || tid <= 0
+        || !s.snapshot.tasks.iter().any(|task| task["task_id"] == tid)
+    {
         return;
     }
+    if s.task_fetch.is_some_and(|(_, pending)| pending == tid) {
+        return;
+    }
+    let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
+        return;
+    };
     let session = s.session.clone();
-    s.mutate(
-        Method::GET,
-        format!("sessions/{session}/tasks/{tid}"),
-        None,
-        None,
-        move |s, mut doc, _| {
-            if session != s.session || s.page != Page::Chat {
+    let return_focus = if s.doc("task-detail")["task"]["task_id"] == tid {
+        "task-refresh"
+    } else {
+        "task-back"
+    };
+    s.task_fetch_revision = s.task_fetch_revision.wrapping_add(1);
+    let request = (s.task_fetch_revision, tid);
+    s.task_fetch = Some(request);
+    if s.error.as_deref() == Some(TASK_FETCH_ERROR) {
+        s.error = None;
+    }
+    tokio::spawn(async move {
+        let result = api
+            .get::<Value>(&format!("sessions/{session}/tasks/{tid}"))
+            .await;
+        handle.update(move |s, tx| {
+            if session != s.session || s.page != Page::Chat || s.task_fetch != Some(request) {
                 return;
             }
-            if doc["task"]["task_id"] != tid {
-                s.error = Some("Couldn’t load this task.".into());
-                return;
+            s.task_fetch = None;
+            match result {
+                Ok(mut doc) if doc["task"]["task_id"] == tid => {
+                    doc["parent"] = json!(session);
+                    s.docs.insert("task-detail", doc);
+                    if keyboard {
+                        tx.focus(return_focus, true);
+                    }
+                }
+                _ => s.error = Some(TASK_FETCH_ERROR.into()),
             }
-            doc["parent"] = json!(session);
-            s.docs.insert("task-detail", doc);
-        },
-    );
+        });
+    });
 }
 
 fn task_detail(s: &State, t: Theme) -> Option<El> {
@@ -558,6 +872,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let brief = &detail["brief"];
+    let (status, tone) = task_status(task, t);
     let mut body = content(READING_WIDTH)
         .key("task-detail")
         .py(24.0)
@@ -569,8 +884,12 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                 .child(
                     ghost_icon("task-back", "Back to chat", crate::theme::ICON_BACK, t)
                         .key("task-back")
-                        .on_press(|s: &mut State| {
-                            s.docs.remove("task-detail");
+                        .press_on_return()
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.dismiss_task_detail();
+                            if tx.by_keys() {
+                                tx.focus(format!("queued-task-{tid}"), true);
+                            }
                         }),
                 )
                 .child(space())
@@ -582,21 +901,17 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                         t,
                     )
                     .key("task-refresh")
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| open_task(s, tid)),
+                    .press_on_return()
+                    .disabled(s.task_fetch.is_some_and(|(_, id)| id == tid))
+                    .on_press(move |s: &mut State, tx: &mut Tx| open_task(s, tid, tx.by_keys())),
                 ),
         )
         .child(label(string(task, "title"), LABEL, t.ink).wrap_anywhere())
-        .child(label(
-            Theme::lifecycle_label(string(task, "status")),
-            META,
-            t.secondary,
-        ));
+        .child(label(status, META, tone).key("task-detail-status"));
     for (name, value) in [
         ("Waiting", string(task, "stalled")),
         ("Goal", string(brief, "goal")),
         ("Expected result", string(brief, "expected_result")),
-        ("Outcome", string(task, "outcome")),
         ("Result", string(task, "result")),
         ("Report", string(task, "report")),
     ] {
@@ -620,7 +935,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                 .key("task-conversation")
                 .disabled(s.busy || s.sending)
                 .on_press(move |s: &mut State| {
-                    s.docs.remove("task-detail");
+                    s.dismiss_task_detail();
                     s.open_activity(target.clone());
                 }),
         );
@@ -666,7 +981,7 @@ fn update_queue(s: &mut State, session: &str, id: &str, field: &str, remove: boo
         return;
     }
     let text = s.field(field).trim().to_owned();
-    if !remove && text.is_empty() {
+    if !remove && (text.is_empty() || s.field_is_composing(field)) {
         return;
     }
     let (method, body, confirmed) = if remove {
@@ -675,16 +990,36 @@ fn update_queue(s: &mut State, session: &str, id: &str, field: &str, remove: boo
         (Method::PATCH, Some(json!({"text": text})), "edited")
     };
     let key = field.to_owned();
+    let session = session.to_owned();
+    let id = id.to_owned();
     s.mutate(
         method,
         format!("sessions/{session}/queue/{id}"),
         body,
         None,
-        move |s, result, _| {
+        move |s, result, tx| {
             if result[confirmed] != true {
                 s.error = Some("This message is no longer queued.".into());
-            } else if remove || s.field(&key).trim() == text {
+            } else if remove || (s.field(&key).trim() == text && !s.field_is_composing(&key)) {
+                // An acknowledgement may close the exact editor, but cannot
+                // steal focus from new input or a view opened in the meantime.
+                let still_in_row = s.session == session
+                    && s.page == Page::Chat
+                    && tx.focus_within(&format!("queue-message-{id}"));
                 s.fields.remove(&key);
+                if still_in_row {
+                    let row_exists = s
+                        .snapshot
+                        .queued_messages
+                        .iter()
+                        .any(|item| string(item, "message_id") == id);
+                    let ring = tx.focus_visible();
+                    if remove || !row_exists {
+                        tx.focus("draft", ring);
+                    } else {
+                        tx.focus(format!("queue-edit-{id}"), ring);
+                    }
+                }
             }
         },
     );
@@ -705,10 +1040,35 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
         let escape_key = key.clone();
         let edit_button = format!("queue-edit-{id}");
         let escape_button = edit_button.clone();
-        let field = crate::theme::input(s, &key, "Edit queued message", t).max_len(100_000);
+        let field = crate::theme::input(s, &key, "Edit queued message", t)
+            .wrap_anywhere()
+            .max_len(100_000);
+        let composing = s.field_is_composing(&key);
+        let enabled =
+            !s.busy && !composing && !s.field(&key).trim().is_empty() && s.field(&key) != original;
+        let save = crate::theme::catalog_ghost_icon(
+            format!("queue-save-{id}"),
+            "Save queued message",
+            "check",
+            Theme {
+                secondary: if enabled { t.secondary } else { t.disabled_ink },
+                ..t
+            },
+        )
+        .press_on_return()
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
+        .disabled(!enabled);
+        let save = if enabled {
+            save.on_press(move |s: &mut State| update_queue(s, &session, &id, &save_key, false))
+        } else {
+            save.help("")
+                .hover_fill(rune::Color::TRANSPARENT)
+                .press_fill(rune::Color::TRANSPARENT)
+        };
         bar = bar
             .on_key_preview(move |s: &mut State, event, tx| {
-                if event.key == Key::Escape && !s.busy {
+                if event.key == Key::Escape && !s.busy && !s.field_is_composing(&escape_key) {
                     s.fields.remove(&escape_key);
                     tx.focus(&escape_button, true);
                     return true;
@@ -716,17 +1076,7 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
                 false
             })
             .child(auto_grow(field, 1, 3).w(0.0).grow(1.0).min_w(0.0))
-            .child(
-                crate::theme::catalog_ghost_icon(
-                    format!("queue-save-{id}"),
-                    "Save queued message",
-                    "check",
-                    t,
-                )
-                .press_on_return()
-                .disabled(s.busy || s.field(&key).trim().is_empty() || s.field(&key) == original)
-                .on_press(move |s: &mut State| update_queue(s, &session, &id, &save_key, false)),
-            )
+            .child(committed_input_intent(save, !enabled))
             .child(
                 crate::theme::catalog_ghost_icon(
                     format!("queue-cancel-{key}"),
@@ -818,7 +1168,7 @@ fn review_lane(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let mut lane =
-        crate::review_motion::surface(col().key("review-lane").w_full().max_w(400.0).gap(6.0), t);
+        crate::review_motion::surface(col().key("review-lane").w_full().max_w(520.0).gap(6.0), t);
     if !pending.is_empty() {
         let approval = if pending.len() > 1 {
             cards::review_queue(s, &pending, t)
@@ -872,7 +1222,7 @@ fn receipt_group(s: &State, turn: &str, receipts: &[&Value], t: Theme) -> El {
         .max()
         .map(|when| {
             when.with_timezone(&chrono::Local)
-                .format("%b %-d · %-I:%M %p")
+                .format("%b %-d, %-I:%M %p")
                 .to_string()
         });
     let title = format!("{} actions confirmed", receipts.len());
@@ -886,7 +1236,7 @@ fn receipt_group(s: &State, turn: &str, receipts: &[&Value], t: Theme) -> El {
     }
     let mut group = crate::theme::card(t)
         .key("receipt-group")
-        .max_w(400.0)
+        .max_w(520.0)
         .padding(6.0)
         .gap(2.0)
         .child(
@@ -982,7 +1332,7 @@ fn review_execution(s: &State, t: Theme) -> Option<El> {
             .any(|step| matches!(step.step, ReviewStep::Pending | ReviewStep::Executing));
     let mut result = crate::theme::card(t)
         .key("review-execution")
-        .max_w(400.0)
+        .max_w(520.0)
         .padding(10.0)
         .gap(4.0)
         .child(label(
@@ -1073,7 +1423,6 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
         ),
     };
     let needs_account = needs_account && !s.needs_onboarding;
-    let paused = s.snapshot.queue_paused && !s.snapshot.queued_messages.is_empty();
     let action = needs_account.then(|| {
         inline("Model access", t)
             .key("run-failure-recovery")
@@ -1084,7 +1433,7 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
                 tx.focus("manage-accounts", true);
             })
     });
-    let mut card = col()
+    let card = col()
         .key("run-failure")
         .label(title)
         .w_full()
@@ -1094,16 +1443,6 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
         .fill(t.rose_bg)
         .child(label(title, LABEL, t.error).wrap_anywhere())
         .child(label(advice, META, t.secondary).wrap_anywhere());
-    if paused {
-        card = card.child(
-            label(
-                "Later messages are paused. Resume when you’re ready.",
-                META,
-                t.secondary,
-            )
-            .wrap_anywhere(),
-        );
-    }
     Some(card.children(action.map(|action| row().child(action))))
 }
 
@@ -1122,26 +1461,34 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
     } else {
         "Ask Bud…"
     };
-    let field = text_input(&s.draft, BODY)
+    let field = text_input(&s.draft, COMPOSER_BODY)
         .key("draft")
         .label(hint)
         .w_full()
-        .min_h(23.0)
+        .min_h(20.0)
+        .wrap_anywhere()
         .color(t.prose)
-        .placeholder(hint, t.muted)
+        .placeholder(hint, t.secondary)
         .caret(t.ink, t.accent.alpha(0.22))
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| s.send_message());
-    let send = composer_send(
+    let button = composer_send(
         "send",
         "Send",
         enabled,
         s.sending,
         s.send_motion_until.map(|_| s.send_motion_token),
         t,
-    )
-    .on_press(State::send_message);
+    );
+    let send = committed_input_intent(
+        if enabled {
+            button.on_press(State::send_message)
+        } else {
+            button
+        },
+        s.draft.is_composing(),
+    );
     let mut dock = crate::review_motion::surface(
         content(READING_WIDTH)
             .key("composer-dock")
@@ -1149,16 +1496,31 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
             .gap(6.0),
         t,
     );
-    if has_primary_composer(s) {
-        dock = dock.children(crate::chat_shell_feedback(s, t));
+    let mut context = Vec::new();
+    let queue = &s.snapshot.queued_messages;
+    if !queue.is_empty() {
+        context.push(
+            col()
+                .key("queued-messages")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    label(
+                        if paused { "Queue paused" } else { "Queued" },
+                        META,
+                        t.secondary,
+                    )
+                    .key("queued-heading")
+                    .role("status"),
+                )
+                .children(queue.iter().map(|item| queued_message(s, item, t))),
+        );
     }
     if !s.attachments.is_empty() {
-        dock = dock.child(
+        context.push(
             col()
                 .key("staged-files")
                 .w_full()
-                .max_h(if compact { 68.0 } else { 76.0 })
-                .scroll(ScrollSpec::default())
                 .child(
                     row()
                         .w_full()
@@ -1184,7 +1546,7 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                                         .max_w(150.0)
                                         .min_w(0.0)
                                         .shrink_by(1.0)
-                                        .truncate_fade()
+                                        .truncate_middle()
                                         .help(file.name.clone()),
                                 )
                                 .child(
@@ -1195,15 +1557,25 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                                         t,
                                     )
                                     .press_on_return()
+                                    .keyboard_focus_only()
+                                    .preserve_focus_on_press(true)
                                     .disabled(s.sending)
-                                    .on_press(move |s: &mut State| s.remove_attachment(&id)),
+                                    .on_press(
+                                        move |s: &mut State, tx: &mut Tx| {
+                                            s.remove_attachment(&id);
+                                            tx.focus("draft", false);
+                                        },
+                                    ),
                                 )
                         })),
                 ),
         );
     }
+    if has_primary_composer(s) {
+        context.extend(crate::chat_shell_feedback(s, t));
+    }
     if let Some(error) = &s.attachment_error {
-        dock = dock.child(
+        context.push(
             row()
                 .key("chat-attachment-error")
                 .w_full()
@@ -1214,6 +1586,7 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap_anywhere()
+                        .max_lines(3)
                         .help(error.clone()),
                 )
                 .child(
@@ -1224,12 +1597,17 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         t,
                     )
                     .press_on_return()
-                    .on_press(|s: &mut State| s.attachment_error = None),
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.attachment_error = None;
+                        tx.focus("draft", false);
+                    }),
                 ),
         );
     }
     if let Some(error) = &s.send_error {
-        dock = dock.child(
+        context.push(
             row()
                 .key("chat-send-error")
                 .w_full()
@@ -1252,27 +1630,32 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         t,
                     )
                     .press_on_return()
-                    .on_press(|s: &mut State| s.send_error = None),
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.send_error = None;
+                        tx.focus("draft", false);
+                    }),
                 ),
+        );
+    }
+    if !context.is_empty() {
+        // One bounded scroll for all auxiliary content. Independent caps on each
+        // section can still sum above the window and push the conversation out.
+        dock = dock.child(
+            col()
+                .key("composer-context")
+                .role("region")
+                .label("Queued messages, attachments and composer feedback")
+                .w_full()
+                .max_h(if compact { 156.0 } else { 248.0 })
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_fade(rune::ScrollFade::feather(10.0))
+                .scroll_margin(10.0)
+                .child(col().w_full().gap(6.0).children(context)),
         );
     }
     let mut controls = row().items_center().gap(4.0).shrink_by(0.0);
-    let queue = &s.snapshot.queued_messages;
-    if !queue.is_empty() {
-        dock = dock.child(
-            col()
-                .w_full()
-                .max_h(if compact { 74.0 } else { 110.0 })
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(label("Queued", META, t.secondary).key("queued-heading"))
-                        .children(queue.iter().map(|item| queued_message(s, item, t))),
-                ),
-        );
-    }
     if paused || !queue.is_empty() {
         controls = controls.child(
             crate::theme::catalog_ghost_icon(
@@ -1285,6 +1668,8 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                 if paused { "play" } else { "pause" },
                 t,
             )
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
             .press_on_return()
             .disabled(s.busy)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1307,6 +1692,8 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
     if active && !has_review_stop {
         controls = controls.child(
             crate::theme::catalog_ghost_icon("Stop", "Stop current response", "square", t)
+                .keyboard_focus_only()
+                .preserve_focus_on_press(true)
                 .press_on_return()
                 .size(32.0, 32.0)
                 .radius(16.0)
@@ -1317,17 +1704,19 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
         );
     }
     let shell = row()
-        .radius(17.0)
+        .radius(18.5)
         .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(2.0, 9.0, t.ink.alpha(if t.dark { 0.02 } else { 0.06 }))
+        .border(0.5, t.card_border)
+        .shadow(1.0, 8.0, t.ink.alpha(if t.dark { 0.0 } else { 0.055 }))
         .key("composer")
+        .role("form")
+        .label("Message composer")
         .w_full()
         .items_end()
-        .min_h(41.0)
-        .px(7.0)
-        .py(4.0)
-        .gap(7.0)
+        .min_h(37.0)
+        .px(5.0)
+        .py(2.0)
+        .gap(6.0)
         .focus_within_ring(1.0, 0.0, t.interaction.focus_ring);
     if let Some(id) = custom {
         return dock.child(custom_composer(s, t, id, shell, controls));
@@ -1340,6 +1729,14 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                     .size(32.0, 32.0)
                     .radius(16.0)
                     .disabled(s.sending || s.attachments.len() >= 5 || s.session.is_empty())
+                    .help(if s.attachments.len() >= 5 {
+                        "Up to five attachments per message"
+                    } else {
+                        "Add attachment"
+                    })
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .press_on_return()
                     .on_press(State::pick_attachments),
             )
             .child(
@@ -1348,8 +1745,10 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                     1,
                     if compact { 5 } else { 7 },
                 )
-                .max_h(if compact { 106.0 } else { 160.0 })
-                .mb(4.5)
+                .max_h(if compact { 100.0 } else { 140.0 })
+                .scroll_fade(rune::ScrollFade::feather(8.0))
+                .scroll_margin(8.0)
+                .mb(6.0)
                 .key("draft-viewport")
                 .w(0.0)
                 .grow(1.0)
@@ -1363,12 +1762,15 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
     let key = format!("custom-answer-{id}");
     let empty = TextEdit::default();
     let edit = s.fields.get(&key).unwrap_or(&empty);
-    let enabled = !s.busy && !s.sending && !edit.text.trim().is_empty();
+    let enabled = !s.busy && !s.sending && !edit.is_composing() && !edit.text.trim().is_empty();
     let submit = {
         let key = key.clone();
         let id = id.to_owned();
         move |s: &mut State, tx: &mut Tx| {
-            if !s.sending && crate::questions::custom_answer_id(s) == Some(id.as_str()) {
+            if !s.sending
+                && !s.field_is_composing(&key)
+                && crate::questions::custom_answer_id(s) == Some(id.as_str())
+            {
                 let answer = s.field(&key).to_owned();
                 crate::questions::submit_custom_answer(s, tx, &id, &answer);
             }
@@ -1380,23 +1782,29 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             tx.focus("draft", false);
         }
     };
-    let field = text_input(edit, BODY)
+    let escape_field = key.clone();
+    let field = text_input(edit, COMPOSER_BODY)
         .key(key.clone())
         .label("Your answer")
-        .placeholder("Your answer…", t.muted)
+        .placeholder("Your answer…", t.secondary)
         .color(t.prose)
         .caret(t.ink, t.accent.alpha(0.22))
+        .wrap_anywhere()
         .max_len(2_000)
-        .min_h(23.0)
+        .min_h(20.0)
         .w_full()
         .disabled(s.busy)
         .on_edit(move |s: &mut State| s.fields.entry(key.clone()).or_default())
         .on_submit(submit.clone());
     shell
         .fill(t.card)
-        .min_h(50.0)
+        .radius(18.5)
+        .min_h(37.0)
+        .px(5.0)
+        .py(2.0)
+        .gap(6.0)
         .on_key_preview(move |s: &mut State, event, tx| {
-            if event.key == Key::Escape && !s.busy {
+            if event.key == Key::Escape && !s.busy && !s.field_is_composing(&escape_field) {
                 cancel(s, tx);
                 return true;
             }
@@ -1410,49 +1818,191 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
                 t,
             )
             .size(32.0, 32.0)
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
+            .press_on_return()
             .disabled(s.busy)
             .on_press(cancel),
         )
-        .child(auto_grow(field, 1, 5).mb(4.5).w(0.0).grow(1.0).min_w(0.0))
         .child(
-            controls.child(
-                composer_send("send-custom-answer", "Send answer", enabled, false, None, t)
-                    .on_press(submit),
-            ),
+            auto_grow(field, 1, 5)
+                .scroll_fade(rune::ScrollFade::feather(8.0))
+                .scroll_margin(8.0)
+                .mb(6.0)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
         )
+        .child(controls.child(committed_input_intent(
+            {
+                let button =
+                    composer_send("send-custom-answer", "Send answer", enabled, false, None, t);
+                if enabled {
+                    button.on_press(submit)
+                } else {
+                    button
+                }
+            },
+            edit.is_composing(),
+        )))
+}
+
+// The same inline model is used by prose paragraphs and table cells. A styled
+// link must also be a real pointer/keyboard target, not a dead underline.
+#[derive(Default)]
+struct MarkdownInline {
+    text: String,
+    spans: Vec<Span>,
+    strikes: Vec<(usize, usize, Option<rune::Color>)>,
+    links: Vec<Link>,
+}
+
+impl MarkdownInline {
+    fn render(self, style: rune::tok::TextStyle, color: rune::Color) -> El {
+        let mut node = label(self.text, style, color)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .spans(self.spans)
+            .strikes(self.strikes)
+            .selectable(true);
+        if !self.links.is_empty() {
+            let mut targets = Vec::with_capacity(self.links.len());
+            for link in self.links {
+                if let Some(href) = &link.href {
+                    targets.push((link.id.clone(), href.clone()));
+                }
+                node = node.link(link);
+            }
+            node = node.on_link(move |s: &mut State, id, tx: &mut Tx| {
+                let Some((_, destination)) = targets.iter().find(|(key, _)| key == id) else {
+                    return;
+                };
+                // Never interpret a generated URL as a tool invocation or load
+                // it automatically. Rune only receives it after user activation.
+                if tx
+                    .open_url_redacted_then(destination, |s: &mut State, result, _| {
+                        if result.is_err() {
+                            s.error = Some("Couldn’t open this link.".into());
+                        }
+                    })
+                    .is_err()
+                {
+                    s.error = Some("Couldn’t open this link.".into());
+                }
+            });
+        }
+        node
+    }
+}
+
+fn markdown_web_url(value: &str) -> Option<String> {
+    if value.len() > 8192
+        || value.contains('\\')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = reqwest::Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+struct MarkdownList {
+    next: Option<u64>,
+    marker: Option<String>,
+    marker_width: f32,
+}
+
+fn flush_markdown(
+    blocks: &mut Vec<El>,
+    block: &mut MarkdownInline,
+    heading: Option<HeadingLevel>,
+    lists: &mut [MarkdownList],
+    quote_depth: usize,
+    t: Theme,
+) {
+    if block.text.is_empty() {
+        return;
+    }
+    let heading_style = match heading {
+        Some(HeadingLevel::H1 | HeadingLevel::H2) => crate::theme::TITLE,
+        Some(_) => crate::theme::CARD_HEAD,
+        None => BODY,
+    };
+    let ink = if heading.is_some() {
+        t.row_ink
+    } else {
+        t.prose
+    };
+    let mut text = std::mem::take(block).render(heading_style, ink).w_full();
+    if let Some(level) = heading {
+        text = text.role("heading").level(level as u32);
+    }
+    let indent = lists.len().saturating_sub(1).min(6) as f32 * 16.0;
+    if let Some(list) = lists.last_mut() {
+        let marker = list.marker.take().unwrap_or_default();
+        // Wrapped lines and additional paragraphs stay aligned with their
+        // own content, never with the bullet or outer list.
+        // Checklist markers are facts supplied by the message, not controls.
+        let state = match marker.as_str() {
+            "☑" => Some("Completed task"),
+            "☐" => Some("Incomplete task"),
+            _ => None,
+        };
+        let mut marker = label(marker, BODY, t.secondary)
+            .w(list.marker_width)
+            .shrink_by(0.0)
+            .align(rune::Align::End)
+            .selectable(true);
+        if let Some(state) = state {
+            marker = marker.label(state);
+        }
+        text = row()
+            .w_full()
+            .items_start()
+            .pl(indent)
+            .gap(4.0)
+            .child(marker)
+            .child(text.w(0.0).grow(1.0));
+    }
+    if quote_depth > 0 {
+        text = row()
+            .w_full()
+            .pl(quote_depth.saturating_sub(1).min(3) as f32 * 12.0)
+            .gap(10.0)
+            .child(rune::el().w(2.0).shrink_by(0.0).self_stretch().fill(t.rule))
+            .child(text.w(0.0).grow(1.0));
+    }
+    blocks.push(text.key(format!("markdown-block-{}", blocks.len())).mt(
+        if heading.is_some() && !blocks.is_empty() {
+            8.0
+        } else {
+            0.0
+        },
+    ));
 }
 
 pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
-    let mut block = String::new();
-    let mut spans = Vec::new();
+    let mut block = MarkdownInline::default();
     let mut blocks = Vec::new();
     let mut code = None;
-    let mut heading = false;
-    let mut inline = Vec::new();
-    let mut lists = Vec::new();
+    let mut heading = None;
+    let mut quote_depth: usize = 0;
+    let mut styles = Vec::new();
+    let mut link_starts = Vec::new();
+    let mut link_index = 0;
+    let mut lists: Vec<MarkdownList> = Vec::new();
     let mut table: Option<MarkdownTable> = None;
-    let flush = |blocks: &mut Vec<El>, block: &mut String, spans: &mut Vec<Span>, heading| {
-        if !block.is_empty() {
-            blocks.push(
-                label(
-                    std::mem::take(block),
-                    if heading { LABEL } else { BODY },
-                    if heading { t.row_ink } else { t.prose },
-                )
-                .w_full()
-                .wrap_anywhere()
-                .spans(std::mem::take(spans))
-                .selectable(true),
-            );
-        }
-    };
     for event in Parser::new_ext(
         source,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     ) {
         match event {
             Event::Start(Tag::Table(alignments)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 table = Some(MarkdownTable {
                     alignments,
                     rows: Vec::new(),
@@ -1461,9 +2011,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
             }
             Event::End(TagEnd::TableCell) => {
                 if let Some(table) = &mut table {
-                    table
-                        .row
-                        .push((std::mem::take(&mut block), std::mem::take(&mut spans)));
+                    table.row.push(std::mem::take(&mut block));
                 }
             }
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
@@ -1478,7 +2026,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
                 }
             }
             Event::Start(Tag::CodeBlock(kind)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 code = Some(match kind {
                     CodeBlockKind::Fenced(language) => language.into_string(),
                     CodeBlockKind::Indented => String::new(),
@@ -1487,69 +2035,131 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
             Event::End(TagEnd::CodeBlock) => {
                 let language = code.take().unwrap_or_default();
                 let id = format!("code-{key}-{}", blocks.len());
-                blocks.push(code_block(s, id, &language, std::mem::take(&mut block), t));
+                blocks.push(code_block(
+                    s,
+                    id,
+                    &language,
+                    std::mem::take(&mut block).text,
+                    t,
+                ));
             }
-            Event::Start(Tag::Heading { .. }) => heading = true,
+            Event::Start(Tag::Heading { level, .. }) => heading = Some(level),
             Event::End(TagEnd::Heading(_)) => {
-                flush(&mut blocks, &mut block, &mut spans, heading);
-                heading = false;
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                heading = None;
             }
-            Event::Start(Tag::List(first)) => lists.push(first),
-            Event::Start(Tag::Item) => match lists.last_mut() {
-                Some(Some(number)) => {
-                    block.push_str(&format!("{number}. "));
-                    *number += 1;
+            Event::Start(Tag::BlockQuote(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                quote_depth = quote_depth.saturating_sub(1);
+            }
+            Event::Start(Tag::List(first)) => {
+                // Tight Markdown lists do not emit End(Paragraph) before a
+                // nested list, so flush the parent item before changing depth.
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                lists.push(MarkdownList {
+                    next: first,
+                    marker: None,
+                    marker_width: 16.0,
+                });
+            }
+            Event::Start(Tag::Item) => {
+                if let Some(list) = lists.last_mut() {
+                    let marker = if let Some(number) = &mut list.next {
+                        let label = format!("{number}.");
+                        *number = number.saturating_add(1);
+                        label
+                    } else {
+                        "•".into()
+                    };
+                    list.marker_width = list.marker_width.max(marker.chars().count() as f32 * 7.5);
+                    list.marker = Some(marker);
                 }
-                _ => block.push_str("•  "),
-            },
+            }
             Event::End(TagEnd::List(_)) => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
                 lists.pop();
             }
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
-                flush(&mut blocks, &mut block, &mut spans, heading)
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
             }
-            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Link { .. }) => {
-                inline.push(block.len())
+            Event::TaskListMarker(checked) => {
+                if let Some(list) = lists.last_mut() {
+                    list.marker = Some(if checked { "☑" } else { "☐" }.into());
+                }
             }
-            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Link)) => {
-                if let Some(start) = inline.pop() {
-                    let span = Span::new(start, block.len());
-                    spans.push(match kind {
-                        TagEnd::Strong => span.weight(MARKDOWN_WEIGHT).color(t.emphasis),
-                        TagEnd::Emphasis => span.italic(),
-                        _ => Span {
-                            underline: Some(t.accent),
-                            ..span.color(t.accent)
-                        },
+            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough) => {
+                styles.push(block.text.len())
+            }
+            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough)) => {
+                if let Some(start) = styles.pop() {
+                    let end = block.text.len();
+                    match kind {
+                        TagEnd::Strong => block.spans.push(
+                            Span::new(start, end)
+                                .weight(MARKDOWN_WEIGHT)
+                                .color(t.emphasis),
+                        ),
+                        TagEnd::Emphasis => block.spans.push(Span::new(start, end).italic()),
+                        _ => block.strikes.push((start, end, None)),
+                    }
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                link_starts.push((block.text.len(), markdown_web_url(&dest_url)));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((start, Some(destination))) = link_starts.pop()
+                    && start < block.text.len()
+                {
+                    block.spans.push(Span {
+                        underline: Some(t.accent),
+                        ..Span::new(start, block.text.len()).color(t.accent)
                     });
+                    block.links.push(
+                        Link::new(
+                            start..block.text.len(),
+                            format!("markdown-{key}-link-{link_index}"),
+                        )
+                        .href(destination.clone())
+                        .help(destination)
+                        .hover(LinkPaint::new().underline(t.accent)),
+                    );
+                    link_index += 1;
                 }
             }
             Event::Code(value) => {
-                let start = block.len();
-                block.push_str(&value);
-                spans.push(Span {
+                let start = block.text.len();
+                block.text.push_str(&value);
+                block.spans.push(Span {
                     bg: Some(t.fill),
                     bg_pad: 2.0,
-                    ..Span::new(start, block.len()).mono()
+                    ..Span::new(start, block.text.len()).mono()
                 });
             }
             Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => {
-                block.push_str(&value)
+                block.text.push_str(&value)
             }
-            Event::SoftBreak => block.push(' '),
-            Event::HardBreak => block.push('\n'),
-            Event::Rule => blocks.push(crate::theme::hairline(t)),
+            Event::SoftBreak => block.text.push(' '),
+            Event::HardBreak => block.text.push('\n'),
+            Event::Rule => {
+                flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+                blocks.push(crate::theme::hairline(t));
+            }
             _ => {}
         }
     }
-    flush(&mut blocks, &mut block, &mut spans, heading);
-    col().w_full().gap(7.0).children(blocks)
+    flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
+    col().w_full().gap(t.space.sm).children(blocks)
 }
 
 struct MarkdownTable {
     alignments: Vec<pulldown_cmark::Alignment>,
-    rows: Vec<Vec<(String, Vec<Span>)>>,
-    row: Vec<(String, Vec<Span>)>,
+    rows: Vec<Vec<MarkdownInline>>,
+    row: Vec<MarkdownInline>,
 }
 
 impl MarkdownTable {
@@ -1566,14 +2176,14 @@ impl MarkdownTable {
                 .w_full()
                 .items_start();
             let cell_count = cells.len();
-            for (column, (text, spans)) in cells.into_iter().enumerate() {
+            for (column, text) in cells.into_iter().enumerate() {
                 let align = match self.alignments.get(column) {
                     Some(pulldown_cmark::Alignment::Center) => rune::Align::Center,
                     Some(pulldown_cmark::Alignment::Right) => rune::Align::End,
                     _ => rune::Align::Start,
                 };
                 line = line.child(
-                    label(text, if header { LABEL } else { BODY }, t.prose)
+                    text.render(if header { LABEL } else { BODY }, t.prose)
                         .key(format!("table-cell-{column}"))
                         .role(if header { "columnheader" } else { "cell" })
                         .row_index(index + 1)
@@ -1582,9 +2192,6 @@ impl MarkdownTable {
                         .w(0.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .wrap_anywhere()
-                        .spans(spans)
-                        .selectable(true)
                         .pl(if column == 0 { 0.0 } else { 8.0 })
                         .pr(if column + 1 == cell_count { 0.0 } else { 8.0 })
                         .py(7.0),
@@ -1611,6 +2218,356 @@ impl MarkdownTable {
                 .scroll_edge_fade(16.0)
                 .child(table.min_w(min_width))
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn transcript_jump_resumes_following_without_reflow_or_stealing_the_reader() {
+    for reduce in [false, true] {
+        for (w, h) in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"user","text":"Summarize the project."},
+                        {"role":"assistant","text":"A project status paragraph, with a useful detail to read and understand.\n\n".repeat(30)}
+                    ])).unwrap();
+                    s
+                })
+                .headless_runtime((w, h), rune::Env::default());
+            rt.set_system_reduced_motion(reduce);
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let dock = rt.presented("composer-dock").unwrap().0;
+            let transcript = rt.presented("transcript").unwrap().0;
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            rt.update(|_, tx| tx.scroll_to_instant("transcript", 0.0, 0.0));
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let ([x, y, width, height], _) = rt.presented("chat-jump-latest").unwrap();
+            assert!((x + width / 2.0 - transcript[0] - transcript[2] / 2.0).abs() < 1.0);
+            assert!(y + height <= dock[1] + 0.5);
+            assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+            assert_eq!(rt.presented("transcript").unwrap().0, transcript);
+
+            let reading = rt.scroll_offset_f64("transcript").unwrap().1;
+            rt.update(|s, _| {
+                s.stream
+                    .push(("current".into(), "Another update. ".repeat(40)));
+            });
+            rt.frame(1.0 / 60.0);
+            assert!((rt.scroll_offset_f64("transcript").unwrap().1 - reading).abs() < 1.0);
+            rt.click("chat-jump-latest");
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            rt.update(|s, _| {
+                s.stream[0].1.push_str(&"More live text. ".repeat(300));
+            });
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+            assert!(rt.find("chat-jump-latest").is_none());
+            assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn older_conversation_remains_readable_with_multiline_draft_in_all_palettes() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for (w, h) in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview_empty(&mut s);
+                        s.docs.insert("settings", json!({"appearance":{"theme":preset,"mode":mode}}));
+                        let mut turns = Vec::new();
+                        for i in 0..48 {
+                            turns.push(json!({"role":"user","seq":i * 2 + 1,"text":format!("Review item {i}: {}", "Quarterly-".repeat(15))}));
+                            turns.push(json!({"role":"assistant","seq":i * 2 + 2,"text":format!("## Review {i}\n\n- First item\n  - Nested note\n\n> Reference quotation\n\nA source detail for the handoff. {}", "More text. ".repeat(8))}));
+                        }
+                        s.snapshot.transcript = serde_json::from_value(json!(turns)).unwrap();
+                        s.draft = TextEdit::new("Current notes for the report.\n".repeat(8));
+                        s.snapshot.tasks = vec![json!({"task_id":1,"title":"Prepare the handoff","status":"running"})];
+                        s
+                    })
+                    .headless_runtime((w,h), rune::Env::default());
+                rt.set_system_reduced_motion(mode == "dark");
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                let dock = rt.presented("composer-dock").unwrap().0;
+                let [_, _, _, th] = rt.presented("transcript").unwrap().0;
+                let [_, sy, _, sh] = rt.presented("send").unwrap().0;
+                assert!(
+                    th >= 108.0 && sy + sh <= h - 8.0,
+                    "{preset}/{mode} at {w} x {h}"
+                );
+                assert_eq!(rt.scroll_max_f64("transcript").unwrap().0, 0.0);
+                assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+                let [x, y, tw, th] = rt.presented("transcript").unwrap().0;
+                let max = rt.scroll_max_f64("transcript").unwrap().1;
+                rt.wheel(x + tw / 2.0, y + th / 2.0, 400.0);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let before_scroll = rt.scroll_offset_f64("transcript").unwrap().1;
+                assert!(before_scroll < max - 48.0, "actual wheel did not detach");
+                let [x, y, wi, he] = rt.presented("chat-jump-latest").unwrap().0;
+                rt.wheel(x + wi / 2.0, y + he / 2.0, 48.0);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let offset = rt.scroll_offset_f64("transcript").unwrap().1;
+                assert!(
+                    offset < before_scroll,
+                    "overlay intercepts the reading scroll: {preset}/{mode}; prior {before_scroll}, now {offset}"
+                );
+                rt.update(|s, _| {
+                    s.stream
+                        .push(("current".into(), "Another update. ".repeat(120)))
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    (rt.scroll_offset_f64("transcript").unwrap().1 - offset).abs() < 1.0,
+                    "{preset}/{mode}: old {offset}, new {:?}",
+                    rt.scroll_offset_f64("transcript")
+                );
+                rt.update(|_, tx| tx.focus("chat-jump-latest", true));
+                rt.frame(0.0);
+                rt.key(rune::KeyEvent {
+                    key: Key::Enter,
+                    mods: Default::default(),
+                });
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+                assert!(rt.find("chat-jump-latest").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|node| node.key.as_deref() == Some("draft") && node.focused),
+                    "keyboard jump should bring focus to composer"
+                );
+                if let Some(base) = std::env::var_os("BUD_TRANSCRIPT_QA_DIR") {
+                    let base = std::path::PathBuf::from(base);
+                    let size = (w as u32, h as u32);
+                    let capture = |rt: &mut rune::Runtime<State>, state: &str| {
+                        let path = base.join(format!("{preset}-{mode}-{}-{state}.png", w as u32));
+                        let rgba = crate::cpu_frame(rt, size).unwrap();
+                        rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+                    };
+                    capture(&mut rt, "latest");
+                    let [x, y, w, h] = rt.presented("transcript").unwrap().0;
+                    rt.wheel(x + w / 2.0, y + h / 2.0, 400.0);
+                    rt.frame(1.0 / 60.0);
+                    rt.frame(1.0 / 60.0);
+                    assert!(rt.find("chat-jump-latest").is_some());
+                    capture(&mut rt, "detached");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn code_copy_keyboard_and_selection_stay_local_and_confirmed() {
+    for reduced in [false, true] {
+        let mut rt = crate::app().init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"assistant","seq":8,"text":"First snippet:\n\n```python\nanswer = 42\nprint(answer)\n```\n\nSecond snippet:\n\n```python\nvalue = 13\nprint(value)\n```"}
+            ])).unwrap();
+            s
+        }).headless_runtime((1120.0,780.0),rune::Env::default());
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        let copies = rt
+            .elements()
+            .into_iter()
+            .filter(|node| node.key.as_deref() == Some("copy"))
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), 2);
+        rt.update(|_, tx| tx.focus("code-turn-8-1", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.content().unwrap().text(),
+            "answer = 42\nprint(answer)\n"
+        );
+        assert_eq!(rt.state.copied_blocks.len(), 1);
+        assert_eq!(rt.find("copy-feedback-motion").is_some(), !reduced);
+        let text = rt
+            .elements()
+            .into_iter()
+            .find(|node| node.text.as_deref() == Some("value = 13\nprint(value)"))
+            .unwrap();
+        let [x, y, _, _] = text.rect;
+        rt.pointer_down(x + 13.0, y + 12.0);
+        rt.pointer_move(x + 80.0, y + 29.0);
+        rt.pointer_up(x + 80.0, y + 29.0);
+        assert!(
+            rt.selected_text().is_some_and(|s| s.contains("value")),
+            "code text should be selectable"
+        );
+        clipboard.fail_writes(Some("denied"));
+        rt.update(|_, tx| tx.focus("code-turn-8-3", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.content().unwrap().text(),
+            "answer = 42\nprint(answer)\n"
+        );
+        assert_eq!(
+            rt.state.copied_blocks.len(),
+            1,
+            "failed clipboard write must not look successful"
+        );
+        assert!(rt.state.error.is_some());
+        rt.frame(2.0);
+        assert!(rt.state.copied_blocks.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_only_messages_have_no_empty_bubble_and_keep_long_names_accessible() {
+    let filename = format!("Quarterly-研究-{}.pdf", "x".repeat(120));
+    let expected_title = format!("Open {filename}");
+    let id = "12345678901234567890123456789012";
+    let mut rt = crate::app()
+        .init(move || {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"user","seq":2,"text":"","attachments":[{"id":id,"name":filename}]},
+                {"role":"user","seq":3,"text":"One more file","attachments":[{"id":"12345678901234567890123456789034","name":"second.pdf"}]},
+                {"role":"assistant","seq":4,"text":"Ready."}
+            ])).unwrap();
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.find("turn-2/user-bubble").is_none());
+    let [x, _, w, _] = rt.presented(&format!("attachment-{id}")).unwrap().0;
+    let [left, _, width, _] = rt.presented("composer-dock").unwrap().0;
+    assert!(x >= left && x + w <= left + width);
+    let [_, file_y, _, file_h] = rt
+        .presented("attachment-12345678901234567890123456789034")
+        .unwrap()
+        .0;
+    let [_, bubble_y, _, _] = rt.presented("turn-3/user-bubble").unwrap().0;
+    assert!(file_y + file_h <= bubble_y);
+    assert_eq!(rt.scroll_max_f64("transcript").unwrap().0, 0.0);
+    let tree = rt.accessibility_tree();
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(expected_title.as_str()))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn markdown_preserves_nested_lists_and_actually_opens_safe_links() {
+    const URL: &str = "https://example.com/report";
+    const TABLE_URL: &str = "https://example.com/table";
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"assistant","text":format!(
+                    "# Project notes\n\nA [report]({URL}) and [second copy]({URL}) and [unsafe](javascript:alert(1)).\n\n- First item\n  - Nested detail\n- Second item\n\n> Source quotation\n\n| Document | Link |\n|---|---|\n| Handoff | [Table report]({TABLE_URL}) |"
+                )}
+            ])).unwrap();
+            s
+        })
+        .headless_runtime((1120., 780.), rune::Env::default());
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for text in [
+        "Project notes",
+        "First item",
+        "Nested detail",
+        "Second item",
+        "Source quotation",
+    ] {
+        assert!(
+            elements
+                .iter()
+                .any(|node| node.text.as_deref() == Some(text)),
+            "{text}"
+        );
+    }
+    let heading = rt.presented("markdown-block-0").unwrap().0;
+    let paragraph = rt.presented("markdown-block-1").unwrap().0;
+    assert!(
+        heading[3] > paragraph[3],
+        "heading should be visually primary"
+    );
+    assert!(rt.find("javascript:alert(1)").is_none());
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "rendering must not open links"
+    );
+    let link = |index| format!("markdown-turn-local-0-link-{index}");
+    let [x, y, w, h] = paragraph;
+    let start = (0..w as usize)
+        .map(|i| x + i as f32)
+        .find(|px| rt.text_offset_at("markdown-block-1", *px, y + h / 2.0) == Some(3))
+        .unwrap();
+    rt.pointer_down(start, y + h / 2.0);
+    rt.pointer_move(start + 80.0, y + h / 2.0);
+    rt.pointer_up(start + 80.0, y + h / 2.0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "dragging to select text must not activate its link"
+    );
+    rt.click(&link(0));
+    assert_eq!(rt.take_url_requests(), [URL]);
+    rt.update(|_, tx| tx.focus(link(1), true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some(link(1).as_str()));
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.take_url_requests(), [URL]);
+    rt.click(&link(2));
+    assert_eq!(rt.take_url_requests(), [TABLE_URL]);
+    for unsafe_url in [
+        "file:///etc/passwd",
+        "data:text/html,foo",
+        "javascript:alert(1)",
+        "https://a:b@example.com",
+        "https://exa mple.test",
+        "https://example.com/\\test",
+    ] {
+        assert!(markdown_web_url(unsafe_url).is_none(), "{unsafe_url}");
     }
 }
 
@@ -1650,10 +2607,6 @@ fn markdown_tables_render_cells_within_the_conversation() {
 
 fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -> El {
     let t = t.log();
-    let t = Theme {
-        muted: t.secondary,
-        ..t
-    };
     let lang = language.split_whitespace().next().unwrap_or("Text");
     let code = source.trim_end_matches('\n');
     let body = label(code, META.mono().lh(18.0), t.prose)
@@ -1676,8 +2629,13 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
                 .pl(12.0)
                 .pr(5.0)
                 .h(29.0)
-                .child(label(lang, META.mono(), t.muted))
-                .child(space())
+                .child(
+                    label(lang, META.mono(), t.secondary)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .truncate_fade()
+                        .help(lang),
+                )
                 .child(
                     crate::theme::copy_icon(s, &id, "Copy code", t)
                         .key("copy")
@@ -1717,7 +2675,9 @@ pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
                 || (hash_comments && ch == '#')
             {
                 while chars.next_if(|(_, ch)| *ch != '\n').is_some() {}
-                t.muted
+                // Comments can carry instructions and important context.
+                // Use readable secondary ink on both the code plate and file viewer.
+                t.secondary
             } else if matches!(ch, '"' | '\'' | '`') {
                 while let Some((_, next)) = chars.next_if(|(_, next)| *next != '\n') {
                     if next == ch {
@@ -1795,6 +2755,24 @@ pub(crate) fn highlight(source: &str, language: &str, t: Theme) -> Vec<Span> {
         spans.push(Span::new(start, end).color(color));
     }
     spans
+}
+
+#[test]
+fn meaningful_code_metadata_and_comments_are_readable_in_all_palettes() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let theme = Theme::new(&json!({"theme":preset,"mode":mode}), false);
+            for (surface, background) in [(theme.log(), theme.code), (theme, theme.card)] {
+                let foreground = surface.secondary;
+                let (fg, bg) = (foreground.luminance(), background.luminance());
+                let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                assert!(contrast >= 4.5, "{preset} {mode}: {contrast}");
+                let spans = highlight("# important comment", "python", surface);
+                assert_eq!(spans.len(), 1);
+                assert_eq!(spans[0].color, Some(foreground));
+            }
+        }
+    }
 }
 
 pub fn preview_empty(s: &mut State) {
@@ -2232,6 +3210,7 @@ fn long_send_error_wraps_without_moving_the_draft() {
         assert_eq!(rt.state.draft.text, "Retain this draft.");
         rt.click("dismiss-send-error");
         assert!(rt.state.send_error.is_none());
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
     }
 }
 
@@ -2280,6 +3259,258 @@ fn queued_editor_escape_restores_edit_focus_without_discarding_main_draft() {
 }
 
 #[test]
+fn markdown_checklist_strike_and_code_header_keep_meaning_and_bounds() {
+    let mut missing_strike = false;
+    let mut missing_tasks = false;
+    let mut control_clipped = false;
+    for mode in ["light", "dark"] {
+        for (width, height) in [(720., 510.), (1120., 780.)] {
+            let filename = "Northwind_Q4_2026_Operational_Readiness_International_Research_Milestones_Signed_Final_Report_"
+                .repeat(2) + ".pdf";
+            let language = "international-research-configuration-format-".repeat(12);
+            let source = format!(
+                "## Release checklist\n\n~~Tuesday, Dec 8~~ **Friday, Dec 11**\n\n- [x] Confirm scope\n- [ ] Send final notes\n\n| Area | Status |\n|---|---|\n| Launch | ~~Blocked~~ Ready |\n\n\x60\x60\x60{language}\nversion = 2\n\x60\x60\x60"
+            );
+            let comparable = source.replace("~~", "");
+            let id = "12345678901234567890123456789012";
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.docs.insert(
+                        "settings",
+                        json!({"appearance":{"theme":"studio","mode":mode}}),
+                    );
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"user","seq":1,"text":"","attachments":[{"id":id,"name":filename}]},
+                        {"role":"assistant","seq":2,"text":source}
+                    ]))
+                    .unwrap();
+                    s
+                })
+                .headless_runtime((width, height), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let size = (width as u32, height as u32);
+            let initial = crate::cpu_frame(&mut rt, size).unwrap();
+            if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+                let file = std::path::PathBuf::from(folder)
+                    .join(format!("rich-{mode}-{}.png", width as u32));
+                rune::render::write_png(&file, size.0, size.1, &initial).unwrap();
+            }
+            let region = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Tuesday, Dec 8 Friday, Dec 11"))
+                .unwrap()
+                .rect;
+            let tree = rt.accessibility_tree();
+            let done = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Completed task"));
+            let pending = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Incomplete task"));
+            missing_tasks |= !(done && pending);
+            let [x, y, w, h] = rt.presented("copy").unwrap().0;
+            let [left, _, dock_w, _] = rt.presented("composer-dock").unwrap().0;
+            control_clipped |=
+                w < 24.0 || h < 24.0 || x < left || x + w > left + dock_w + 0.5 || y + h > height;
+            // Native pixels, not parser tokens, prove the retired due date is struck.
+            rt.update(move |s, _| s.snapshot.transcript[1].text = comparable);
+            rt.frame(0.);
+            let without = crate::cpu_frame(&mut rt, size).unwrap();
+            let [x, y, w, h] = region;
+            let mut changed = 0;
+            for row in (y.max(0.) as usize)..((y + h).min(height) as usize) {
+                for col in (x.max(0.) as usize)..((x + w).min(width) as usize) {
+                    let start = (row * size.0 as usize + col) * 4;
+                    if initial[start..start + 4] != without[start..start + 4] {
+                        changed += 1;
+                    }
+                }
+            }
+            missing_strike |= changed < 8;
+        }
+    }
+    assert!(
+        !missing_strike,
+        "GFM strikethrough must paint on native prose"
+    );
+    assert!(
+        !missing_tasks,
+        "task checklist state must be available to accessibility"
+    );
+    assert!(
+        !control_clipped,
+        "long language metadata must not shrink the Copy control"
+    );
+}
+
+#[test]
+fn chat_connection_status_does_not_claim_activity_when_disconnected() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_composer_state(&mut s, "queue");
+            s.snapshot.queue_paused = true;
+            s.stream_error = Some("Synthetic disconnected stream".into());
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+        let file = std::path::PathBuf::from(folder).join("disconnected-paused-720.png");
+        let rgba = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(&file, 720, 510, &rgba).unwrap();
+    }
+    assert!(
+        rt.find("working").is_none(),
+        "stale working status during reconnection"
+    );
+    assert!(rt.find("chat-reconnecting").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|node| node.text.as_deref() == Some("Queue paused"))
+    );
+    assert_eq!(rt.presented("queue-playback").unwrap().0[2], 32.0);
+}
+
+#[test]
+fn queued_edit_waits_for_committed_native_input_and_keeps_focus_local() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            preview_empty(&mut s);
+            s.api = Some(api);
+            s.snapshot.run_active = true;
+            s.snapshot.queued_messages = vec![json!({
+                "message_id":"queued-1",
+                "text":"Send the original report."
+            })];
+            s.draft = TextEdit::new("Do not change this follow-up.");
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    rt.click("queue-edit-queued-1");
+    let key = "queued:empty-conversation:queued-1";
+    rt.paste(" Revised.");
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.);
+    if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+        let file = std::path::PathBuf::from(folder).join("queue-ime-720.png");
+        let rgba = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(&file, 720, 510, &rgba).unwrap();
+    }
+    assert!(rt.state.field_is_composing(key));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Save queued message") && node.is_disabled() }),
+        "an active native candidate must not be savable"
+    );
+    let [x, y, w, h] = rt.presented("queue-save-queued-1").unwrap().0;
+    rt.pointer_down(x + w / 2., y + h / 2.);
+    rt.ime(rune::Ime::Commit("確定".into()));
+    rt.frame(0.);
+    rt.pointer_up(x + w / 2., y + h / 2.);
+    rt.frame(0.);
+    assert!(!rt.state.busy, "a release after preedit must not save");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    rt.ime(rune::Ime::Preedit("保留".into(), None, Vec::new()));
+    rt.frame(0.);
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.);
+    assert!(
+        rt.state.fields.contains_key(key),
+        "first Escape belongs to native input"
+    );
+    // Commit a revised text and send only on a fresh, deliberate press.
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.);
+    let final_text = rt.state.field(key).to_owned();
+    assert_ne!(final_text, "Send the original report.");
+    rt.click("queue-save-queued-1");
+    assert!(rt.state.busy);
+    let path = "PATCH /sessions/empty-conversation/queue/queued-1 HTTP/1.1";
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, path);
+    assert_eq!(payload["text"], final_text);
+    // A later candidate is not part of committed text and cannot be cleared
+    // by acknowledgement of the earlier edit.
+    rt.update(|_, tx| tx.focus(key, true));
+    rt.frame(0.);
+    rt.ime(rune::Ime::Preedit("次".into(), None, Vec::new()));
+    rt.frame(0.);
+    assert!(rt.state.field_is_composing(key));
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"edited\":true}",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.busy {
+        assert!(Instant::now() < deadline);
+        rt.frame(0.01);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.frame(0.);
+    assert!(
+        rt.state.field_is_composing(key),
+        "late save discarded a live candidate"
+    );
+    assert_eq!(rt.presented_focus_key(), Some(key));
+    assert_eq!(rt.state.draft.text, "Do not change this follow-up.");
+
+    // Complete the second edit explicitly and return keyboard focus to the row.
+    rt.ime(rune::Ime::Commit("次".into()));
+    rt.frame(0.);
+    let edited_text = rt.state.field(key).to_owned();
+    rt.click("queue-save-queued-1");
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, path);
+    assert_eq!(payload["text"], edited_text);
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"edited\":true}",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.busy {
+        assert!(Instant::now() < deadline);
+        rt.frame(0.01);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.frame(0.);
+    assert!(!rt.state.fields.contains_key(key));
+    assert_eq!(rt.presented_focus_key(), Some("queue-edit-queued-1"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
 fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
     let mut s = State::default();
     preview(&mut s);
@@ -2287,9 +3518,9 @@ fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
         .init(move || s)
         .headless_runtime((1120.0, 900.0), rune::Env::default());
     rt.frame(0.0);
-    assert!(rt.find("previous-mail-content").is_none());
+    assert!(rt.find("previous-mail-content-earlier").is_none());
     rt.click("previous-mail-earlier");
-    assert!(rt.find("previous-mail-content").is_some());
+    assert!(rt.find("previous-mail-content-earlier").is_some());
     assert!(rt.find("email-send-earlier").is_none());
     assert!(rt.find("email-deny-preview").is_none());
     rt.click("email-more-preview");
@@ -2451,7 +3682,63 @@ fn stressed_chat_still_has_transcript_room_and_an_in_bounds_send() {
 
 #[test]
 fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    delayed_send_scenario(false);
+}
+
+#[test]
+fn acknowledgement_does_not_discard_a_live_ime_composition() {
+    delayed_send_scenario(true);
+}
+
+#[cfg(test)]
+fn accept_chat_fixture_request(
+    listener: &std::net::TcpListener,
+    deadline: std::time::Instant,
+) -> (std::net::TcpStream, String, Vec<u8>) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::time::{Duration, Instant};
+    let conn = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("no fixture request: {e}"),
+        }
+    };
+    conn.set_nonblocking(false).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(&conn);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let request = line.trim().to_owned();
+    let mut len = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    drop(reader);
+    (conn, request, body)
+}
+
+#[cfg(test)]
+fn reply_to_runtime_fixture(mut conn: std::net::TcpStream) {
+    use std::io::Write;
+    let body = r#"{"mode":"accounts","approval_mode":"strict"}"#;
+    write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+#[cfg(test)]
+fn delayed_send_scenario(compose_after_send: bool) {
+    use std::io::Write;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -2472,47 +3759,75 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
         })
         .headless_runtime((720., 510.), rune::Env::default());
     rt.frame(0.);
-    rt.click("send");
-    assert!(rt.state.sending);
-    rt.click("Settings");
-    assert!(rt.state.page == Page::Settings);
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut connection = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            Err(e) => panic!("no message POST: {e}"),
-        }
+    rt.click("draft");
+    let enter = || rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
     };
-    connection
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut reader = BufReader::new(&connection);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert_eq!(
-        line.trim(),
-        "POST /sessions/empty-conversation/messages HTTP/1.1"
+    // This Return belongs to the IME candidate window, not Bud's send action.
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.01);
+    assert!(rt.state.draft.is_composing());
+    assert!(
+        !rt.state.can_send(),
+        "pointer Send must wait for the candidate too"
     );
-    let mut len = 0;
-    loop {
-        line.clear();
-        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = value.trim().parse().unwrap();
-        }
+    let [x, y, w, h] = rt.presented("send").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.sending,
+        "disabled Send must not inherit a release after IME blur"
+    );
+    rt.update(|s, _| s.draft = TextEdit::new("First send"));
+    rt.click("draft");
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.key(enter());
+    rt.frame(0.02);
+    assert!(!rt.state.sending, "Return sent before composition finished");
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.03);
+    rt.key(enter());
+    rt.key(enter());
+    rt.frame(0.04);
+    assert!(rt.state.sending);
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+    if compose_after_send {
+        rt.ime(rune::Ime::Preedit("にほんご".into(), None, Vec::new()));
+        rt.frame(0.05);
+        assert!(rt.state.draft.is_composing());
+    } else {
+        rt.click("Settings");
+        assert!(rt.state.page == Page::Settings);
+        rt.click("owner-name");
+        assert_eq!(rt.presented_focus_key(), Some("owner-name"));
     }
-    let mut body = vec![0; len];
-    reader.read_exact(&mut body).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut runtime_seen = false;
+    let (mut connection, body) = loop {
+        let (conn, request, body) = accept_chat_fixture_request(&listener, deadline);
+        if request == "GET /runtime HTTP/1.1" && !compose_after_send && !runtime_seen {
+            reply_to_runtime_fixture(conn);
+            runtime_seen = true;
+            continue;
+        }
+        assert_eq!(
+            request,
+            "POST /sessions/empty-conversation/messages HTTP/1.1"
+        );
+        break (conn, body);
+    };
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap()["text"],
         "First send"
     );
+    if !compose_after_send && !runtime_seen {
+        let (conn, request, _) = accept_chat_fixture_request(&listener, deadline);
+        assert_eq!(request, "GET /runtime HTTP/1.1");
+        reply_to_runtime_fixture(conn);
+    }
     connection
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         .unwrap();
@@ -2522,12 +3837,486 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
         rt.frame(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        rt.state.page == Page::Settings,
-        "late send replaced the current view"
+    // Two rapid Returns during the same in-flight request never issue a second POST.
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    if compose_after_send {
+        assert!(
+            rt.state.draft.is_composing(),
+            "acknowledgement erased the live candidate"
+        );
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
+        rt.ime(rune::Ime::Commit("日本語".into()));
+        rt.frame(0.08);
+        assert!(rt.state.draft.text.contains("日本語"));
+    } else {
+        assert!(
+            rt.state.page == Page::Settings,
+            "late send replaced the current view"
+        );
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("owner-name"),
+            "late send stole focus"
+        );
+        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.send_motion_until.is_none());
+        rt.click("Chat");
+        assert!(rt.find("composer-send-flight").is_none());
+    }
+}
+
+#[test]
+fn composer_wraps_unbroken_tokens_without_clipping_the_controls() {
+    let token = format!(
+        "https://docs.example.com/share?token={}",
+        "C7k3Nd9pQ1".repeat(80)
     );
-    assert!(rt.state.draft.text.is_empty());
-    assert!(rt.state.send_motion_until.is_none());
+    for width in [720., 1120.] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_empty(&mut s);
+                s
+            })
+            .headless_runtime((width, 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let before = rt.presented("draft-viewport").unwrap().0[3];
+        rt.click("draft");
+        rt.paste(token.clone());
+        rt.frame(0.01);
+        let [x, _, w, h] = rt.presented("draft-viewport").unwrap().0;
+        let [sx, sy, sw, sh] = rt.presented("send").unwrap().0;
+        assert!(
+            h > before + 18.0,
+            "long token left the field at one line: {h}"
+        );
+        assert!(x + w < sx && sx + sw <= width && sy + sh <= 510.);
+        assert_eq!(rt.state.draft.text, token);
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
+    }
+}
+
+#[test]
+fn simultaneous_composer_feedback_is_bounded_in_short_windows() {
+    for (width, height) in [(720., 510.), (1120., 780.)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_empty(&mut s);
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"assistant","text":"The handoff is Friday. Here are the next steps."}
+                ])).unwrap();
+                s.draft = TextEdit::new("A long follow-up about our operational handoff.\n".repeat(46));
+                s.snapshot.queued_messages = (0..8).map(|i| json!({
+                    "message_id":format!("queued-{i}"),
+                    "text":"Compare the readiness notes with the earlier draft."
+                })).collect();
+                s.snapshot.queue_paused = true;
+                s.attachments = (0..5).map(|i| {
+                    let mut file = crate::state::preview_attachment(&format!(
+                        "Northwind_Q4_{i}_International_Project_Handoff_計測実験_Final_Report.pdf"
+                    ));
+                    file.id = format!("{i:032x}");
+                    file
+                }).collect();
+                s.attachment_error = Some(format!("Couldn’t read {}.pdf.", "Northwind_project_revision_".repeat(7)));
+                s.send_error = Some("Couldn’t submit. Check whether the model connection has timed out before trying again. ".repeat(12));
+                s.error = Some("Couldn’t complete the action. Check the service and try again. ".repeat(12));
+                s
+            })
+            .headless_runtime((width, height), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let [_, _, _, transcript_height] = rt.presented("transcript").unwrap().0;
+        let [_, y, _, h] = rt.presented("send").unwrap().0;
+        assert!(
+            transcript_height >= 108.0,
+            "{width}x{height}: transcript shrunk to {transcript_height}pt"
+        );
+        assert!(y + h < height && y >= 0.0, "send escaped window: {y}+{h}");
+        let [cx, cy, cw, ch] = rt.presented("composer-context").unwrap().0;
+        assert!(ch <= if height < 620.0 { 156.0 } else { 248.0 });
+        assert_eq!(rt.scroll_at_bottom("composer-context"), Some(true));
+        // The capped stack retains access to both its older queue and its latest failures.
+        let draft = rt.state.draft.text.clone();
+        rt.wheel(cx + cw / 2.0, cy + ch / 2.0, 10_000.0);
+        rt.frame(0.01);
+        rt.settle_all();
+        assert_eq!(rt.scroll_offset_f64("composer-context").unwrap().1, 0.0);
+        let [qx, qy, qw, qh] = rt.presented("queue-edit-queued-0").unwrap().0;
+        assert!(qy >= cy && qy + qh <= cy + ch);
+        rt.pointer_down(qx + qw / 2.0, qy + qh / 2.0);
+        rt.pointer_up(qx + qw / 2.0, qy + qh / 2.0);
+        rt.frame(0.02);
+        assert!(rt.find("queued:empty-conversation:queued-0").is_some());
+        rt.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.03);
+        assert_eq!(rt.presented_focus_key(), Some("queue-edit-queued-0"));
+        assert_eq!(rt.state.draft.text, draft);
+    }
+}
+
+#[test]
+fn clicking_composer_live_controls_preserves_draft_editing_focus() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("Review the project notes.");
+            s.snapshot.run_active = true;
+            s.snapshot.queue_paused = true;
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("draft");
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+    for key in ["send", "Stop", "queue-playback"] {
+        rt.click(key);
+        rt.frame(0.01);
+        assert_eq!(rt.presented_focus_key(), Some("draft"), "{key} stole focus");
+    }
+}
+
+#[test]
+fn composer_placeholder_contrast_and_compact_geometry_in_every_palette() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let appearance = json!({"theme":preset,"mode":mode});
+            let theme = Theme::new(&appearance, false);
+            let (fg, bg) = (theme.secondary.luminance(), theme.card.luminance());
+            let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "composer placeholder: {preset} {mode} {contrast}"
+            );
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.docs.insert("settings", json!({"appearance":appearance}));
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.frame(0.);
+            let [_, y, _, h] = rt.presented("composer").unwrap().0;
+            assert!(
+                (36.0..=38.0).contains(&h),
+                "{preset} {mode} input height {h}"
+            );
+            let [_, ay, aw, ah] = rt.presented("attach-files").unwrap().0;
+            let [_, sy, sw, sh] = rt.presented("send").unwrap().0;
+            assert_eq!([aw, ah, sw, sh], [32.0; 4]);
+            assert!((ay - sy).abs() < 0.5);
+            assert!((sy + sh / 2.0 - (y + h / 2.0)).abs() < 1.0);
+        }
+    }
+}
+
+#[test]
+fn removing_last_attachment_returns_to_the_input_and_keeps_the_draft() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("Keep the current request.");
+            s.attachments.push(crate::state::preview_attachment(
+                "Northwind_handoff_final_revised.pdf",
+            ));
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("draft");
+    let id = rt.state.attachments[0].id.clone();
+    rt.click(&format!("remove-{id}"));
+    rt.frame(0.01);
+    assert!(rt.state.attachments.is_empty());
+    assert!(rt.find("staged-files").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+    assert_eq!(rt.state.draft.text, "Keep the current request.");
+}
+
+#[test]
+fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            preview_empty(&mut s);
+            s.api = Some(api);
+            s.snapshot.tasks = (1..3).map(|id| json!({
+                "task_id":id,"title":format!("Task {id}"),"status":"running"
+            })).collect();
+            s.docs.insert("task-detail",json!({
+                "parent":"empty-conversation","task":{"task_id":1,"title":"Task 1","status":"running"}
+            }));
+            s
+        })
+        .headless_runtime((720.0,510.0),rune::Env::default());
+    let accept_request = |id: i64| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (conn, request, _) = accept_chat_fixture_request(&listener, deadline);
+            if request == "GET /runtime HTTP/1.1" {
+                reply_to_runtime_fixture(conn);
+                continue;
+            }
+            assert_eq!(
+                request,
+                format!("GET /sessions/empty-conversation/tasks/{id} HTTP/1.1")
+            );
+            break conn;
+        }
+    };
+    let respond = |mut conn: std::net::TcpStream, id: i64| {
+        let body = json!({"task":{"task_id":id,"title":format!("Task {id}"),"status":"completed","outcome":"delivered"}}).to_string();
+        write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    };
+    let wait = |rt: &mut rune::Runtime<State>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rt.state.task_fetch.is_some() {
+            assert!(Instant::now() < deadline, "task GET did not complete");
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.frame(1.0 / 60.0);
+    };
+    rt.frame(0.0);
+    rt.click("task-refresh");
+    let refresh = accept_request(1);
+    assert!(rt.state.task_fetch.is_some());
+    rt.click("task-back");
+    assert!(rt.find("task-detail").is_none());
+    respond(refresh, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rt.find("task-detail").is_none(),
+        "refresh response reopened dismissed detail"
+    );
+
+    rt.click("queued-task-1");
+    let old_nav = accept_request(1);
+    assert!(rt.state.task_fetch.is_some());
+    rt.click("Settings");
     rt.click("Chat");
-    assert!(rt.find("composer-send-flight").is_none());
+    respond(old_nav, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rt.find("task-detail").is_none(),
+        "fetch reopened old navigation"
+    );
+
+    rt.click("queued-task-1");
+    let old = accept_request(1);
+    rt.click("queued-task-2");
+    let current = accept_request(2);
+    respond(current, 2);
+    wait(&mut rt);
+    respond(old, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.doc("task-detail")["task"]["task_id"], 2);
+    assert_eq!(rt.state.doc("task-detail")["task"]["outcome"], "delivered");
+
+    rt.click("task-back");
+    rt.click("queued-task-1");
+    let first = accept_request(1);
+    rt.click("queued-task-2");
+    let middle = accept_request(2);
+    rt.click("queued-task-1");
+    let latest = accept_request(1);
+    respond(latest, 1);
+    wait(&mut rt);
+    respond(middle, 2);
+    let mut stale_failure = first;
+    stale_failure
+        .write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.doc("task-detail")["task"]["task_id"], 1);
+    assert_eq!(rt.state.doc("task-detail")["task"]["outcome"], "delivered");
+    assert!(
+        rt.state.error.is_none(),
+        "stale fetch failure showed a global error"
+    );
+    rt.update(|_, tx| tx.focus("task-back", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.find("task-detail").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("queued-task-1"));
+}
+
+#[cfg(test)]
+#[test]
+fn custom_answer_waits_for_native_ime_commit_and_cancel_keeps_other_choices_reachable() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            crate::questions::preview_custom_answer(&mut s);
+            s.api = Some(api);
+            s
+        })
+        .headless_runtime((1120., 780.), rune::Env::default());
+    rt.frame(0.0);
+    let key = "custom-answer-interview";
+    let focus_end = |rt: &mut rune::Runtime<State>| {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::End,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+    };
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing(key));
+    assert_eq!(rt.state.field(key), "Product design lead");
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Send answer") && node.is_disabled())
+    );
+    rt.update(|s, tx| {
+        dispatch(
+            s,
+            tx,
+            ComponentAction::SubmitQuestion {
+                session: s.session.clone(),
+                approval_id: "interview".into(),
+                payload: json!({"answers":[{"header":"Role","selected":[],"custom":"old draft"}]}),
+            },
+        );
+    });
+    assert!(!rt.state.busy);
+    let [x, y, w, h] = rt.presented("send-custom-answer").unwrap().0;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "pointer must not submit an active candidate"
+    );
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.field_is_composing(key));
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(
+        !rt.state.busy,
+        "IME Enter may commit a candidate, but must not submit"
+    );
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        crate::questions::custom_answer_id(&rt.state),
+        Some("interview"),
+        "first Escape belongs to IME candidate"
+    );
+    // Independent explicit Cancel attempt; native navigation may commit a preedit.
+    rt.update(|s, _| {
+        s.fields
+            .insert(key.into(), TextEdit::new("Product design lead"));
+    });
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(!rt.state.field_is_composing(key));
+    assert_eq!(rt.state.field(key), "Product design lead");
+    rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+    rt.frame(0.0);
+    rt.click("cancel-custom-answer");
+    assert!(crate::questions::custom_answer_id(&rt.state).is_none());
+    assert!(!rt.state.field_is_composing(key));
+    assert!(!rt.state.busy, "Cancel never answers the question");
+    // Rune commits a candidate on a non-text pointer press. Preserve whatever
+    // the platform has committed, as the previous Cancel behavior retained
+    // the draft for reopening. The visible reopened text must match the POST.
+    let retained = rt.state.field(key).to_owned();
+    assert!(retained == "Product design lead" || retained == "Product design leadcandidate");
+    rt.click("answer-interview-0-custom");
+    focus_end(&mut rt);
+    rt.ime(rune::Ime::Preedit(" II".into(), None, Vec::new()));
+    rt.ime(rune::Ime::Commit(" II".into()));
+    rt.frame(0.0);
+    let final_text = format!("{retained} II");
+    assert_eq!(rt.state.field(key), final_text);
+    let path = format!(
+        "POST /sessions/{}/approvals/interview/answer HTTP/1.1",
+        rt.state.session
+    );
+    rt.click("send-custom-answer");
+    assert!(rt.state.busy);
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, &path);
+    assert_eq!(payload["answers"][0]["custom"], final_text);
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"answered\":true}",
+    )
+    .unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

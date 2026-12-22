@@ -501,7 +501,9 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         label(&spec.title, ROW_TITLE, t.ink)
             .min_w(0.0)
             .grow(1.0)
-            .wrap_anywhere(),
+            .wrap_anywhere()
+            .max_lines(2)
+            .help_when_truncated(spec.title.clone()),
     );
     if spec.status != LifecycleState::Completed {
         heading = heading.child(badge(
@@ -526,18 +528,25 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     } = &spec.root
     {
         if title != &spec.title {
-            body = body.child(label(title, LABEL, t.ink).wrap_anywhere());
+            body = body.child(
+                label(title, LABEL, t.ink)
+                    .wrap_anywhere()
+                    .max_lines(2)
+                    .help_when_truncated(title.clone()),
+            );
         }
         if let Some(text) = excerpt {
             body = body.child(label(text, META, t.secondary).wrap_anywhere().max_lines(3));
         }
         body = body.child(
             label(
-                format!("{} · {path}", kind_label.as_deref().unwrap_or("File")),
+                format!("{}: {path}", kind_label.as_deref().unwrap_or("File")),
                 META,
                 t.secondary,
             )
-            .wrap_anywhere(),
+            .wrap_anywhere()
+            .max_lines(2)
+            .help_when_truncated(path.clone()),
         );
         paths.push(path.clone());
     } else {
@@ -598,7 +607,11 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             .child(body)
             .child(catalog_icon("maximize-2", t.icon.md, t.accent))
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                tx.animated();
+                if t.reduced_motion {
+                    tx.instant();
+                } else {
+                    tx.animated();
+                }
                 open(s, &id, revision, &paths);
             }),
     );
@@ -709,7 +722,11 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
                 .key(format!("artifact-preview-{id}"))
                 .w_full()
                 .on_press(move |s: &mut State, tx: &mut Tx| {
-                    tx.animated();
+                    if t.reduced_motion {
+                        tx.instant();
+                    } else {
+                        tx.animated();
+                    }
                     open(s, &id, revision, &paths);
                 })
                 .child(preview),
@@ -859,22 +876,16 @@ fn product_photo(s: &State, table: &Table, i: usize, t: Theme) -> Option<El> {
 }
 
 fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
-    let mut tabs = row()
-        .w_full()
-        .min_w(0.0)
-        .flex_wrap()
-        .items_center()
-        .gap(4.0)
-        .padding(3.0)
-        .radius(t.radius.md)
-        .fill(t.well);
+    let mut tabs = row().gap(4.0).items_center();
     let comparison = g.comparing && g.replacing.is_none() && g.detail.is_none();
     let segment = |title: &str, selected| {
         action(title, t)
             .h(28.0)
             .max_w(166.0)
             .min_w(0.0)
+            .shrink_by(0.0)
             .help(title)
+            .press_on_return()
             .px(10.0)
             .radius(t.radius.sm)
             .a11y_selected(selected)
@@ -882,12 +893,26 @@ fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
             .fill(if selected { t.card } else { Color::TRANSPARENT })
             .child(label(title, LABEL, if selected { t.ink } else { t.secondary }).truncate_fade())
     };
-    for (n, category) in table.categories().into_iter().enumerate() {
+    let categories = table.categories();
+    let reveal_category = (!comparison)
+        .then(|| {
+            categories
+                .iter()
+                .position(|category| g.category.as_deref() == *category)
+        })
+        .flatten();
+    for (n, category) in categories.into_iter().enumerate() {
         let active = !comparison && g.category.as_deref() == category;
         let value = category.map(str::to_owned);
+        let key = format!("category-{n}");
         tabs = tabs.child(
             segment(category.unwrap_or("All"), active)
-                .key(format!("category-{n}"))
+                .key(key.clone())
+                .on_focus_change(move |_: &mut State, focused, tx| {
+                    if focused {
+                        tx.scroll_into_view(key.clone());
+                    }
+                })
                 .on_press(change(move |g| {
                     g.category = value.clone();
                     g.extra = 0;
@@ -896,9 +921,36 @@ fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
                 })),
         );
     }
+    let mut out = row()
+        .key("artifact-filters")
+        .w_full()
+        .min_w(0.0)
+        .h(34.0)
+        .items_center()
+        .gap(4.0)
+        .padding(3.0)
+        .radius(t.radius.md)
+        .fill(t.well)
+        .child(
+            row()
+                .key("artifact-category-scroll")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(28.0)
+                .scroll_x()
+                .scroll_x_wheel(true)
+                .scroll_edge_fade(8.0)
+                .on_mount(move |_: &mut State, tx| {
+                    if let Some(index) = reveal_category {
+                        tx.scroll_into_view(format!("category-{index}"));
+                    }
+                })
+                .child(tabs),
+        );
+    // Comparison stays available even when the category list overflows.
     if table.rows.len() > 1 && g.replacing.is_none() {
         let fallback = table.representatives();
-        tabs = tabs.child(
+        out = out.child(
             segment("Compare", comparison)
                 .key("compare-products")
                 .on_press(change(move |g| {
@@ -910,7 +962,7 @@ fn filter_tabs(g: &Guide, table: &Table, t: Theme) -> El {
                 })),
         );
     }
-    row().w_full().child(tabs)
+    out
 }
 
 fn product_heading(table: &Table, i: usize, t: Theme) -> El {
@@ -920,6 +972,9 @@ fn product_heading(table: &Table, i: usize, t: Theme) -> El {
         .justify_between()
         .child(
             label(table.name(i), PRODUCT_TITLE, t.ink)
+                .key(format!("product-heading-{i}"))
+                .help_when_truncated(table.name(i))
+                .max_lines(2)
                 .grow(1.0)
                 .w(0.0)
                 .min_w(0.0)
@@ -933,7 +988,9 @@ fn product_heading(table: &Table, i: usize, t: Theme) -> El {
             )
             .max_w(150.0)
             .min_w(0.0)
-            .wrap_anywhere(),
+            .wrap_anywhere()
+            .max_lines(2)
+            .help_when_truncated(table.field(i, table.price)),
         )
 }
 
@@ -949,11 +1006,25 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         .collect();
     let visible = PAGE_SIZE + g.extra;
     let pick = table.column(&["Pick", "Recommendation"]);
-    for &i in indices.iter().take(visible) {
+    for (at, &i) in indices.iter().take(visible).enumerate() {
+        let lane_start = (at / 3) * 3;
+        let lane_end = (lane_start + 3).min(indices.len()).min(visible);
+        let lane = &indices[lane_start..lane_end];
         let mut info = col().w_full().gap(4.0);
         let recommendation = table.field(i, pick);
-        if !recommendation.is_empty() {
-            info = info.child(label(recommendation, MICRO, t.primary).wrap_anywhere());
+        if lane.iter().any(|&j| !table.field(j, pick).is_empty()) {
+            info = info.child(if recommendation.is_empty() {
+                el().key(format!("recommendation-gap-{i}"))
+                    .w_full()
+                    .h(16.0)
+                    .a11y_hidden()
+            } else {
+                label(recommendation, MICRO, t.primary)
+                    .key(format!("recommendation-{i}"))
+                    .h(16.0)
+                    .truncate_fade()
+                    .help_when_truncated(recommendation)
+            });
         }
         info = info.child(product_heading(table, i, t));
         let details = if table
@@ -1000,16 +1071,25 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
                         col()
                             .w_full()
                             .gap(6.0)
-                            .children(product_photo(s, table, i, t))
+                            .children(if lane.iter().any(|&j| image_path(table.image(j))) {
+                                Some(
+                                    photo(product_pixels(s, table.image(i)), t)
+                                        .key(format!("product-photo-{i}"))
+                                        .max_h(132.0),
+                                )
+                            } else {
+                                None
+                            })
                             .child(info),
                     ),
                 )
-                .child(controls),
+                .child(space())
+                .child(controls.key(format!("product-controls-{i}"))),
         );
     }
     let mut tiles = tiles.into_iter().peekable();
     while tiles.peek().is_some() {
-        let mut lane = row().w_full().gap(12.0).items_start();
+        let mut lane = row().w_full().gap(12.0).items_stretch();
         let mut count = 0;
         for tile in tiles.by_ref().take(3) {
             lane = lane.child(tile);
@@ -1068,11 +1148,12 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
     out
 }
 
-fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
+fn comparison(s: &State, g: &Guide, table: &Table, available: f32, t: Theme) -> El {
     let lanes = || row().w_full().gap(12.0).items_start();
     let lane = || col().w(0.0).min_w(0.0).grow(1.0);
     let label_lane = || el().w(126.0).min_w(94.0).shrink();
-    let mut heads = lanes().items_end().pb(12.0).child(label_lane());
+    let mut heads = lanes().items_start().pb(12.0).child(label_lane());
+    let has_images = g.selected.iter().any(|&i| image_path(table.image(i)));
     for (slot, &i) in g.selected.iter().enumerate() {
         let can_replace = g.selected.len() < table.rows.len();
         let control = catalog_ghost_icon(
@@ -1101,9 +1182,25 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         let item = col()
             .w_full()
             .gap(4.0)
-            .children(product_photo(s, table, i, t))
-            .child(label(table.name(i), ROW_TITLE, t.ink).wrap_anywhere())
-            .child(label(table.field(i, table.price), PRICE, t.ink).wrap_anywhere());
+            .children(has_images.then(|| {
+                photo(product_pixels(s, table.image(i)), t)
+                    .key(format!("comparison-image-{i}"))
+                    .max_h(132.0)
+            }))
+            .child(
+                label(table.name(i), ROW_TITLE, t.ink)
+                    .key(format!("comparison-title-{i}"))
+                    .h(38.0)
+                    .wrap_anywhere()
+                    .max_lines(2)
+                    .help_when_truncated(table.name(i)),
+            )
+            .child(
+                label(table.field(i, table.price), PRICE, t.ink)
+                    .key(format!("comparison-price-{i}"))
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
         heads = heads.child(
             lane().child(
                 row()
@@ -1115,7 +1212,10 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             ),
         );
     }
-    let mut out = col().w_full().child(heads);
+    // Rune's horizontal viewport proposes natural width. Explicitly fit the content to
+    // the workspace at normal sizes so long values wrap instead of hiding the last column.
+    let content_width = available.max(118.0 + (g.selected.len() as f32) * 140.0);
+    let mut out = col().w(content_width).child(heads);
     for c in table.comparable_attributes() {
         if g.selected
             .iter()
@@ -1149,17 +1249,29 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             ),
         );
     }
-    out
+    row()
+        .key("artifact-comparison-scroll")
+        .w_full()
+        .min_w(0.0)
+        .scroll_x()
+        .scroll_edge_fade(8.0)
+        .child(out)
 }
 
 fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     let retailer = table.field(i, table.column(&["Retailer", "Store"]));
     let mut price = row()
+        .w_full()
+        .flex_wrap()
         .gap(7.0)
         .items_center()
         .child(label(table.field(i, table.price), PRICE, t.ink).wrap_anywhere());
     if !retailer.is_empty() {
-        price = price.child(label(format!("· {retailer}"), META, t.secondary).wrap_anywhere());
+        price = price.child(
+            label(retailer, META, t.secondary)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        );
     }
     let info = col().w(300.0).min_w(0.0).grow(1.0).gap(8.0).child(
         row()
@@ -1336,7 +1448,7 @@ fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     out.child(tools.child(space()).child(follow_up(s, table.name(i), t)))
 }
 
-pub fn view(s: &State, t: Theme) -> Option<El> {
+pub fn view(s: &State, t: Theme, viewport_width: f32) -> Option<El> {
     let key = s.artifacts.active.as_ref()?;
     let id = key.strip_prefix(&format!("{}:", s.session))?;
     let g = s.artifacts.guides.get(key)?;
@@ -1391,10 +1503,13 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
     if let Some(summary) = spec.summary.as_deref() {
         heading = heading.child(label(summary, GUIDE_BODY, t.secondary).wrap_anywhere());
     }
+    const PAGE_MAX_WIDTH: f32 = 1060.0;
+    const PAGE_PADDING: f32 = 20.0;
+    let content_width = (viewport_width - 16.0).min(PAGE_MAX_WIDTH) - PAGE_PADDING * 2.0;
     let mut page = col()
         .w_full()
-        .max_w(1060.0)
-        .px(20.0)
+        .max_w(PAGE_MAX_WIDTH)
+        .px(PAGE_PADDING)
         .pt(16.0)
         .pb(20.0)
         .gap(12.0);
@@ -1407,32 +1522,52 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         language,
     } = &spec.root
     {
-        let mut file = card(t)
-            .padding(10.0)
-            .gap(8.0)
+        let mut identity = col().grow(1.0).min_w(0.0).gap(3.0);
+        if title != &spec.title {
+            identity = identity.child(
+                label(title, ROW_TITLE, t.ink)
+                    .wrap_anywhere()
+                    .max_lines(2)
+                    .help_when_truncated(title.clone()),
+            );
+        }
+        let kind = kind_label.as_deref().unwrap_or("File");
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+        let location = if folder.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind} in {folder}/")
+        };
+        identity = identity
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_center()
-                    .child(catalog_icon("file-text", t.icon.md, t.secondary))
-                    .child(
-                        label(title, ROW_TITLE, t.ink)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap_anywhere(),
-                    )
-                    .child(badge(
-                        kind_label.as_deref().unwrap_or("File"),
-                        t.secondary,
-                        t,
-                    )),
+                label(name, LABEL, t.ink)
+                    .min_w(0.0)
+                    .truncate_fade()
+                    .selectable(true)
+                    .help(path.clone()),
             )
             .child(
-                label(path, META, t.secondary)
-                    .wrap_anywhere()
-                    .selectable(true),
+                label(location, META, t.secondary)
+                    .min_w(0.0)
+                    .truncate_fade()
+                    .help(path.clone()),
             );
+        let mut file = card(t).padding(10.0).gap(8.0).child(
+            row()
+                .key("artifact-file-toolbar")
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(catalog_icon("file-text", t.icon.md, t.secondary))
+                .child(identity)
+                .child(
+                    file_actions(s, path, t)
+                        .w(120.0)
+                        .h(32.0)
+                        .items_center()
+                        .shrink_by(0.0),
+                ),
+        );
         if let Some(image) = picture(s, path, 300.0) {
             file = file.child(image);
         }
@@ -1456,7 +1591,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         show_composer = true;
         page = page
             .child(heading)
-            .child(file.child(file_actions(s, path, t)))
+            .child(file)
             .child(follow_up(s, title, t));
     } else {
         let Some(table) = Table::parse(&spec.root) else {
@@ -1492,7 +1627,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         } else if let Some(i) = g.detail {
             product_detail(s, g, &table, i, t)
         } else if comparing {
-            comparison(s, g, &table, t)
+            comparison(s, g, &table, content_width, t)
         } else {
             grid(s, g, &table, t)
         });
@@ -1951,6 +2086,237 @@ mod tests {
             rt.click("artifact-close");
             assert!(!is_open(&rt.state));
             assert_eq!(rt.state.draft.text, "Keep my notes");
+        }
+    }
+
+    fn fixture_proof(rt: &mut rune::Runtime<State>, width: f32, height: f32, name: &str) {
+        let Some(dir) = std::env::var_os("BUD_ARTIFACT_QA_DIR") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        rune::render::cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+        rt.settle_all();
+        rt.frame(0.0);
+        let pixels = crate::paint_cpu_frame(rt, (width as u32, height as u32)).unwrap();
+        std::fs::write(dir.join(format!("{name}-{}.rgba", width as u32)), pixels).unwrap();
+    }
+
+    #[test]
+    fn hundred_categories_do_not_push_artifact_results_or_compare_out_of_view() {
+        for (width, height) in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let rows: Vec<_> = (0..100)
+                        .map(|n| vec![format!("Product {n}"), "$19".into(),
+                            format!("Category {n} · Aleksandra Wiśniewska-Kowalczyk"), "Silver".into()])
+                        .collect();
+                    fixture(json!({"kind":"table","columns":["Product","Price","Category","Material"],"rows":rows}))
+                })
+                .headless_runtime((width, height), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.click("artifact-preview-guide");
+            rt.frame(0.0);
+            let ([_, _, _, h], _) = rt.presented("artifact-filters").unwrap();
+            assert!(h <= 35.0, "category strip must remain one row");
+            for key in ["compare-products", "product-0", "save-0"] {
+                let ([x, y, w, h], _) = rt.presented(key).expect(key);
+                assert!(
+                    x >= 0.0 && x + w <= width && y >= 0.0 && y + h <= height,
+                    "{key} clipped"
+                );
+            }
+            fixture_proof(&mut rt, width, height, "artifact-hundred-categories");
+            rt.update(|_, tx| tx.scroll_into_view("category-100"));
+            rt.frame(0.0);
+            rt.click("category-100");
+            assert_eq!(
+                rt.state.artifacts.current().unwrap().category.as_deref(),
+                Some("Category 99 · Aleksandra Wiśniewska-Kowalczyk")
+            );
+            assert!(rt.find("product-99").is_some());
+            fixture_proof(&mut rt, width, height, "artifact-category-100");
+            rt.click("compare-products");
+            assert!(rt.state.artifacts.current().unwrap().comparing);
+            rt.update(|s, tx| {
+                assert!(back(s));
+                tx.instant();
+            });
+            rt.settle_all();
+            rt.frame(0.0);
+            let ([left, _, w, _], _) = rt.presented("category-100").unwrap();
+            let ([viewport_left, _, viewport_w, _], _) =
+                rt.presented("artifact-category-scroll").unwrap();
+            assert!(
+                left >= viewport_left - 1.0 && left + w <= viewport_left + viewport_w + 1.0,
+                "selected category hidden on returning from comparison"
+            );
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn long_file_excerpt_keeps_real_actions_reachable_and_title_once() {
+        for (width, height) in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let title = "Quarterly operational readiness report";
+                    let mut state = fixture(json!({
+                        "kind":"artifact", "title":title,
+                        "path":format!("reports/{}/{}.md", "northwind".repeat(10), "readiness".repeat(17)),
+                        "kind_label":"Markdown",
+                        "excerpt":"Review and verify the operational readiness of every workstream. ".repeat(32),
+                    }));
+                    state.snapshot.surfaces[0]["title"] = json!(title);
+                    state
+                })
+                .headless_runtime((width, height), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.click("artifact-preview-guide");
+            rt.frame(0.0);
+            assert!(
+                is_open(&rt.state),
+                "inline file preview could not be opened"
+            );
+            let title_count = rt
+                .elements()
+                .iter()
+                .filter(|e| e.text.as_deref() == Some("Quarterly operational readiness report"))
+                .count();
+            assert_eq!(title_count, 1, "duplicated file title under Reduce Motion");
+            for key in ["Open", "Reveal", "Copy path"] {
+                let ([x, y, w, h], _) = rt.presented(key).expect(key);
+                assert!(
+                    x >= 0.0 && x + w <= width && y >= 0.0 && y + h <= height,
+                    "{key} clipped by contents"
+                );
+            }
+            let first_y = rt.presented("Open").unwrap().0[1];
+            for key in ["Reveal", "Copy path"] {
+                assert!(
+                    (rt.presented(key).unwrap().0[1] - first_y).abs() <= 1.0,
+                    "file action toolbar wraps"
+                );
+            }
+            assert!(rt.find("Download").is_none());
+            fixture_proof(&mut rt, width, height, "artifact-long-file");
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn product_rows_and_comparison_keep_media_titles_prices_and_controls_aligned() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_shopping_guide(&mut s);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let y = |rt: &rune::Runtime<State>, key: &str| {
+                rt.presented(key)
+                    .unwrap_or_else(|| panic!("missing {key}"))
+                    .0[1]
+            };
+            for key in ["product-photo", "product-heading", "product-controls"] {
+                let first = y(&rt, &format!("{key}-0"));
+                for i in 1..3 {
+                    assert!(
+                        (first - y(&rt, &format!("{key}-{i}"))).abs() <= 1.0,
+                        "{key} row misalignment"
+                    );
+                }
+            }
+            fixture_proof(&mut rt, size.0, size.1, "artifact-aligned-grid");
+            rt.click("compare-products");
+            rt.frame(0.0);
+            let selected = rt.state.artifacts.current().unwrap().selected.clone();
+            for key in ["comparison-image", "comparison-title", "comparison-price"] {
+                let first = y(&rt, &format!("{key}-{}", selected[0]));
+                for i in selected.iter().skip(1) {
+                    assert!(
+                        (first - y(&rt, &format!("{key}-{i}"))).abs() <= 1.0,
+                        "{key} row misalignment"
+                    );
+                }
+            }
+            let first = y(&rt, &format!("replace-{}", selected[0]));
+            for i in selected.iter().skip(1) {
+                assert!(
+                    (first - y(&rt, &format!("replace-{i}"))).abs() <= 1.0,
+                    "replace controls misaligned"
+                );
+            }
+            let ([view_x, _, view_w, _], _) = rt.presented("artifact-comparison-scroll").unwrap();
+            for i in &selected {
+                let ([x, _, w, _], _) = rt.presented(&format!("replace-{i}")).unwrap();
+                assert!(
+                    x >= view_x && x + w <= view_x + view_w + 1.0,
+                    "comparison action {i} unexpectedly outside nominal viewport"
+                );
+            }
+            let last = *selected.last().unwrap();
+            let ([x, _, w, _], _) = rt.presented(&format!("replace-{last}")).unwrap();
+            assert!(
+                x + w >= view_x + view_w - 20.0,
+                "comparison leaves an unused right lane"
+            );
+            fixture_proof(&mut rt, size.0, size.1, "artifact-aligned-comparison");
+            assert!(rt.duplicate_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn actual_long_comparison_keeps_all_three_columns_at_supported_sizes() {
+        for size in [(320.0, 510.0), (720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_product_comparison(&mut s);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let ([left, _, width, _], _) = rt.presented("artifact-comparison-scroll").unwrap();
+            let first_price = rt.presented("comparison-price-0").unwrap().0[1];
+            let first_image = rt.presented("comparison-image-0").unwrap().0[1];
+            for i in 0..3 {
+                let ([x, _, w, _], _) = rt.presented(&format!("remove-{i}")).unwrap();
+                if size.0 >= 720.0 {
+                    assert!(
+                        x >= left && x + w <= left + width + 1.0,
+                        "comparison column {i} clipped at {}",
+                        size.0
+                    );
+                }
+                assert!(
+                    (rt.presented(&format!("comparison-price-{i}")).unwrap().0[1] - first_price)
+                        .abs()
+                        <= 1.0
+                );
+                assert!(
+                    (rt.presented(&format!("comparison-image-{i}")).unwrap().0[1] - first_image)
+                        .abs()
+                        <= 1.0
+                );
+            }
+            if size.0 < 720.0 {
+                rt.update(|_, tx| tx.scroll_into_view("remove-2"));
+                rt.frame(0.0);
+                let ([x, _, w, _], _) = rt.presented("remove-2").unwrap();
+                assert!(
+                    x >= left && x + w <= left + width + 1.0,
+                    "last column cannot be scrolled into view"
+                );
+            }
+            fixture_proof(&mut rt, size.0, size.1, "artifact-exact-comparison");
         }
     }
 

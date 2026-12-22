@@ -257,6 +257,8 @@ pub struct State {
     pub computer: crate::computer_flow::ComputerFlow,
     pub page: Page,
     navigation_revision: u64,
+    pub(crate) task_fetch: Option<(u64, i64)>,
+    pub(crate) task_fetch_revision: u64,
     pub tab: Tab,
     pub session: String,
     pub primary_session: String,
@@ -315,6 +317,41 @@ pub struct State {
     pub(crate) handle: Option<AppHandle<State>>,
 }
 
+// Draft inputs, local answers and review comments belong to the specific
+// displayed request, not just its reusable UI ID.
+fn approval_input_id(key: &str) -> Option<&str> {
+    key.strip_prefix("answer-")
+        .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+        .or_else(|| {
+            key.strip_prefix("draft-")
+                .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+        })
+        .or_else(|| key.strip_prefix("revise-open-"))
+        .or_else(|| key.strip_prefix("revise-"))
+        .or_else(|| key.strip_prefix("remember-"))
+        .or_else(|| key.strip_prefix("custom-answer-"))
+        .or_else(|| key.strip_prefix("original-"))
+        .or_else(|| key.strip_prefix("copies-"))
+        .or_else(|| key.strip_prefix("email-options-"))
+}
+
+fn approval_resolved(old: &[Value], next: &[Value], id: &str) -> bool {
+    old.iter().any(|item| string(item, "approval_id") == id)
+        && !next.iter().any(|item| string(item, "approval_id") == id)
+}
+
+fn approval_input_stale(old: &[Value], next: &[Value], id: &str) -> bool {
+    old.iter().any(|previous| {
+        string(previous, "approval_id") == id
+            && !next.iter().any(|current| {
+                string(current, "approval_id") == id
+                    && ["tool", "args", "preview", "review", "require_full_preview"]
+                        .into_iter()
+                        .all(|field| previous[field] == current[field])
+            })
+    })
+}
+
 impl State {
     pub fn with_handle(handle: AppHandle<Self>) -> Self {
         Self {
@@ -335,6 +372,16 @@ impl State {
 
     pub fn field(&self, key: &str) -> &str {
         self.fields.get(key).map_or("", |edit| edit.text.trim())
+    }
+
+    pub(crate) fn field_is_composing(&self, key: &str) -> bool {
+        self.fields.get(key).is_some_and(TextEdit::is_composing)
+    }
+
+    pub(crate) fn cancel_field_composition(&mut self, key: &str) {
+        if let Some(edit) = self.fields.get_mut(key).filter(|edit| edit.is_composing()) {
+            edit.ime(&rune::Ime::Preedit(String::new(), None, Vec::new()));
+        }
     }
 
     pub fn patch_preferences(&mut self, patch: Value) -> bool {
@@ -365,10 +412,13 @@ impl State {
     }
 
     pub fn set_approval_mode(&mut self, strict: bool) {
-        if !matches!(
-            self.doc("runtime")["approval_mode"].as_str(),
-            Some("strict" | "auto")
-        ) {
+        if self.settings_errors.contains_key("runtime")
+            || self.settings_pending.contains("runtime")
+            || !matches!(
+                self.doc("runtime")["approval_mode"].as_str(),
+                Some("strict" | "auto")
+            )
+        {
             return;
         }
         let mode = if strict { "strict" } else { "auto" };
@@ -388,7 +438,7 @@ impl State {
                         "approval-mode".into(),
                         "Bud didn’t confirm the approval mode.".into(),
                     );
-                    s.load("runtime");
+                    s.load_settings_if_idle("runtime");
                 }
             },
         );
@@ -513,7 +563,15 @@ impl State {
         });
     }
 
+    pub(crate) fn dismiss_task_detail(&mut self) {
+        self.task_fetch = None;
+        self.docs.remove("task-detail");
+    }
+
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Routines && page != Page::Routines {
+            crate::routines::dismiss_confirmation_on_leave(self);
+        }
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
         self.copy_pending.clear();
         if self.page != page {
@@ -527,7 +585,7 @@ impl State {
         if page != Page::Home {
             self.home_receipt = None;
         }
-        self.docs.remove("task-detail");
+        self.dismiss_task_detail();
         self.artifacts.close();
         if self.page != page {
             self.settings_hovered.clear();
@@ -560,18 +618,38 @@ impl State {
         self.settings_motion.clear();
         self.error = None;
         match tab {
+            Tab::General => self.load_settings_if_idle("runtime"),
             Tab::Permissions => {
-                self.load("runtime");
-                self.load("grants");
+                self.load_settings_if_idle("runtime");
+                self.load_settings_if_idle("grants");
             }
             Tab::Integrations if self.doc("runtime")["mode"] != "simulate" => {
-                self.load("connections");
-                self.load("tool-sources");
+                crate::tool_connections::reload_resource(self, "connections");
+                crate::tool_connections::reload_resource(self, "tool-sources");
                 crate::tool_connections::load_catalog(self);
             }
-            Tab::Computers => self.load("macs"),
+            Tab::Computers => self.load_settings_if_idle("macs"),
             _ => {}
         }
+    }
+
+    // Mark these actual Settings reads pending, keep cached values explicitly
+    // stale, and avoid competing GETs while a current write is settling.
+    pub(crate) fn load_settings_if_idle(&mut self, path: &'static str) {
+        if self.api.is_none()
+            || self.handle.is_none()
+            || (path == "runtime" && self.settings_pending.contains("approval-mode"))
+            || (path == "grants"
+                && self
+                    .settings_pending
+                    .iter()
+                    .any(|scope| scope.starts_with("revoke-")))
+            || !self.settings_pending.insert(path.into())
+        {
+            return;
+        }
+        self.settings_errors.remove(path);
+        self.load(path);
     }
 
     pub fn load(&self, path: &'static str) {
@@ -579,17 +657,18 @@ impl State {
             return;
         };
         let started = std::time::Instant::now();
-        let settings_request = self.page == Page::Settings
-            && matches!(
-                path,
-                "connections"
-                    | "onboarding"
-                    | "grants"
-                    | "macs"
-                    | "runtime"
-                    | "tool-sources"
-                    | "connections/catalog"
-            );
+        let scoped_request = matches!(path, "home" | "routines")
+            || (self.page == Page::Settings
+                && matches!(
+                    path,
+                    "connections"
+                        | "onboarding"
+                        | "grants"
+                        | "macs"
+                        | "runtime"
+                        | "tool-sources"
+                        | "connections/catalog"
+                ));
         tokio::spawn(async move {
             let result = if matches!(path, "home" | "routines") {
                 api.optional_doc(path).await
@@ -602,12 +681,15 @@ impl State {
                 if path == "onboarding" && s.has_newer_onboarding(started) {
                     return;
                 }
+                if path == "connections" && crate::tool_connections::discard_stale_connections(s) {
+                    return;
+                }
                 match result {
                     Ok(doc) => {
                         s.settings_errors.remove(path);
                         s.store(path, doc);
                     }
-                    Err(error) if settings_request => {
+                    Err(error) if scoped_request => {
                         s.settings_errors.insert(path.into(), error);
                     }
                     Err(error) => s.error = Some(error),
@@ -739,6 +821,7 @@ impl State {
     pub fn can_send(&self) -> bool {
         !self.in_activity()
             && !self.sending
+            && !self.draft.is_composing()
             && !self.busy
             && !self.session.is_empty()
             && !self.needs_onboarding
@@ -848,7 +931,9 @@ impl State {
                 s.sending = false;
                 match result {
                     Ok(_) => {
-                        if s.draft.text == original {
+                        // IME preedit is not part of committed text. An unchanged string can
+                        // still hold an active edit; a late acknowledgement must not erase it.
+                        if s.draft.text == original && !s.draft.is_composing() {
                             s.draft = TextEdit::default();
                         }
                         s.retry_message = None;
@@ -925,7 +1010,13 @@ impl State {
                         if let Some((resource, result)) = updated {
                             match result {
                                 Ok(doc) if resource == "onboarding" => s.apply_onboarding(doc, tx),
-                                Ok(doc) => s.store(resource, doc),
+                                Ok(doc) => {
+                                    s.settings_errors.remove(resource);
+                                    s.store(resource, doc);
+                                }
+                                Err(error) if matches!(resource, "home" | "routines") => {
+                                    s.settings_errors.insert(resource.into(), error);
+                                }
                                 Err(error) => s.error = Some(error),
                             }
                         }
@@ -935,7 +1026,21 @@ impl State {
                         if path.contains("/approvals/") {
                             s.approval_in_flight = None;
                         }
+                        if path == "onboarding/keys" {
+                            crate::onboarding::restore_key_error_focus(s, tx, scope.as_deref());
+                        } else if let Some(action) = path.strip_prefix("onboarding/chatgpt/") {
+                            crate::onboarding::restore_login_error_focus(s, tx, action);
+                        } else if path == "tool-sources" || path.starts_with("tool-sources/") {
+                            crate::tool_connections::restore_source_error_focus(
+                                s,
+                                tx,
+                                scope.as_deref(),
+                            );
+                        }
                         if let Some(key) = scope {
+                            if key.starts_with("revoke-") {
+                                crate::settings::restore_revoke_error_focus(s, tx, &key);
+                            }
                             s.settings_errors.insert(key, error);
                         } else {
                             s.error = Some(error);
@@ -1002,6 +1107,7 @@ impl State {
         if self.busy || self.sending {
             return;
         }
+        self.task_fetch = None;
         self.busy = true;
         self.error = None;
         let revision = self.navigation_revision;
@@ -1056,6 +1162,7 @@ impl State {
         handle: AppHandle<State>,
     ) {
         crate::motion_hold::disarm(self);
+        self.dismiss_task_detail();
         self.artifacts.close();
         if let Some(follower) = self.follower.take() {
             follower.abort();
@@ -1253,12 +1360,30 @@ impl State {
             }
         }
         let handled = crate::home::review_before_resolution(self, &event, snapshot.as_ref())
-            .is_some_and(|(id, label)| crate::home::begin_resolution(self, tx, &id, label));
+            .is_some_and(|(id, label)| {
+                crate::home::begin_resolution(self, tx, &id, label, Some(&event))
+            });
         if let Some(next) = &snapshot
             && self
                 .approval_hold
                 .invalidate_pending(&next.pending_approvals)
         {
+            tx.cancel_pointer();
+        }
+        if let Some(next) = &snapshot
+            && let Some(key) = tx.focused().map(str::to_owned)
+            && approval_input_id(&key).is_some_and(|id| {
+                approval_input_stale(
+                    &self.snapshot.pending_approvals,
+                    &next.pending_approvals,
+                    id,
+                )
+            })
+        {
+            // Do not allow a pending IME composition or pointer gesture bound
+            // to an older request to land in the replacement request.
+            self.cancel_field_composition(&key);
+            tx.blur();
             tx.cancel_pointer();
         }
         self.apply_event(event, snapshot);
@@ -1316,32 +1441,37 @@ impl State {
             }) {
                 self.approval_in_flight = None;
             }
-            let resolved = |id: &str| {
-                self.snapshot
-                    .pending_approvals
-                    .iter()
-                    .any(|item| string(item, "approval_id") == id)
-                    && !pending.iter().any(|item| string(item, "approval_id") == id)
-            };
-            let keep_for_approval = |key: &str| {
-                let id = key
-                    .strip_prefix("answer-")
-                    .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
-                    .or_else(|| {
-                        key.strip_prefix("draft-")
-                            .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
-                    })
-                    .or_else(|| key.strip_prefix("revise-open-"))
-                    .or_else(|| key.strip_prefix("revise-"))
-                    .or_else(|| key.strip_prefix("remember-"));
-                match id {
-                    Some(id) => !resolved(id),
-                    None => true,
-                }
-            };
+            let previous = &self.snapshot.pending_approvals;
+            let resolved = |id: &str| approval_resolved(previous, pending, id);
+            let stale = |id: &str| approval_input_stale(previous, pending, id);
+            let keep_for_approval = |key: &str| approval_input_id(key).is_none_or(|id| !stale(id));
+            let custom_mode_stale = self
+                .fields
+                .get("custom-answer-mode")
+                .and_then(|edit| edit.text.strip_prefix(&format!("{}:", self.session)))
+                .is_some_and(stale);
+            if custom_mode_stale {
+                self.fields.remove("custom-answer-mode");
+            }
             self.choices.retain(|key, _| keep_for_approval(key));
             self.fields.retain(|key, _| keep_for_approval(key));
-            self.flags.retain(|key| keep_for_approval(key));
+            self.flags.retain(|key| {
+                if !keep_for_approval(key) {
+                    return false;
+                }
+                if let Some(id) = key.strip_prefix("remember-")
+                    && pending
+                        .iter()
+                        .any(|item| string(item, "approval_id") == id && item["grantable"] != true)
+                {
+                    return false;
+                }
+                let row_id = key
+                    .strip_prefix("review-row-open:")
+                    .or_else(|| key.strip_prefix("review-row-closed:"))
+                    .and_then(|rest| rest.strip_prefix(&format!("{}:", self.session)));
+                row_id.is_none_or(|id| !resolved(id))
+            });
             let keep_item =
                 |key: &str| key.strip_prefix("approval:").is_none_or(|id| !resolved(id));
             self.snooze_until.retain(|key, _| keep_item(key));

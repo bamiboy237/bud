@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::items;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -163,6 +164,9 @@ fn offline_flow() {
         !s.snapshot.pending_approvals.is_empty()
     });
     let declined_id = string(&rt.state.snapshot.pending_approvals[0], "approval_id").to_owned();
+    let declined_tid = rt.state.snapshot.pending_approvals[0]["task_id"]
+        .as_i64()
+        .unwrap();
     rt.set_system_reduced_motion(true);
     rt.click("Home");
     rt.click(&format!("approval-snooze-{declined_id}"));
@@ -199,6 +203,33 @@ fn offline_flow() {
         std::fs::read_to_string(&file).unwrap(),
         "Draft for approval.\n"
     );
+    rt.click("Chat");
+    wait(&mut rt, "denied write reports an undelivered task", |s| {
+        s.snapshot.tasks.iter().any(|task| {
+            task["task_id"] == declined_tid
+                && task["status"] == "completed"
+                && task["outcome"] == "not_delivered"
+        })
+    });
+    rt.frame(0.0);
+    let row_key = format!("queued-task-{declined_tid}");
+    assert!(rt.elements().iter().any(|node| {
+        node.path.contains(&row_key)
+            && node.key.as_deref() == Some("task-status-label")
+            && node.text.as_deref() == Some("Not delivered")
+    }));
+    rt.update(|_, tx| tx.scroll_to_bottom_instant("task-bar-scroll"));
+    rt.frame(0.0);
+    rt.click(&row_key);
+    wait(&mut rt, "undelivered task detail", |s| {
+        s.doc("task-detail")["task"]["task_id"] == declined_tid
+            && s.doc("task-detail")["task"]["outcome"] == "not_delivered"
+    });
+    assert!(rt.elements().iter().any(|node| {
+        node.key.as_deref() == Some("task-detail-status")
+            && node.text.as_deref() == Some("Not delivered")
+    }));
+    rt.click("task-back");
     rt.set_system_reduced_motion(false);
     rt.click("Settings");
     rt.click("Appearance");
@@ -220,10 +251,10 @@ fn offline_flow() {
     }
     rt.click("Create routine");
     wait(&mut rt, "invalid schedule", |s| {
-        !s.busy && s.error.is_some()
+        !s.busy && s.settings_errors.contains_key("routine-create")
     });
     assert_eq!(rt.state.field("routine-title"), "Brief");
-    rt.click("Dismiss");
+    assert!(rt.find("routine-create").is_some());
     rt.click("routine-cron");
     rt.key(KeyEvent {
         key: Key::Command('a'),
@@ -238,8 +269,8 @@ fn offline_flow() {
         !s.form_open && !items(&s.doc("routines")["routines"]).is_empty()
     });
     let id = string(&rt.state.doc("routines")["routines"][0], "routine_id").to_owned();
-    for (status, action) in [("paused", "Pause"), ("active", "Resume")] {
-        rt.click(&format!("{id}/{action}"));
+    for status in ["paused", "active"] {
+        rt.click(&format!("{id}/routine-toggle"));
         wait(&mut rt, status, |s| {
             s.doc("routines")["routines"][0]["status"] == status
         });

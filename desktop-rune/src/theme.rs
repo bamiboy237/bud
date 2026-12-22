@@ -107,6 +107,8 @@ pub struct Theme {
     pub dark: bool,
     pub preset: usize,
     pub compact: bool,
+    /// Short windows keep review controls reachable while exact contents scroll locally.
+    pub short_viewport: bool,
     pub reduced_motion: bool,
     pub canvas: Color,
     pub canvas_border: Color,
@@ -184,6 +186,7 @@ impl Theme {
                 dark,
                 preset: 1,
                 compact: false,
+                short_viewport: false,
                 reduced_motion: false,
                 rail: pick(0xF4F4F1, 0x111110),
                 canvas: pick(0xFFFFFF, 0x0B0B0A),
@@ -234,6 +237,7 @@ impl Theme {
                 dark,
                 preset: 2,
                 compact: false,
+                short_viewport: false,
                 reduced_motion: false,
                 rail: pick(0xECEFF2, 0x111418),
                 canvas: pick(0xF8FAFC, 0x0C0E11),
@@ -284,6 +288,7 @@ impl Theme {
                 dark,
                 preset: 0,
                 compact: false,
+                short_viewport: false,
                 reduced_motion: false,
                 rail: pick(0xF1EEE4, 0x141310),
                 canvas: pick(0xFEFCFA, 0x0F0E0C),
@@ -471,12 +476,27 @@ pub fn paragraph(value: impl Into<String>, color: Color) -> El {
     label(value, BODY, color).w_full().wrap_anywhere()
 }
 
-pub fn badge(value: impl Into<String>, color: Color, t: Theme) -> El {
-    let text_color = if color == t.secondary {
+fn badge_text_color(color: Color, t: Theme) -> Color {
+    // The badge tint is semantic decoration; its small text must remain readable
+    // on every surface that can host a badge (including selected rows).
+    let opacity = if t.dark { 0.14 } else { 0.10 };
+    let contrast = |foreground: Color, background: Color| {
+        let (fg, bg) = (foreground.luminance(), background.luminance());
+        (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+    };
+    if color == t.secondary
+        || [t.canvas, t.card, t.well, t.selected]
+            .iter()
+            .any(|surface| contrast(color, surface.mix(color, opacity)) < 4.5)
+    {
         t.row_ink
     } else {
         color
-    };
+    }
+}
+
+pub fn badge(value: impl Into<String>, color: Color, t: Theme) -> El {
+    let text_color = badge_text_color(color, t);
     row()
         .h(20.0)
         .px(7.0)
@@ -495,7 +515,7 @@ pub fn section_header(title: impl Into<String>, detail: Option<&str>, t: Theme) 
         .gap(8.0)
         .child(label(title, ROW_TITLE, t.ink).grow(1.0).min_w(0.0));
     if let Some(detail) = detail.filter(|text| !text.trim().is_empty()) {
-        header = header.child(label(detail, META, t.muted).shrink_by(0.0));
+        header = header.child(label(detail, META, t.secondary).shrink_by(0.0));
     }
     header
 }
@@ -804,13 +824,39 @@ fn log_confirmed_copy_ink_has_contrast_in_every_theme() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn active_small_metadata_and_tinted_badges_remain_legible() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let t = Theme::new(&serde_json::json!({"theme":preset,"mode":mode}), false);
+            let opacity = if t.dark { 0.14 } else { 0.10 };
+            for surface in [t.canvas, t.card, t.well, t.selected] {
+                let contrast = |fg: Color, bg: Color| {
+                    let (fg, bg) = (fg.luminance(), bg.luminance());
+                    (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05)
+                };
+                assert!(
+                    contrast(t.secondary, surface) >= 4.5,
+                    "{preset} {mode} metadata"
+                );
+                for color in [t.secondary, t.good, t.warn, t.error] {
+                    let bg = surface.mix(color, opacity);
+                    let ink = badge_text_color(color, t);
+                    assert!(contrast(ink, bg) >= 4.5, "{preset} {mode} badge: {color:?}");
+                }
+            }
+        }
+    }
+}
+
 pub fn input(state: &State, key: impl Into<String>, hint: &str, t: Theme) -> El {
     let key = key.into();
     let empty = TextEdit::default();
     text_input(state.fields.get(&key).unwrap_or(&empty), BODY)
         .key(key.clone())
         .label(hint.to_owned())
-        .placeholder(hint, t.muted)
+        .placeholder(hint, t.secondary)
         .color(t.ink)
         .caret(t.ink, t.accent.alpha(0.24))
         .fill(t.well)
@@ -857,7 +903,7 @@ pub fn icon_button(title: &str, glyph: El, t: Theme, active: bool) -> El {
             .role("button")
             .label(title.to_owned())
             .focusable(true)
-            .focus_ring(1.0, 1.0, t.accent)
+            .focus_ring(1.0, 1.0, t.interaction.focus_ring)
             .cursor(Cursor::Pointer)
             .size(36.0, 36.0)
             .center()

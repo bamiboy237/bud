@@ -248,6 +248,7 @@ pub fn view(s: &State, t: Theme) -> El {
 
 fn resource_name(resource: &str) -> &str {
     match resource {
+        "runtime" => "approval settings",
         "grants" => "permissions",
         "connections" => "connected apps",
         "macs" => "paired computers",
@@ -271,10 +272,17 @@ pub(crate) fn refresh(s: &State, resource: &'static str, t: Theme) -> El {
         if s.settings_pending.contains(resource) {
             return;
         }
-        s.settings_errors.remove(resource);
-        s.settings_pending.insert(resource.into());
-        cue(s, tx, key.clone(), "refresh-cw");
-        s.load(resource);
+        if matches!(resource, "runtime" | "grants" | "macs") {
+            s.load_settings_if_idle(resource);
+            if s.settings_pending.contains(resource) {
+                cue(s, tx, key.clone(), "refresh-cw");
+            }
+        } else {
+            s.settings_errors.remove(resource);
+            s.settings_pending.insert(resource.into());
+            cue(s, tx, key.clone(), "refresh-cw");
+            s.load(resource);
+        }
     })
 }
 
@@ -289,7 +297,14 @@ pub fn loading(s: &State, resource: &'static str, t: Theme) -> El {
         title,
         error.map_or("", String::as_str),
         refresh(s, resource, t),
-        t,
+        Theme {
+            secondary: if error.is_some() {
+                t.error
+            } else {
+                t.secondary
+            },
+            ..t
+        },
     )
 }
 
@@ -355,7 +370,16 @@ fn subsection(s: &State, title: &str, body: El, t: Theme) -> El {
                         tx.animated();
                     }),
                 )
-                .child(label(title, HEADER, t.ink).wrap_anywhere()),
+                .child(
+                    label(title, HEADER, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .children(
+                    (s.tab == Tab::Computers)
+                        .then(|| refresh(s, "macs", t).mr(16.0).shrink_by(0.0)),
+                ),
         )
         .child(body)
 }
@@ -391,6 +415,36 @@ fn appearance_row(s: &State, title: &str, key: &str, control: El, t: Theme) -> E
         )
 }
 
+// Use only the saved identity here: typing or a failed save must not change
+// the avatar. Letter/number initials keep the fixed-size mark readable for
+// short, multilingual and emoji-only names without duplicating the field label.
+fn owner_initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|part| part.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .filter_map(|c| c.to_uppercase().next())
+        .collect()
+}
+
+fn owner_avatar(name: &str, t: Theme) -> El {
+    let initials = owner_initials(name);
+    row()
+        .key("owner-avatar")
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .center()
+        .fill(t.fill)
+        .a11y_hidden()
+        .child(if initials.is_empty() {
+            crate::theme::icon_sized(crate::theme::ICON_USER, 16.0, 1.5, t.row_ink)
+                .key("owner-unknown")
+        } else {
+            label(initials, LABEL, t.row_ink).key("owner-initials")
+        })
+}
+
 fn general(s: &State, t: Theme) -> El {
     let doc = s.doc("settings");
     let name = string(doc, "owner_name");
@@ -399,6 +453,9 @@ fn general(s: &State, t: Theme) -> El {
     let edited = s.fields.get("owner-name").unwrap_or(&initial);
     let seed = name.to_owned();
     let save_name = |s: &mut State, tx: &mut Tx| {
+        if s.field_is_composing("owner-name") {
+            return;
+        }
         let Some(edit) = s.fields.get("owner-name") else {
             return;
         };
@@ -406,28 +463,44 @@ fn general(s: &State, t: Theme) -> El {
         if name == string(s.doc("settings"), "owner_name") {
             return;
         }
-        let previous = s.doc("settings").clone();
-        s.docs.entry("settings").or_insert_with(|| json!({}))["owner_name"] = json!(name);
-        if s.try_save_ui_state() {
+        if s.patch_preferences(json!({"owner_name":name})) {
             s.clear_fields(&["owner-name"]);
             s.settings_errors.remove("owner-name");
             cue(s, tx, "save-owner", "check");
             tx.focus("owner-name", tx.focus_visible());
         } else {
-            s.docs.insert("settings", previous);
             s.settings_errors.insert(
                 "owner-name".into(),
                 "Couldn’t save your name. Try again.".into(),
             );
+            tx.focus("owner-name", tx.focus_visible());
         }
     };
     let name_control = row()
         .key("name-group")
         .w_full()
         .px(16.0)
-        .py(6.0)
-        .gap(4.0)
+        .py(8.0)
+        .min_h(56.0)
+        .gap(8.0)
         .items_center()
+        .on_key_preview(|s: &mut State, event, tx| {
+            if event.key != rune::Key::Escape
+                || event.mods.cmd
+                || event.mods.ctrl
+                || event.mods.alt
+                || event.mods.shift
+                || !s.fields.contains_key("owner-name")
+                || s.field_is_composing("owner-name")
+            {
+                return false;
+            }
+            s.clear_fields(&["owner-name"]);
+            s.settings_errors.remove("owner-name");
+            tx.focus("owner-name", tx.focus_visible());
+            true
+        })
+        .child(owner_avatar(name, t))
         .child(
             rune::text_input(edited, ROW)
                 .key("owner-name")
@@ -438,7 +511,8 @@ fn general(s: &State, t: Theme) -> El {
                 .caret(t.ink, t.accent.alpha(0.24))
                 .grow(1.0)
                 .min_w(0.0)
-                .px(0.0)
+                .px(4.0)
+                .py(6.0)
                 .focus_ring(1.0, 0.0, t.interaction.focus_ring)
                 .on_edit(move |s: &mut State| {
                     s.fields
@@ -448,6 +522,7 @@ fn general(s: &State, t: Theme) -> El {
                 .h(32.0)
                 .radius(6.0)
                 .fill(t.card)
+                .hover_fill(t.hover)
                 .single_line()
                 .on_submit(save_name),
         )
@@ -456,10 +531,23 @@ fn general(s: &State, t: Theme) -> El {
                 .fields
                 .get("owner-name")
                 .is_some_and(|edit| edit.text.trim() != name);
-            if dirty || motion_active(s, "save-owner", "check") {
-                icon_control(s, t, "save-owner", "Save owner name", "check", CHECK)
-                    .disabled(!dirty)
-                    .on_press(save_name)
+            let composing = s.field_is_composing("owner-name");
+            let enabled = dirty && !composing;
+            if dirty || composing || motion_active(s, "save-owner", "check") {
+                let palette = if composing {
+                    Theme {
+                        secondary: t.disabled_ink,
+                        ..t
+                    }
+                } else {
+                    t
+                };
+                let control =
+                    icon_control(s, palette, "save-owner", "Save owner name", "check", CHECK)
+                        .disabled(!enabled)
+                        .on_press(save_name);
+                // Disabled preedit cannot inherit a newly committed press handler.
+                crate::cards::review_intent_button(control, "save-owner", enabled)
             } else {
                 rune::el()
                     .size(32.0, 32.0)
@@ -469,46 +557,104 @@ fn general(s: &State, t: Theme) -> El {
             }
         });
     let mode = string(s.doc("runtime"), "approval_mode");
-    let approval = if matches!(mode, "strict" | "auto") {
+    let mode_known = matches!(mode, "strict" | "auto")
+        && !s.settings_pending.contains("runtime")
+        && !s.settings_errors.contains_key("runtime");
+    let approval = if mode_known {
         let strict = mode == "strict";
-        toggle("Strict approvals", strict, t)
-            .key("change-approval-mode")
-            .fill(if strict { t.primary } else { t.switch_off })
-            .hover_fill(if strict {
-                t.primary.alpha(0.90)
-            } else {
-                t.hover
-            })
-            .help("Auto approves workspace writes, not sends.")
-            .disabled(s.busy)
-            .on_press(move |s: &mut State| s.set_approval_mode(!strict))
+        pair(
+            "Strict approvals",
+            "",
+            row()
+                .items_center()
+                .gap(6.0)
+                .children(
+                    s.settings_pending
+                        .contains("approval-mode")
+                        .then(|| label("Saving…", DETAIL, t.secondary)),
+                )
+                .child(
+                    toggle("Strict approvals", strict, t)
+                        .key("change-approval-mode")
+                        .fill(if strict { t.primary } else { t.switch_off })
+                        .hover_fill(if strict {
+                            t.primary.alpha(0.90)
+                        } else {
+                            t.hover
+                        })
+                        .help("Auto approves workspace writes, not sends.")
+                        .disabled(s.busy)
+                        .on_press(move |s: &mut State| {
+                            if (string(s.doc("runtime"), "approval_mode") == "strict") == strict {
+                                s.set_approval_mode(!strict);
+                            }
+                        }),
+                ),
+            t,
+        )
     } else {
-        loading(s, "runtime", t)
+        // Loading and recovery are one trailing lane, so the next row never
+        // moves beneath a pointer when the server confirms the switch state.
+        let error = s.settings_errors.get("runtime");
+        let status = error.map_or("Loading…", String::as_str);
+        pair(
+            "Strict approvals",
+            "",
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    label(
+                        status,
+                        DETAIL,
+                        if error.is_some() {
+                            t.error
+                        } else {
+                            t.secondary
+                        },
+                    )
+                    .max_w(210.0)
+                    .min_w(0.0)
+                    .truncate_fade()
+                    .help(status),
+                )
+                .child(refresh(s, "runtime", t)),
+            t,
+        )
     };
     col()
         .w_full()
         .gap(24.0)
         .child(group(
-            [col().w_full().child(name_control).children(
-                s.settings_errors
-                    .get("owner-name")
-                    .map(|error| label(error, DETAIL, t.error).px(16.0).pb(12.0)),
-            )],
+            [col()
+                .w_full()
+                .child(name_control)
+                .children(s.settings_errors.get("owner-name").map(|error| {
+                    label(error, DETAIL, t.error)
+                        .key("owner-name-error")
+                        .w_full()
+                        .pl(56.0)
+                        .pr(16.0)
+                        .pb(12.0)
+                        .wrap_anywhere()
+                }))],
             t,
         ))
         .child(section(
             "Approvals & models",
             [
-                col()
-                    .w_full()
-                    .child(pair("Strict approvals", "", approval, t))
-                    .children(s.settings_errors.get("approval-mode").map(|error| {
-                        label(error, DETAIL, t.error)
-                            .w_full()
-                            .px(16.0)
-                            .pb(12.0)
-                            .wrap_anywhere()
-                    })),
+                col().w_full().child(approval).children(
+                    s.settings_errors
+                        .get("approval-mode")
+                        .filter(|_| mode_known)
+                        .map(|error| {
+                            label(error, DETAIL, t.error)
+                                .w_full()
+                                .px(16.0)
+                                .pb(12.0)
+                                .wrap_anywhere()
+                        }),
+                ),
                 navigation_row(s, "manage-accounts", "Accounts and API keys", t).on_press(
                     |s: &mut State, tx: &mut Tx| {
                         s.onboarding_open = true;
@@ -543,45 +689,154 @@ fn permissions(s: &State, t: Theme) -> El {
         ],
         t,
     ));
-    if doc.is_null() {
-        return pane.child(section(
-            "Allowed without asking",
-            [loading(s, "grants", t).px(2.0).py(4.0)],
-            t,
-        ));
-    }
     let tools = items(&doc["tools"]);
-    if tools.is_empty() {
-        return pane.child(section(
-            "Allowed without asking",
-            [row()
+    let stale = !doc.is_null()
+        && (s.settings_errors.contains_key("grants") || s.settings_pending.contains("grants"));
+    let title = if stale && !tools.is_empty() {
+        "Last known permissions"
+    } else {
+        "Allowed without asking"
+    };
+    let mut rows = Vec::new();
+    if doc.is_null() || stale {
+        rows.push(loading(s, "grants", t));
+    }
+    if tools.is_empty() && !doc.is_null() && !stale {
+        rows.push(
+            row()
                 .w_full()
                 .min_h(44.0)
                 .px(16.0)
                 .items_center()
-                .child(label("No standing permissions.", DETAIL, t.secondary))],
-            t,
-        ));
+                .child(label("No standing permissions.", DETAIL, t.secondary)),
+        );
     }
-    pane.child(section(
-        "Allowed without asking",
-        tools.iter().filter_map(Value::as_str).map(|tool| {
-            let path = format!("grants/{tool}");
+    for tool in tools.iter().filter_map(Value::as_str) {
+        let tool = tool.to_owned();
+        let scope = format!("revoke-{tool}");
+        let title = permission_title(&tool);
+        let pending = s.settings_pending.contains(&scope);
+        let error = s.settings_errors.get(&scope);
+        let detail = if pending {
+            "Revoking…"
+        } else {
+            error.map_or("", String::as_str)
+        };
+        let safe = permission_id_is_safe(&tool);
+        rows.push(
             pair(
-                tool,
-                "",
+                &title,
+                detail,
                 button("Revoke", t, false)
-                    .key(format!("revoke-{tool}"))
-                    .label(format!("Revoke permission for {tool}"))
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| {
-                        s.mutate(Method::DELETE, &path, None, Some("grants"), |_, _, _| {})
-                    }),
-                t,
+                    .radius(6.0)
+                    .h(32.0)
+                    .press_on_return()
+                    .key(scope.clone())
+                    .label(format!("Revoke permission for {title}"))
+                    .help(format!("Revoke {tool}"))
+                    .disabled(s.busy || !safe || s.settings_pending.contains("grants"))
+                    .on_press(move |s: &mut State| revoke_permission(s, &tool)),
+                Theme {
+                    secondary: if error.is_some() && !pending {
+                        t.error
+                    } else {
+                        t.secondary
+                    },
+                    ..t
+                },
             )
-        }),
-        t,
-    ))
+            .key(format!("grant-row-{scope}")),
+        );
+    }
+    pane.child(section(title, rows, t))
+}
+
+fn permission_title(tool: &str) -> String {
+    if !permission_id_is_safe(tool) {
+        return "Unknown permission".into();
+    }
+    // Reuse the same action vocabulary as the review card. Exact identity
+    // stays in the control tooltip and request rather than leaking machine IDs.
+    match tool {
+        "calendar.read" => "Read calendar".into(),
+        "GMAIL_ARCHIVE_THREAD" => "Archive email thread".into(),
+        _ => crate::cards::clean_tool_title(&tool.replace('.', " ")),
+    }
+}
+
+fn permission_id_is_safe(tool: &str) -> bool {
+    !tool.is_empty()
+        && !matches!(tool, "." | "..")
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub(crate) fn restore_revoke_error_focus(s: &State, tx: &mut Tx, control: &str) {
+    if s.page == Page::Settings
+        && s.tab == Tab::Permissions
+        && matches!(tx.focused(), None | Some("Settings"))
+        && control.strip_prefix("revoke-").is_some_and(|tool| {
+            items(&s.doc("grants")["tools"])
+                .iter()
+                .any(|entry| entry.as_str() == Some(tool))
+        })
+    {
+        tx.focus(control, true);
+    }
+}
+
+fn revoke_permission(s: &mut State, tool: &str) {
+    if s.busy
+        || s.settings_pending.contains("grants")
+        || !permission_id_is_safe(tool)
+        || !items(&s.doc("grants")["tools"])
+            .iter()
+            .any(|entry| entry.as_str() == Some(tool))
+    {
+        return;
+    }
+    let scope = format!("revoke-{tool}");
+    let tool = tool.to_owned();
+    s.settings_errors.remove(&scope);
+    s.mutate_scoped(
+        Method::DELETE,
+        format!("grants/{tool}"),
+        None,
+        None,
+        Some(scope.clone()),
+        move |s, result, tx| {
+            // A boolean is the server's exact removal result. False means the
+            // named grant was already absent, not an unverified success.
+            if result["removed"].as_bool().is_none() {
+                restore_revoke_error_focus(s, tx, &scope);
+                s.settings_errors.insert(
+                    scope,
+                    "Bud did not confirm removal of this permission.".into(),
+                );
+                return;
+            }
+            let restore_focus = s.page == Page::Settings
+                && s.tab == Tab::Permissions
+                && (tx.focused() == Some(scope.as_str())
+                    || tx.focused() == Some("Settings")
+                    || tx.focused().is_none());
+            if let Some(list) = s
+                .docs
+                .get_mut("grants")
+                .and_then(|doc| doc["tools"].as_array_mut())
+            {
+                list.retain(|entry| entry.as_str() != Some(tool.as_str()));
+            }
+            s.receipt_grants.retain(|_, granted| granted != &tool);
+            if s.page == Page::Settings && s.tab == Tab::Permissions {
+                if restore_focus {
+                    tx.focus("permissions-integrations", true);
+                }
+                s.load_settings_if_idle("grants");
+            }
+        },
+    );
 }
 
 fn appearance(s: &State, t: Theme) -> El {
@@ -834,7 +1089,7 @@ pub(crate) fn tool_app_row(
     };
     let disconnecting = s.settings_pending.contains(&disconnect_scope);
     let pending = disconnecting || s.settings_pending.contains(&scope);
-    let resume = status == "CONNECT_REQUESTED";
+    let resume = matches!(status, "CONNECT_REQUESTED" | "INITIATED" | "INITIALIZING");
     let detail = if disconnecting {
         "Disconnecting…"
     } else if pending {
@@ -843,13 +1098,21 @@ pub(crate) fn tool_app_row(
         "Waiting for sign-in"
     } else if status == "ACTIVE" {
         "Connected"
-    } else if status == "UNAVAILABLE" || status.is_empty() {
-        "Unavailable"
     } else {
-        "Not connected"
+        match status {
+            "EXPIRED" => "Sign-in expired",
+            "REVOKED" => "Access revoked",
+            "FAILED" => "Sign-in failed",
+            "DISABLED" => "Disabled",
+            "INACTIVE" => "Not active",
+            "UNAVAILABLE" | "" => "Unavailable",
+            _ => "Not connected",
+        }
     };
     let confirming = s.flags.contains(&format!("confirm-app-{toolkit}"));
     let disconnectable = status == "ACTIVE";
+    let inventory_uncertain =
+        s.settings_pending.contains("connections") || s.settings_errors.contains_key("connections");
     let control = if confirming && !pending && disconnectable {
         rune::el()
             .size(32.0, 32.0)
@@ -873,9 +1136,16 @@ pub(crate) fn tool_app_row(
             },
             crate::theme::ICON_OPEN,
         )
-        .disabled(s.busy)
+        .disabled(s.busy || inventory_uncertain)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            s.flags.insert(format!("confirm-app-{id}"));
+            if s.busy
+                || s.settings_pending.contains("connections")
+                || s.settings_errors.contains_key("connections")
+                || s.doc("connections")["statuses"][&id] != "ACTIVE"
+            {
+                return;
+            }
+            crate::tool_connections::confirm_only(s, format!("confirm-app-{id}"));
             tx.focus(format!("cancel-disconnect-{id}"), true);
         })
     } else if disconnecting {
@@ -914,9 +1184,13 @@ pub(crate) fn tool_app_row(
             clip,
             crate::theme::ICON_OPEN,
         )
-        .disabled(s.busy || pending)
+        .disabled(s.busy || pending || inventory_uncertain)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.busy {
+            if s.busy
+                || s.settings_pending.contains("connections")
+                || s.settings_errors.contains_key("connections")
+                || s.doc("connections")["statuses"][&toolkit] == "ACTIVE"
+            {
                 return;
             }
             cue(s, tx, action_key.clone(), "refresh-cw");
@@ -925,7 +1199,9 @@ pub(crate) fn tool_app_row(
             s.mutate_scoped(
                 Method::POST,
                 format!("connections/{toolkit}/connect"),
-                Some(json!({"resume":resume,"refresh":resume})),
+                // Reuse an unfinished link when it exists; never replace an
+                // account that became active since the catalog was fetched.
+                Some(json!({"resume":true,"refresh":true})),
                 None,
                 Some(row_scope.clone()),
                 move |s, doc, tx| {
@@ -934,19 +1210,28 @@ pub(crate) fn tool_app_row(
                         s.settings_errors
                             .insert(row_scope, "Couldn’t open sign-in. Try again.".into());
                     }
-                    s.load("connections");
+                    crate::tool_connections::reload_resource(s, "connections");
                 },
             );
         })
     };
-    let description = if detail == "Not connected" && !description.is_empty() {
+    let description = if detail == "Not connected" && !description.trim().is_empty() {
         description
     } else {
         detail
     };
     let visible_error = error.filter(|_| !pending);
-    let status = label(
-        visible_error.map_or(description, String::as_str),
+    let status_text = if s.settings_errors.contains_key("connections")
+        && !pending
+        && visible_error.is_none()
+        && status == "ACTIVE"
+    {
+        "Last known: connected"
+    } else {
+        visible_error.map_or(description, String::as_str)
+    };
+    let status_label = label(
+        status_text,
         DETAIL,
         if visible_error.is_some() {
             t.error
@@ -960,40 +1245,67 @@ pub(crate) fn tool_app_row(
         format!("app-status-{toolkit}")
     })
     .w_full()
-    .min_w(0.0)
-    .wrap_anywhere();
-    let identity = if let Some(mark) = crate::tool_logos::visual(s, &toolkit) {
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .items_center()
-            .gap(10.0)
-            .child(
-                row()
-                    .size(24., 24.)
-                    .shrink_by(0.0)
-                    .center()
-                    .label(name.clone())
-                    .help(name.clone())
-                    .child(mark),
-            )
-            .child(status.grow(1.0))
+    .min_w(0.0);
+    let status_label = if visible_error.is_some() {
+        status_label
+            .wrap_anywhere()
+            .max_lines(3)
+            .help_when_truncated(status_text)
     } else {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(label(&name, ROW, t.row_ink).w_full().wrap_anywhere())
-            .child(status)
+        status_label.truncate().help_when_truncated(status_text)
     };
+    let installed = s.flags.contains("tools-installed");
+    let mark = crate::tool_logos::visual(s, &toolkit, t);
+    // In Browse, names are catalog identities, not captions for actions. Never
+    // remove a searchable name just because its image has finished loading.
+    // Preserve the user's logo-only preference for familiar installed apps.
+    let logo_only = installed
+        && matches!(toolkit.as_str(), "gmail" | "calendar")
+        && mark.is_some()
+        && visible_error.is_none();
+    let mark = row()
+        .key(format!("app-mark-{toolkit}"))
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .center()
+        .help(name.clone())
+        .label(name.clone())
+        .child(mark.unwrap_or_else(|| {
+            row()
+                .size(32.0, 32.0)
+                .radius(8.0)
+                .fill(t.card)
+                .border(0.5, t.card_border)
+                .center()
+                .child(crate::theme::catalog_icon("app-window", 16.0, t.muted))
+        }));
+    let mark = if logo_only { mark } else { mark.a11y_hidden() };
+    let copy = col()
+        .key(format!("app-copy-{toolkit}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .children((!logo_only).then(|| {
+            label(&name, ROW, t.row_ink)
+                .key(format!("app-name-{toolkit}"))
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(name.clone())
+        }))
+        .child(status_label);
     let app_row = row()
+        .key(format!("app-row-{toolkit}"))
         .w_full()
         .min_h(56.0)
+        .radius(8.0)
         .px(16.0)
         .py(6.0)
         .items_center()
-        .gap(8.0)
-        .child(identity)
+        .gap(10.0)
+        .hover_fill(t.hover)
+        .child(mark)
+        .child(copy)
         .child(control.shrink_by(0.0));
     col()
         .key(format!("app-{toolkit}"))
@@ -1009,7 +1321,12 @@ pub(crate) fn tool_app_row(
                 .pb(8.0)
                 .gap(8.0)
                 .items_center()
-                .child(label("Disconnect this account?", DETAIL, t.secondary).grow(1.0))
+                .child(
+                    label("Disconnect this account?", DETAIL, t.secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
                 .child(
                     icon_control(
                         s,
@@ -1027,10 +1344,18 @@ pub(crate) fn tool_app_row(
                 .child(
                     button("Disconnect", t, false)
                         .radius(6.0)
-                        .disabled(s.busy)
+                        .press_on_return()
+                        .disabled(s.busy || inventory_uncertain)
                         .on_press(move |s: &mut State| {
+                            if s.busy
+                                || s.settings_pending.contains("connections")
+                                || s.settings_errors.contains_key("connections")
+                                || s.doc("connections")["statuses"][&id] != "ACTIVE"
+                                || !s.flags.remove(&format!("confirm-app-{id}"))
+                            {
+                                return;
+                            }
                             let scope = format!("disconnect-connection-{id}");
-                            s.flags.remove(&format!("confirm-app-{id}"));
                             s.settings_errors.remove(&format!("connection-{id}"));
                             let id = id.clone();
                             s.mutate_scoped(
@@ -1051,12 +1376,23 @@ pub(crate) fn tool_app_row(
                                             .into(),
                                     );
                                     }
-                                    s.load("connections");
+                                    crate::tool_connections::reload_resource(s, "connections");
                                 },
                             );
                         }),
                 )
         }))
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if event.key == rune::Key::Escape
+                && !s.busy
+                && s.flags.remove(&format!("confirm-app-{toolkit}"))
+            {
+                tx.focus(format!("disconnect-{toolkit}"), true);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 fn integrations(s: &State, t: Theme) -> El {
@@ -1068,44 +1404,22 @@ pub(crate) fn clear_tool_editor(s: &mut State) {
 }
 
 fn memory(s: &State, t: Theme) -> El {
+    const PREVIEW_COUNT: usize = 12;
+    const MORE: &str = "memory-show-all";
     let mut seen = std::collections::HashSet::new();
-    let rows = s
+    let entries: Vec<_> = s
         .snapshot
         .transcript
         .iter()
         .rev()
         .flat_map(|turn| &turn.memory_used)
-        .filter_map(|entry| {
+        .filter(|entry| {
             let id = string(entry, "id");
             let text = string(entry, "text").trim();
-            if id.is_empty() || text.is_empty() || !seen.insert(id) {
-                return None;
-            }
-            let detail = ["scope", "source"]
-                .map(|key| string(entry, key))
-                .into_iter()
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let mut note = col()
-                .key(format!("memory-{id}"))
-                .w_full()
-                .gap(4.0)
-                .px(16.0)
-                .py(4.0)
-                .child(
-                    paragraph(text, t.ink)
-                        .key(format!("memory-body-{id}"))
-                        .w_full()
-                        .wrap_anywhere(),
-                );
-            if !detail.is_empty() {
-                note = note.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
-            }
-            Some(note)
-        });
-    let notes = group(rows, t);
-    if seen.is_empty() {
+            !id.is_empty() && !text.is_empty() && seen.insert(id)
+        })
+        .collect();
+    if entries.is_empty() {
         return col()
             .w_full()
             .center()
@@ -1113,52 +1427,146 @@ fn memory(s: &State, t: Theme) -> El {
             .py(48.0)
             .child(label("No memories used yet", ROW_TITLE, t.ink).key("memory-empty"));
     }
-    col()
+    let show_all = s.flags.contains(MORE);
+    let count = if show_all {
+        entries.len()
+    } else {
+        PREVIEW_COUNT
+    };
+    let rows = entries.iter().take(count).map(|entry| {
+        let id = string(entry, "id");
+        let text = string(entry, "text").trim();
+        let scope = string(entry, "scope").trim();
+        let source = string(entry, "source").trim();
+        let scope_label = match scope {
+            "" => String::new(),
+            "global" => "All tasks".into(),
+            value if value.starts_with("skill:") => {
+                format!(
+                    "For {}",
+                    value.trim_start_matches("skill:").replace(['-', '_'], " ")
+                )
+            }
+            other => format!("Scope: {other}"),
+        };
+        let source_label = match source {
+            "" => String::new(),
+            "explicit" => "Saved on request".into(),
+            "learned" => "Learned from use".into(),
+            other => format!("Source: {other}"),
+        };
+        let mut note = col()
+            .key(format!("memory-{id}"))
+            .w_full()
+            .gap(4.0)
+            .px(16.0)
+            .py(8.0)
+            .child(
+                paragraph(text, t.ink)
+                    .key(format!("memory-body-{id}"))
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        if !scope_label.is_empty() || !source_label.is_empty() {
+            note = note.child(
+                row()
+                    .key(format!("memory-provenance-{id}"))
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .children(
+                        [
+                            (scope_label, format!("Scope: {scope}")),
+                            (source_label, format!("Source: {source}")),
+                        ]
+                        .into_iter()
+                        .filter(|(value, _)| !value.is_empty())
+                        .map(|(value, hint)| {
+                            label(value, META, t.secondary).wrap_anywhere().help(hint)
+                        }),
+                    ),
+            );
+        }
+        note
+    });
+    let mut view = col()
         .w_full()
         .gap(8.0)
         .child(label("Used in this conversation", ROW_TITLE, t.ink))
-        .child(notes)
+        .child(group(rows, t));
+    if entries.len() > PREVIEW_COUNT {
+        view = view.child(
+            crate::theme::inline(if show_all { "Show less" } else { "Show more" }, t)
+                .key(MORE)
+                .expanded(show_all)
+                .press_on_return()
+                .on_press(|st: &mut State| {
+                    if !st.flags.remove(MORE) {
+                        st.flags.insert(MORE.into());
+                    }
+                }),
+        );
+    }
+    view
 }
 
 fn computers(s: &State, t: Theme) -> El {
     let doc = s.doc("macs");
-    if doc.is_null() {
-        return loading(s, "macs", t);
-    }
     let machines = items(&doc["macs"]);
-    let pane = col().w_full().gap(8.0).child(
-        row()
-            .w_full()
-            .items_center()
-            .child(
-                label(
-                    if machines.is_empty() {
-                        "No paired computers."
-                    } else {
-                        "Devices"
-                    },
-                    ROW_TITLE,
-                    t.ink,
-                )
-                .grow(1.0),
-            )
-            .child(refresh(s, "macs", t)),
-    );
+    let error = s.settings_errors.get("macs");
+    let pending = s.settings_pending.contains("macs");
+    let stale = error.is_some() || pending;
+    let pane = col()
+        .w_full()
+        .gap(8.0)
+        .children(error.map(|error| {
+            label(error, DETAIL, t.error)
+                .key("computers-refresh-error")
+                .w_full()
+                .px(16.0)
+                .wrap_anywhere()
+        }))
+        .children(
+            ((pending || doc.is_null()) && error.is_none() && machines.is_empty())
+                .then(|| label("Loading…", DETAIL, t.secondary).px(16.0)),
+        );
     if machines.is_empty() {
-        return pane;
+        return pane.children(
+            (!doc.is_null() && !stale)
+                .then(|| label("No paired computers.", DETAIL, t.secondary).px(16.0)),
+        );
     }
     pane.child(group(
         machines.iter().map(|machine| {
-            let connected = machine["online"] == true;
+            let connected = machine["online"].as_bool();
+            let name = string(machine, "name");
             pair(
-                string(machine, "name"),
+                if name.trim().is_empty() {
+                    "Unnamed computer"
+                } else {
+                    name
+                },
                 "",
                 row()
                     .items_center()
                     .gap(7.0)
-                    .child(dot(if connected { t.good } else { t.muted }, 6.0))
+                    .child(dot(
+                        if connected == Some(true) && !stale {
+                            t.good
+                        } else {
+                            t.muted
+                        },
+                        6.0,
+                    ))
                     .child(label(
-                        if connected { "Online" } else { "Offline" },
+                        match (stale, connected) {
+                            (true, Some(true)) => "Last seen online",
+                            (true, Some(false)) => "Last seen offline",
+                            (false, Some(true)) => "Online",
+                            (false, Some(false)) => "Offline",
+                            (_, None) => "Status unknown",
+                        },
                         META,
                         t.secondary,
                     )),
@@ -1269,6 +1677,81 @@ pub fn gate_preview(s: &mut State, scene: &str, dark: bool) {
 mod tests {
     use super::*;
     use rune::Env;
+
+    #[test]
+    #[ignore = "opt-in native settings state capture, synthetic fixture only"]
+    fn capture_round2_settings_matrix() {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("BUD_SETTINGS_QA_DIR").expect("set BUD_SETTINGS_QA_DIR"),
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        for size in [(720u32, 510u32), (1120, 780)] {
+            for mode in ["light", "dark"] {
+                let mut rt=crate::app().init(move || {
+                    let mut s=State::default();
+                    preview(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"]=json!(mode);
+                    s.docs.remove("runtime");
+                    s.docs.insert("grants",json!({"tools":["calendar.read","GMAIL_ARCHIVE_THREAD","workspace_create","CUSTOM_SEARCH_INTERNATIONAL_RESEARCH_AND_EXPERIMENTAL_DEVELOPMENT_DATABASE_WITH_A_LONG_NAME"]}));
+                    s.docs.insert("macs",json!({"macs":[{"id":"fixture1","name":"Aleksandra Wiśniewska-Kowalczyk’s MacBook Pro — International Research Lab","online":true},{"id":"fixture2","name":"Jo’s Mac","online":false}]}));
+                    s
+                }).headless_runtime((size.0 as f32,size.1 as f32),Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.set_renderer_kind(rune::RendererKind::Cpu);
+                rune::render::cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+                rt.frame(0.);
+                let capture = |rt: &mut rune::Runtime<State>, tag: &str| {
+                    rt.settle_all();
+                    rt.frame(0.);
+                    let pixels = crate::paint_cpu_frame(rt, size).unwrap();
+                    std::fs::write(dir.join(format!("{tag}-{mode}-{}.rgba", size.0)), pixels)
+                        .unwrap();
+                };
+                capture(&mut rt, "approval-loading");
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("runtime".into(), "Couldn’t load approval settings.".into());
+                });
+                capture(&mut rt, "approval-unavailable");
+                rt.update(|s, _| {
+                    s.settings_errors.remove("runtime");
+                    s.docs.insert("runtime", json!({"approval_mode":"strict"}));
+                });
+                capture(&mut rt, "approval-ready");
+                rt.click("owner-name");
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::End,
+                    mods: Default::default(),
+                });
+                rt.paste(" Lee");
+                rt.ime(rune::Ime::Preedit("王".into(), None, Vec::new()));
+                capture(&mut rt, "profile-preedit");
+                rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+                rt.click("Permissions");
+                capture(&mut rt, "permissions-populated");
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("grants".into(), "Could not reach the Bud server.".into());
+                    s.settings_errors.insert(
+                        "revoke-GMAIL_ARCHIVE_THREAD".into(),
+                        "Bud couldn’t complete the request.".into(),
+                    );
+                });
+                capture(&mut rt, "permissions-unavailable");
+                rt.click("permissions-computers");
+                capture(&mut rt, "computers-populated");
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("macs".into(), "Could not reach the Bud server.".into());
+                });
+                capture(&mut rt, "computers-unavailable");
+            }
+        }
+    }
 
     #[test]
     fn settings_hover_is_one_shot_across_the_row_and_inactive_rail_only() {
@@ -1767,6 +2250,70 @@ mod tests {
     }
 
     #[test]
+    fn memory_progressively_discloses_unique_readable_preferences() {
+        for mode in ["light", "dark"] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_memory(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                    let mut memories: Vec<_> = (0..15).map(|i| {
+                        json!({"id":format!("note-{i}"),"text":format!("Research preference {i}"),
+                            "scope":if i == 0 {"skill:attention-briefing"} else {"global"},
+                            "source":if i == 0 {"explicit"} else {"learned"}})
+                    }).collect();
+                    memories.push(memories[0].clone());
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"assistant","text":"","memory_used":memories}
+                    ]))
+                    .unwrap();
+                    s
+                })
+                .headless_runtime((720.0, 510.0), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-0").is_some());
+            assert!(rt.find("memory-note-11").is_some());
+            assert!(rt.find("memory-note-12").is_none());
+            assert!(rt.find("memory-show-all").is_some());
+            assert!(rt.find("memory-provenance-note-0").is_some());
+            let labels = rt.accessibility_tree().nodes;
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("For attention briefing")
+                        || node.label() == Some("For attention briefing"))
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("Saved on request")
+                        || node.label() == Some("Saved on request"))
+            );
+            assert!(!labels.iter().any(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.contains("skill:attention-briefing"))
+            }));
+            if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+                let path =
+                    std::path::PathBuf::from(dir).join(format!("memory-provenance-{mode}-720.png"));
+                let pixels = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+                rune::render::write_png(&path, 720, 510, &pixels).unwrap();
+            }
+            rt.update(|_, tx| tx.scroll_into_view("memory-show-all"));
+            rt.frame(0.0);
+            rt.click("memory-show-all");
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-14").is_some());
+            rt.update(|_, tx| tx.scroll_into_view("memory-show-all"));
+            rt.frame(0.0);
+            rt.click("memory-show-all");
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-12").is_none());
+        }
+    }
+
+    #[test]
     fn memory_notes_use_the_same_inset_as_other_settings_rows() {
         for size in [(720., 510.), (1120., 780.)] {
             for dark in [false, true] {
@@ -1789,6 +2336,255 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn profile_avatar_uses_bounded_unicode_initials_and_has_a_blank_fallback() {
+        for (name, expected) in [
+            ("", ""),
+            ("  ", ""),
+            ("  Sam   Lee ", "SL"),
+            ("Jo", "J"),
+            ("Aleksandra Wiśniewska-Kowalczyk", "AW"),
+            ("Ólafur Darri Ólafsson", "ÓD"),
+            ("王秀英", "王"),
+            ("نور الهدى عبد الرحمن", "نا"),
+            ("👩🏽‍💻 Priya", "P"),
+            ("🦊", ""),
+            ("ß", "S"),
+        ] {
+            assert_eq!(owner_initials(name), expected, "{name}");
+        }
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        let doc = s.docs.get_mut("settings").unwrap();
+                        doc["appearance"]["mode"] = json!(mode);
+                        doc["owner_name"] = json!("");
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                assert!(rt.find("owner-unknown").is_some());
+                let avatar = rt.presented("owner-avatar").unwrap().0;
+                let input = rt.presented("owner-name").unwrap().0;
+                assert_eq!((avatar[2], avatar[3]), (32., 32.));
+                assert!((avatar[1] - input[1]).abs() < 0.5);
+                assert!((input[0] - avatar[0] - avatar[2] - 8.).abs() < 0.5);
+                assert!(rt.find("save-owner").is_none());
+                for name in [
+                    "Jo",
+                    "Aleksandra Wiśniewska-Kowalczyk",
+                    "王秀英",
+                    "نور الهدى عبد الرحمن",
+                    "👩🏽‍💻 Priya",
+                ] {
+                    rt.update(|s, _| {
+                        s.docs.get_mut("settings").unwrap()["owner_name"] = json!(name);
+                    });
+                    rt.frame(0.);
+                    assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+                    assert_eq!(rt.presented("owner-name").unwrap().0, input);
+                    assert!(rt.find("owner-initials").is_some());
+                    assert!(rt.find("manage-accounts").is_some());
+                    assert!(rt.duplicate_keys().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_failure_keeps_saved_identity_and_escape_discards_only_the_draft() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let path = std::env::temp_dir()
+                .join(format!("bud-profile-save-failure-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            let broken_path = path.clone();
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s);
+                    s.load_ui_state(broken_path);
+                    s.docs.get_mut("settings").unwrap()["owner_name"] = json!("Alex");
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let avatar = rt.presented("owner-avatar").unwrap().0;
+            let name = rt.presented("owner-name").unwrap().0;
+            rt.update(|s, tx| {
+                s.fields.insert(
+                    "owner-name".into(),
+                    rune::TextEdit::new("Aleksandra Wiśniewska-Kowalczyk"),
+                );
+                tx.focus("save-owner", true);
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented("owner-name").unwrap().0, name);
+            rt.click("save-owner");
+            rt.frame(0.);
+            assert!(rt.find("owner-name-error").is_some());
+            assert_eq!(string(rt.state.doc("settings"), "owner_name"), "Alex");
+            assert_eq!(
+                rt.state.field("owner-name"),
+                "Aleksandra Wiśniewska-Kowalczyk"
+            );
+            assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+            let error = rt.presented("owner-name-error").unwrap().0;
+            let error_element = rt
+                .elements()
+                .into_iter()
+                .find(|part| part.key.as_deref() == Some("owner-name-error"))
+                .unwrap();
+            assert!((error_element.rect[0] + error_element.inset[0] - name[0]).abs() < 1.);
+            assert!(error[1] >= name[1] + name[3]);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            // Rune may seed the restored field when focus returns; the
+            // important invariant is that the unsaved name is discarded.
+            assert!(
+                rt.state
+                    .fields
+                    .get("owner-name")
+                    .is_none_or(|edit| edit.text == "Alex")
+            );
+            assert!(rt.find("owner-name-error").is_none());
+            assert!(rt.find("save-owner").is_none());
+            assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+            assert_eq!(string(rt.state.doc("settings"), "owner_name"), "Alex");
+            std::fs::remove_dir(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn approval_settings_loading_is_a_single_bounded_row() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        s.docs.remove("runtime");
+                        s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                let label = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.text.as_deref() == Some("Strict approvals"))
+                    .unwrap();
+                assert!(
+                    label.rect[2] >= 100.,
+                    "loading must not squeeze label into a single-glyph column"
+                );
+                assert!(label.rect[3] <= 24.);
+                let refresh = rt.presented("refresh-runtime").unwrap().0;
+                let nav = rt.presented("manage-accounts").unwrap().0;
+                assert!(
+                    nav[1] + nav[3] < size.1 - 8.,
+                    "account access should remain visible during loading"
+                );
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("runtime".into(), "Couldn’t load approval settings.".into());
+                });
+                rt.frame(0.);
+                assert_eq!(rt.presented("refresh-runtime").unwrap().0, refresh);
+                assert_eq!(rt.presented("manage-accounts").unwrap().0, nav);
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some("Couldn’t load approval settings."))
+                );
+                rt.click("manage-accounts");
+                assert!(rt.find("account-access-done").is_some());
+                rt.click("account-access-done");
+                rt.update(|s, _| {
+                    s.docs.insert(
+                        "runtime",
+                        json!({"mode":"accounts","approval_mode":"strict"}),
+                    );
+                    s.settings_errors.remove("runtime");
+                });
+                rt.frame(0.);
+                assert!(rt.find("change-approval-mode").is_some());
+                assert!(rt.find("refresh-runtime").is_none());
+                assert!(rt.duplicate_keys().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn profile_uses_real_keyboard_edits_and_persists_names_without_layout_shift() {
+        let path =
+            std::env::temp_dir().join(format!("bud-profile-stress-{}", uuid::Uuid::new_v4()));
+        let state_path = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                preview(&mut s);
+                s.load_ui_state(state_path);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let field = rt.presented("owner-name").unwrap().0;
+        let avatar = rt.presented("owner-avatar").unwrap().0;
+        let mut clock = 0.0;
+        for (name, icon) in [
+            ("🦊".to_owned(), "owner-unknown"),
+            ("界".repeat(200), "owner-initials"),
+            ("".to_owned(), "owner-unknown"),
+        ] {
+            rt.click("owner-name");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('a'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            if name.is_empty() {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Backspace,
+                    mods: Default::default(),
+                });
+            } else {
+                rt.paste(&name);
+            }
+            rt.frame(clock);
+            assert_eq!(rt.state.field("owner-name"), name);
+            assert_eq!(rt.presented("owner-name").unwrap().0, field);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(clock);
+            assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+            assert_eq!(rt.presented("owner-name").unwrap().0, field);
+            assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+            assert!(rt.find(icon).is_some());
+            clock += 0.3;
+            rt.frame(clock);
+            assert!(rt.find("save-owner").is_none());
+            let mut fresh = State::default();
+            fresh.load_ui_state(path.clone());
+            assert_eq!(string(fresh.doc("settings"), "owner_name"), name);
+            assert!(rt.duplicate_keys().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1827,6 +2623,99 @@ mod tests {
     }
 
     #[test]
+    fn profile_save_waits_for_native_ime_and_escape_cancels_only_the_candidate() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.click("owner-name");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: Default::default(),
+        });
+        rt.paste(" Lee");
+        rt.ime(rune::Ime::Preedit("王".into(), None, Vec::new()));
+        rt.frame(0.0);
+        assert_eq!(rt.state.field("owner-name"), "Alex Lee");
+        assert!(rt.state.field_is_composing("owner-name"));
+        let save = rt
+            .accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("Save owner name") && node.is_disabled());
+        assert!(
+            save,
+            "Save must be disabled while an IME candidate is uncommitted"
+        );
+        let ([x, y, w, h], _) = rt.presented("save-owner").unwrap();
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        if rt.state.field_is_composing("owner-name") {
+            rt.ime(rune::Ime::Commit("王".into()));
+        }
+        rt.frame(0.0);
+        rt.pointer_up(x + w / 2., y + h / 2.);
+        rt.frame(0.0);
+        assert_eq!(
+            string(rt.state.doc("settings"), "owner_name"),
+            "Alex",
+            "an inactive press must not adopt a later enabled handler"
+        );
+        rt.click("owner-name");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: Default::default(),
+        });
+        rt.ime(rune::Ime::Preedit("語".into(), None, Vec::new()));
+        rt.frame(0.0);
+        let committed = rt.state.field("owner-name").to_owned();
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.field("owner-name"),
+            committed,
+            "Escape cancels the IME candidate, not all prior name edits"
+        );
+        rt.click("save-owner");
+        rt.frame(0.0);
+        assert_eq!(string(rt.state.doc("settings"), "owner_name"), committed);
+    }
+
+    #[test]
+    fn approval_loading_to_ready_keeps_accounts_target_still() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview(&mut s);
+                    s.docs.remove("runtime");
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let nav = rt.presented("manage-accounts").unwrap().0;
+            rt.update(|s, _| {
+                s.docs.insert("runtime", json!({"approval_mode":"strict"}));
+            });
+            rt.frame(0.0);
+            assert_eq!(
+                rt.presented("manage-accounts").unwrap().0,
+                nav,
+                "loading uses the final row geometry"
+            );
+        }
+    }
+
+    #[test]
     fn name_save_only_appears_when_dirty_and_memory_has_no_duplicate_chat_control() {
         let mut rt = crate::app()
             .init(|| {
@@ -1848,6 +2737,314 @@ mod tests {
         assert!(rt.find("Open chat").is_none());
         assert!(rt.find("Chat").is_some());
     }
+    #[test]
+    fn permission_names_are_readable_and_cached_failure_is_not_authoritative() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt=crate::app().init(move || {let mut s=State::default();preview_permissions(&mut s);s.docs.get_mut("settings").unwrap()["appearance"]["mode"]=json!(mode);s.docs.insert("grants",json!({"tools":["calendar.read","GMAIL_ARCHIVE_THREAD","workspace_create","../unsafe"]}));s}).headless_runtime(size,Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                let texts = |rt: &rune::Runtime<State>| {
+                    rt.elements()
+                        .into_iter()
+                        .filter_map(|e| e.text)
+                        .collect::<Vec<_>>()
+                };
+                let visible = texts(&rt);
+                assert!(visible.contains(&"Read calendar".into()));
+                assert!(visible.contains(&"Archive email thread".into()));
+                assert!(visible.contains(&"Create workspace file".into()));
+                assert!(!visible.contains(&"GMAIL_ARCHIVE_THREAD".into()));
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label()
+                            == Some("Revoke permission for Archive email thread")
+                            && !node.is_disabled())
+                );
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label()
+                            == Some("Revoke permission for Unknown permission")
+                            && node.is_disabled())
+                );
+                let right = |rt: &rune::Runtime<State>, key| {
+                    let ([x, _, w, _], _) = rt.presented(key).unwrap();
+                    x + w
+                };
+                assert_eq!(
+                    right(&rt, "revoke-calendar.read"),
+                    right(&rt, "revoke-GMAIL_ARCHIVE_THREAD")
+                );
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("grants".into(), "Could not reach the Bud server.".into());
+                    s.settings_errors.insert(
+                        "revoke-GMAIL_ARCHIVE_THREAD".into(),
+                        "Bud couldn’t complete the request.".into(),
+                    );
+                });
+                rt.frame(0.);
+                let visible = texts(&rt);
+                assert!(visible.contains(&"Last known permissions".into()));
+                assert!(visible.contains(&"Could not reach the Bud server.".into()));
+                assert!(visible.contains(&"Bud couldn’t complete the request.".into()));
+                assert!(rt.find("refresh-grants").is_some());
+                rt.update(|s, _| {
+                    s.docs.insert("grants", json!({"tools":[]}));
+                });
+                rt.frame(0.);
+                assert!(!texts(&rt).contains(&"No standing permissions.".into()));
+                rt.update(|s, _| {
+                    s.settings_errors.remove("grants");
+                });
+                rt.frame(0.);
+                assert!(texts(&rt).contains(&"No standing permissions.".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn stale_computers_keep_one_refresh_and_never_report_a_current_online_state() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let mut rt=crate::app().init(||{let mut s=State::default();preview_permissions(&mut s);s.tab=Tab::Computers;s.docs.insert("macs",json!({"macs":[{"id":"one","name":"Aleksandra Wiśniewska-Kowalczyk’s MacBook Pro","online":true},{"id":"two","name":"Jo’s Mac","online":false},{"id":"three","name":""}]}));s}).headless_runtime(size,Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let texts = |rt: &rune::Runtime<State>| {
+                rt.elements()
+                    .into_iter()
+                    .filter_map(|e| e.text)
+                    .collect::<Vec<_>>()
+            };
+            let initial = rt.presented("refresh-macs").unwrap().0;
+            assert!(!texts(&rt).contains(&"Devices".into()));
+            assert!(texts(&rt).contains(&"Online".into()));
+            assert!(texts(&rt).contains(&"Status unknown".into()));
+            assert!(texts(&rt).contains(&"Unnamed computer".into()));
+            rt.update(|s, _| {
+                s.settings_errors
+                    .insert("macs".into(), "Could not reach the Bud server.".into());
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented("refresh-macs").unwrap().0, initial);
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some("refresh-macs"))
+                    .count(),
+                1
+            );
+            assert!(texts(&rt).contains(&"Last seen online".into()));
+            assert!(!texts(&rt).contains(&"Online".into()));
+            assert!(rt.find("computers-refresh-error").is_some());
+            rt.update(|s, _| {
+                s.docs.insert("macs", json!({"macs":[]}));
+            });
+            rt.frame(0.);
+            assert!(!texts(&rt).contains(&"No paired computers.".into()));
+            rt.update(|s, _| {
+                s.settings_errors.remove("macs");
+            });
+            rt.frame(0.);
+            assert!(texts(&rt).contains(&"No paired computers.".into()));
+        }
+    }
+
+    #[test]
+    fn reentering_general_refreshes_the_authoritative_approval_setting() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let mut rt = app
+            .init(move || {
+                let mut s = State::with_handle(handle);
+                preview_appearance(&mut s);
+                s.docs.insert("runtime", json!({"approval_mode":"strict"}));
+                s.api = Some(api);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("General");
+        rt.frame(0.);
+        assert!(rt.state.settings_pending.contains("runtime"));
+        assert!(rt.find("change-approval-mode").is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("expected GET /runtime: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "GET /runtime HTTP/1.1");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        drop(reader);
+        let body = r#"{"approval_mode":"auto"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.state.settings_pending.contains("runtime") {
+            assert!(Instant::now() < deadline);
+            rt.frame(0.);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.doc("runtime")["approval_mode"], "auto");
+        rt.frame(0.);
+        assert!(rt.find("change-approval-mode").is_some());
+    }
+
+    #[test]
+    fn permission_revoke_scopes_failure_and_requires_exact_confirmed_tool_removal() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let mut rt = app
+            .init(move || {
+                let mut s = State::with_handle(handle);
+                preview_permissions(&mut s);
+                s.docs.insert(
+                    "grants",
+                    json!({"tools":["calendar.read","GMAIL_ARCHIVE_THREAD","workspace_create"]}),
+                );
+                s.api = Some(api);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let receive = |request: &str, status: &str, body: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("expected {request}: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), request);
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        };
+        let settle = |rt: &mut rune::Runtime<State>| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while rt.state.busy {
+                assert!(Instant::now() < deadline);
+                rt.frame(0.);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let key = "revoke-GMAIL_ARCHIVE_THREAD";
+        rt.update(|s, _| revoke_permission(s, "../runtime"));
+        assert!(!rt.state.busy);
+        for (status, body) in [("500 Internal Server Error", "{}"), ("200 OK", "{}")] {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            assert!(rt.state.busy);
+            receive("DELETE /grants/GMAIL_ARCHIVE_THREAD HTTP/1.1", status, body);
+            settle(&mut rt);
+            assert!(rt.state.settings_errors.contains_key(key));
+            assert!(rt.state.error.is_none());
+            assert!(rt.find(key).is_some());
+            assert!(rt.presented_focus_key().is_some());
+            assert_eq!(items(&rt.state.doc("grants")["tools"]).len(), 3);
+        }
+        rt.click(key);
+        rt.frame(0.);
+        receive(
+            "DELETE /grants/GMAIL_ARCHIVE_THREAD HTTP/1.1",
+            "200 OK",
+            r#"{"removed":true}"#,
+        );
+        settle(&mut rt);
+        assert!(!rt.state.settings_errors.contains_key(key));
+        assert!(rt.find(key).is_none());
+        assert_eq!(items(&rt.state.doc("grants")["tools"]).len(), 2);
+        receive(
+            "GET /grants HTTP/1.1",
+            "200 OK",
+            r#"{"tools":["calendar.read","workspace_create"]}"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.state.settings_pending.contains("grants") {
+            assert!(Instant::now() < deadline);
+            rt.frame(0.);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            rt.state.doc("grants")["tools"],
+            json!(["calendar.read", "workspace_create"])
+        );
+        assert!(rt.state.error.is_none());
+    }
+
     #[test]
     fn compact_settings_keeps_tabs_and_access_controls_reachable() {
         let mut s = State::default();
