@@ -383,7 +383,7 @@ fn handle_global_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if event.key == Key::Escape && artifacts::back(s) {
-        tx.animated();
+        tx.instant();
         return true;
     }
     false
