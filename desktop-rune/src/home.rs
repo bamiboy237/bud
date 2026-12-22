@@ -118,15 +118,80 @@ fn greeting_el(greeting: &str, t: Theme) -> El {
     label(trimmed, GREETING, t.ink).w_full().wrap_anywhere()
 }
 
-fn queue_icon(kind: QueueKind, t: Theme) -> El {
-    match kind {
-        QueueKind::Mail => catalog_icon("mail", t.icon.md, t.rose),
-        QueueKind::Calendar => catalog_icon("calendar", t.icon.md, t.good),
-        QueueKind::Decision | QueueKind::Surface | QueueKind::Setup => {
-            catalog_icon("circle-check", t.icon.md, t.secondary)
-        }
-        QueueKind::Routine => catalog_icon("clock-3", t.icon.md, t.secondary),
+fn queue_glyph(item: &QueueItem<'_>) -> &'static str {
+    match item.kind {
+        QueueKind::Mail => "mail",
+        QueueKind::Calendar => "calendar",
+        QueueKind::Decision => match string(item.data, "tool") {
+            "workspace_create" | "workspace_update" => "file-text",
+            "create_event"
+            | "move_event"
+            | "delete_event"
+            | "list_events"
+            | "GOOGLECALENDAR_CREATE_EVENT"
+            | "GOOGLECALENDAR_EVENTS_LIST" => "calendar",
+            "ask_user" | "SLACK_SEND_MESSAGE" => "message-square",
+            "open_app" | "enable_browser" => "lock",
+            _ => "clock-3",
+        },
+        QueueKind::Setup => "key",
+        QueueKind::Routine => "clock-3",
+        QueueKind::Surface if item.is_update() => "file-text",
+        QueueKind::Surface => "clock-3",
     }
+}
+
+fn queue_icon(item: &QueueItem<'_>, t: Theme) -> El {
+    let color = match item.kind {
+        QueueKind::Mail => t.rose,
+        QueueKind::Calendar => t.good,
+        _ => t.secondary,
+    };
+    catalog_icon(queue_glyph(item), t.icon.md, color)
+}
+
+fn approval_queue_fallback(approval: &Value) -> String {
+    let tool = string(approval, "tool");
+    let args = &approval["args"];
+    // Reuse the card's exact-field validation. A queue row is not an
+    // authorization surface; show only a safe name, never the proposed body,
+    // arbitrary arguments, full paths, or an unrecognized tool name.
+    if cards::reviewable(approval) {
+        match tool {
+            "workspace_create" | "workspace_update" => {
+                let title = cards::clean_tool_title(tool);
+                let name = field(args, "path")
+                    .filter(|path| crate::schema::safe_rel_path(path))
+                    .and_then(|path| path.rsplit('/').next())
+                    .and_then(cards::source_name);
+                return name.map_or_else(|| title.clone(), |name| format!("{title} · {name}"));
+            }
+            "create_event" | "move_event" | "delete_event" | "GOOGLECALENDAR_CREATE_EVENT" => {
+                let title = match tool {
+                    "move_event" => "Move calendar event",
+                    "delete_event" => "Delete calendar event",
+                    _ => "Create calendar event",
+                };
+                let name = field(args, "summary")
+                    .or_else(|| field(args, "title"))
+                    .and_then(cards::source_name);
+                return name.map_or_else(|| title.into(), |name| format!("{title} · {name}"));
+            }
+            "SLACK_SEND_MESSAGE" => return "Send Slack message".into(),
+            "open_app" => return "Open app".into(),
+            "enable_browser" => return "Enable browser access".into(),
+            "list_events" | "GOOGLECALENDAR_EVENTS_LIST" => return "Read calendar events".into(),
+            mail if is_email_tool(mail) => {
+                return approval["preview"]["subject"]
+                    .as_str()
+                    .or_else(|| approval["title"].as_str())
+                    .and_then(cards::source_name)
+                    .map_or_else(|| cards::clean_tool_title(mail), str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    "Action ready for review".into()
 }
 
 /// A small, local acknowledgement of an authoritative decision. It never owns
@@ -451,11 +516,6 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
         } else {
             QueueKind::Decision
         };
-        let fallback = approval["preview"]["subject"]
-            .as_str()
-            .or_else(|| approval["title"].as_str())
-            .and_then(crate::cards::source_name)
-            .unwrap_or("Action ready for review");
         let text = field(approval, "queue_label")
             .or_else(|| {
                 needs
@@ -464,8 +524,7 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
                     .and_then(|n| field(n, "queue_label").or_else(|| field(n, "title")))
             })
             .and_then(crate::cards::source_name)
-            .unwrap_or(fallback)
-            .to_owned();
+            .map_or_else(|| approval_queue_fallback(approval), str::to_owned);
         queue.push(QueueItem {
             data: approval,
             id,
@@ -721,8 +780,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 })
                 .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
                 .a11y_selected(active)
+                .focus_ring(1.0, -1.0, t.interaction.focus_ring)
                 .press_on_return()
-                .child(queue_icon(item.kind, t))
+                .child(queue_icon(item, t))
                 .child(
                     label(
                         &item.text,
@@ -886,6 +946,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .items_center()
             .child(
                 catalog_ghost_icon("review-back", "Back to queue", "chevron-left", t)
+                    .focus_ring(1.0, -1.0, t.interaction.focus_ring)
                     .press_on_return()
                     .on_press(back_to_queue),
             );
@@ -2144,4 +2205,120 @@ fn home_presentation_matrix_preserves_lane_and_keyboard_controls() {
             }
         }
     }
+}
+
+#[test]
+fn pending_home_queue_uses_verified_tool_identity_without_leaking_arguments() {
+    let mut s = State::default();
+    s.snapshot.pending_approvals = vec![
+        json!({"approval_id":"create","tool":"workspace_create","args":{"path":"private/report.md","content":"sensitive body"}}),
+        json!({"approval_id":"update","tool":"workspace_update","args":{"path":"folder/draft.md","content":"private text","expected_revision":"abc"}}),
+        json!({"approval_id":"malformed","tool":"workspace_create","args":{"path":"../private/account.txt","content":"secret"}}),
+        json!({"approval_id":"unknown","tool":"arbitrary_secret_command","title":"secret title","args":{"password":"secret"}}),
+        json!({"approval_id":"calendar","tool":"create_event","args":{"title":"Review meeting","start":"2026-12-22T12:00:00-06:00","end":"2026-12-22T13:00:00-06:00","attendees":[]}}),
+        json!({"approval_id":"permission","tool":"enable_browser","args":{}}),
+    ];
+    let queue = collect_queue(&s, s.doc("home"));
+    for (id, glyph, title) in [
+        ("create", "file-text", "Create workspace file · report.md"),
+        ("update", "file-text", "Replace workspace file · draft.md"),
+        ("malformed", "file-text", "Action ready for review"),
+        ("unknown", "clock-3", "Action ready for review"),
+        (
+            "calendar",
+            "calendar",
+            "Create calendar event · Review meeting",
+        ),
+        ("permission", "lock", "Enable browser access"),
+    ] {
+        let row = queue
+            .iter()
+            .find(|q| q.id == format!("approval:{id}"))
+            .unwrap();
+        assert_eq!(queue_glyph(row), glyph);
+        assert_eq!(row.text, title);
+        assert!(crate::icon_motion::lookup(glyph).is_some());
+        assert!(!row.text.contains("private/"));
+        assert!(!row.text.contains("secret"));
+        assert!(row.priority(Local::now().fixed_offset()) == QueuePriority::NeedsDecision);
+    }
+}
+
+#[test]
+fn compact_home_focus_ring_stays_inside_the_scroll_clip() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.pending_approvals = vec![json!({
+                "approval_id":"file","tool":"workspace_create",
+                "args":{"path":"report.md","content":"Draft for approval."}
+            })];
+            s.docs.get_mut("home").unwrap()["next_event"] = Value::Null;
+            s.docs.get_mut("home").unwrap()["needs_you"] = json!([]);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let dir = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES").map(std::path::PathBuf::from);
+    if let Some(dir) = &dir {
+        let pixels = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(&dir.join("pending-workspace-file.png"), 720, 510, &pixels)
+            .unwrap();
+    }
+    rt.click("queue-approval:file");
+    rt.settle_all();
+    rt.frame(0.0);
+    let (rect, _) = rt.presented("review-back").unwrap();
+    assert_eq!(rt.presented_focus_key(), Some("review-back"));
+    let t = Theme::new(&rt.state.doc("settings")["appearance"], false);
+    let c = t.interaction.focus_ring;
+    let border = if rt.srgb_blend() {
+        c.premul_srgb(1.0)
+    } else {
+        c.premul(1.0)
+    };
+    let matching_ring = rt
+        .instances
+        .iter()
+        .find(|i| {
+            i.border
+                .iter()
+                .zip(border)
+                .all(|(got, want)| (got - want).abs() < 0.02)
+                && (i.params[0] - 1.0).abs() < 0.1
+                && i.rect
+                    .iter()
+                    .zip(rect)
+                    .all(|(got, want)| (got - want).abs() < 0.5)
+        })
+        .expect("inset focus outline on the compact review back button");
+    let clip = matching_ring.clip;
+    let ring = matching_ring.rect;
+    assert!(
+        ring[0] >= clip[0] - 0.5
+            && ring[0] + ring[2] <= clip[2] + 0.5
+            && ring[1] >= clip[1] - 0.5
+            && ring[1] + ring[3] <= clip[3] + 0.5,
+        "ring {ring:?} must stay inside clip {clip:?}"
+    );
+    if let Some(dir) = &dir {
+        let pixels = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(
+            &dir.join("pending-workspace-file-review.png"),
+            720,
+            510,
+            &pixels,
+        )
+        .unwrap();
+    }
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some("queue-approval:file"));
+    assert!(!rt.state.sending);
+    assert_eq!(rt.state.snapshot.pending_approvals.len(), 1);
 }
