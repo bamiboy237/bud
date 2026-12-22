@@ -69,7 +69,7 @@ fn composer_send(
     };
     let button = action(title, t)
         .key(key.to_owned())
-        .help(title.to_owned())
+        .help(if enabled { title } else { "" })
         // Keep the editing caret for pointer sends, while preserving Tab / Return.
         .keyboard_focus_only()
         .preserve_focus_on_press(true)
@@ -92,6 +92,33 @@ fn composer_send(
     } else {
         button
     }
+}
+
+#[cfg(test)]
+#[test]
+fn disabled_send_does_not_cover_the_latest_reply_with_a_tooltip() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("A message");
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    let [x, y, w, h] = rt.presented("send").unwrap().0;
+    rt.pointer_move(x + w / 2., y + h / 2.);
+    rt.frame(0.01);
+    rt.frame(2.0);
+    assert_eq!(rt.help_tooltip().map(|(text, _)| text), Some("Send"));
+    rt.update(|s, _| s.draft = TextEdit::default());
+    rt.frame(0.01);
+    rt.frame(2.0);
+    assert!(
+        rt.help_tooltip().is_none(),
+        "inactive Send covered the latest reply"
+    );
 }
 
 #[cfg(test)]
@@ -2902,6 +2929,16 @@ fn stressed_chat_still_has_transcript_room_and_an_in_bounds_send() {
 
 #[test]
 fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
+    delayed_send_scenario(false);
+}
+
+#[test]
+fn acknowledgement_does_not_discard_a_live_ime_composition() {
+    delayed_send_scenario(true);
+}
+
+#[cfg(test)]
+fn delayed_send_scenario(compose_after_send: bool) {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
@@ -2924,11 +2961,38 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
         .headless_runtime((720., 510.), rune::Env::default());
     rt.frame(0.);
     rt.click("draft");
-    rt.click("send");
+    let enter = || rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    };
+    // This Return belongs to the IME candidate window, not Bud's send action.
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.01);
+    assert!(rt.state.draft.is_composing());
+    assert!(
+        !rt.state.can_send(),
+        "pointer Send must wait for the candidate too"
+    );
+    rt.key(enter());
+    rt.frame(0.02);
+    assert!(!rt.state.sending, "Return sent before composition finished");
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.03);
+    rt.key(enter());
+    rt.key(enter());
+    rt.frame(0.04);
     assert!(rt.state.sending);
     assert_eq!(rt.presented_focus_key(), Some("draft"));
-    rt.click("Settings");
-    assert!(rt.state.page == Page::Settings);
+    if compose_after_send {
+        rt.ime(rune::Ime::Preedit("にほんご".into(), None, Vec::new()));
+        rt.frame(0.05);
+        assert!(rt.state.draft.is_composing());
+    } else {
+        rt.click("Settings");
+        assert!(rt.state.page == Page::Settings);
+        rt.click("owner-name");
+        assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut connection = loop {
         match listener.accept() {
@@ -2975,14 +3039,32 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
         rt.frame(1.0 / 60.0);
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(
-        rt.state.page == Page::Settings,
-        "late send replaced the current view"
-    );
-    assert!(rt.state.draft.text.is_empty());
-    assert!(rt.state.send_motion_until.is_none());
-    rt.click("Chat");
-    assert!(rt.find("composer-send-flight").is_none());
+    // Two rapid Returns during the same in-flight request never issue a second POST.
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    if compose_after_send {
+        assert!(
+            rt.state.draft.is_composing(),
+            "acknowledgement erased the live candidate"
+        );
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
+        rt.ime(rune::Ime::Commit("日本語".into()));
+        rt.frame(0.08);
+        assert!(rt.state.draft.text.contains("日本語"));
+    } else {
+        assert!(
+            rt.state.page == Page::Settings,
+            "late send replaced the current view"
+        );
+        assert_eq!(
+            rt.presented_focus_key(),
+            Some("owner-name"),
+            "late send stole focus"
+        );
+        assert!(rt.state.draft.text.is_empty());
+        assert!(rt.state.send_motion_until.is_none());
+        rt.click("Chat");
+        assert!(rt.find("composer-send-flight").is_none());
+    }
 }
 
 #[test]

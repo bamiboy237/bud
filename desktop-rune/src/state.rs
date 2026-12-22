@@ -739,6 +739,7 @@ impl State {
     pub fn can_send(&self) -> bool {
         !self.in_activity()
             && !self.sending
+            && !self.draft.is_composing()
             && !self.busy
             && !self.session.is_empty()
             && !self.needs_onboarding
@@ -848,7 +849,9 @@ impl State {
                 s.sending = false;
                 match result {
                     Ok(_) => {
-                        if s.draft.text == original {
+                        // IME preedit is not part of committed text. An unchanged string can
+                        // still hold an active edit; a late acknowledgement must not erase it.
+                        if s.draft.text == original && !s.draft.is_composing() {
                             s.draft = TextEdit::default();
                         }
                         s.retry_message = None;
