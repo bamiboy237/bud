@@ -888,7 +888,7 @@ pub(crate) fn tool_app_row(
     };
     let disconnecting = s.settings_pending.contains(&disconnect_scope);
     let pending = disconnecting || s.settings_pending.contains(&scope);
-    let resume = status == "CONNECT_REQUESTED";
+    let resume = matches!(status, "CONNECT_REQUESTED" | "INITIATED" | "INITIALIZING");
     let detail = if disconnecting {
         "Disconnecting…"
     } else if pending {
@@ -897,10 +897,16 @@ pub(crate) fn tool_app_row(
         "Waiting for sign-in"
     } else if status == "ACTIVE" {
         "Connected"
-    } else if status == "UNAVAILABLE" || status.is_empty() {
-        "Unavailable"
     } else {
-        "Not connected"
+        match status {
+            "EXPIRED" => "Sign-in expired",
+            "REVOKED" => "Access revoked",
+            "FAILED" => "Sign-in failed",
+            "DISABLED" => "Disabled",
+            "INACTIVE" => "Not active",
+            "UNAVAILABLE" | "" => "Unavailable",
+            _ => "Not connected",
+        }
     };
     let confirming = s.flags.contains(&format!("confirm-app-{toolkit}"));
     let disconnectable = status == "ACTIVE";
@@ -979,7 +985,9 @@ pub(crate) fn tool_app_row(
             s.mutate_scoped(
                 Method::POST,
                 format!("connections/{toolkit}/connect"),
-                Some(json!({"resume":resume,"refresh":resume})),
+                // Reuse an unfinished link when it exists; never replace an
+                // account that became active since the catalog was fetched.
+                Some(json!({"resume":true,"refresh":true})),
                 None,
                 Some(row_scope.clone()),
                 move |s, doc, tx| {
@@ -993,14 +1001,15 @@ pub(crate) fn tool_app_row(
             );
         })
     };
-    let description = if detail == "Not connected" && !description.is_empty() {
+    let description = if detail == "Not connected" && !description.trim().is_empty() {
         description
     } else {
         detail
     };
     let visible_error = error.filter(|_| !pending);
-    let status = label(
-        visible_error.map_or(description, String::as_str),
+    let status_text = visible_error.map_or(description, String::as_str);
+    let status_label = label(
+        status_text,
         DETAIL,
         if visible_error.is_some() {
             t.error
@@ -1014,40 +1023,67 @@ pub(crate) fn tool_app_row(
         format!("app-status-{toolkit}")
     })
     .w_full()
-    .min_w(0.0)
-    .wrap_anywhere();
-    let identity = if let Some(mark) = crate::tool_logos::visual(s, &toolkit) {
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .items_center()
-            .gap(10.0)
-            .child(
-                row()
-                    .size(24., 24.)
-                    .shrink_by(0.0)
-                    .center()
-                    .label(name.clone())
-                    .help(name.clone())
-                    .child(mark),
-            )
-            .child(status.grow(1.0))
+    .min_w(0.0);
+    let status_label = if visible_error.is_some() {
+        status_label
+            .wrap_anywhere()
+            .max_lines(3)
+            .help_when_truncated(status_text)
     } else {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(2.0)
-            .child(label(&name, ROW, t.row_ink).w_full().wrap_anywhere())
-            .child(status)
+        status_label.truncate().help_when_truncated(status_text)
     };
+    let installed = s.flags.contains("tools-installed");
+    let mark = crate::tool_logos::visual(s, &toolkit, t);
+    // In Browse, names are catalog identities, not captions for actions. Never
+    // remove a searchable name just because its image has finished loading.
+    // Preserve the user's logo-only preference for familiar installed apps.
+    let logo_only = installed
+        && matches!(toolkit.as_str(), "gmail" | "calendar")
+        && mark.is_some()
+        && visible_error.is_none();
+    let mark = row()
+        .key(format!("app-mark-{toolkit}"))
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .center()
+        .help(name.clone())
+        .label(name.clone())
+        .child(mark.unwrap_or_else(|| {
+            row()
+                .size(32.0, 32.0)
+                .radius(8.0)
+                .fill(t.card)
+                .border(0.5, t.card_border)
+                .center()
+                .child(crate::theme::catalog_icon("app-window", 16.0, t.muted))
+        }));
+    let mark = if logo_only { mark } else { mark.a11y_hidden() };
+    let copy = col()
+        .key(format!("app-copy-{toolkit}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .children((!logo_only).then(|| {
+            label(&name, ROW, t.row_ink)
+                .key(format!("app-name-{toolkit}"))
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(name.clone())
+        }))
+        .child(status_label);
     let app_row = row()
+        .key(format!("app-row-{toolkit}"))
         .w_full()
         .min_h(56.0)
+        .radius(8.0)
         .px(16.0)
         .py(6.0)
         .items_center()
-        .gap(8.0)
-        .child(identity)
+        .gap(10.0)
+        .hover_fill(t.hover)
+        .child(mark)
+        .child(copy)
         .child(control.shrink_by(0.0));
     col()
         .key(format!("app-{toolkit}"))
@@ -1063,7 +1099,12 @@ pub(crate) fn tool_app_row(
                 .pb(8.0)
                 .gap(8.0)
                 .items_center()
-                .child(label("Disconnect this account?", DETAIL, t.secondary).grow(1.0))
+                .child(
+                    label("Disconnect this account?", DETAIL, t.secondary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
                 .child(
                     icon_control(
                         s,
@@ -1081,6 +1122,7 @@ pub(crate) fn tool_app_row(
                 .child(
                     button("Disconnect", t, false)
                         .radius(6.0)
+                        .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |s: &mut State| {
                             let scope = format!("disconnect-connection-{id}");
@@ -1111,6 +1153,17 @@ pub(crate) fn tool_app_row(
                         }),
                 )
         }))
+        .on_key_preview(move |s: &mut State, event, tx| {
+            if event.key == rune::Key::Escape
+                && !s.busy
+                && s.flags.remove(&format!("confirm-app-{toolkit}"))
+            {
+                tx.focus(format!("disconnect-{toolkit}"), true);
+                true
+            } else {
+                false
+            }
+        })
 }
 
 fn integrations(s: &State, t: Theme) -> El {

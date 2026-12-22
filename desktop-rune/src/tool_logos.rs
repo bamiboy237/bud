@@ -5,7 +5,7 @@ use std::{
 };
 
 use reqwest::{Client, Url};
-use rune::{El, ImageCache, ImageLimits, Pixels, SurfaceFit};
+use rune::{Color, El, ImageCache, ImageLimits, Pixels, SurfaceFit};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
@@ -19,7 +19,12 @@ static DOWNLOADS: Semaphore = Semaphore::const_new(4);
 struct Entry {
     url: String,
     started: Instant,
-    pixels: Option<Pixels>,
+    pixels: Option<Logo>,
+}
+struct Logo {
+    pixels: Pixels,
+    luminance: f32,
+    single_tone: bool,
 }
 #[derive(Default)]
 pub(crate) struct Cache(HashMap<String, Entry>);
@@ -61,7 +66,7 @@ fn permitted(raw: &str) -> Option<Url> {
     Some(url)
 }
 
-fn decode(mut bytes: Vec<u8>, mime: &str) -> Option<Pixels> {
+fn decode(mut bytes: Vec<u8>, mime: &str) -> Option<Logo> {
     if bytes.len() > MAX_BYTES || bytes.is_empty() {
         return None;
     }
@@ -102,10 +107,73 @@ fn decode(mut bytes: Vec<u8>, mime: &str) -> Option<Pixels> {
     let cache = ImageCache::new(Arc::new(|| {}));
     let image = cache.load_scaled_with_limits(bytes, 24.0, 2.0, limits);
     image.wait().ok()?;
-    Some(image.pixels().clone())
+    let pixels = image.pixels().clone();
+    let (luminance, single_tone) = logo_tone(&pixels)?;
+    Some(Logo {
+        pixels,
+        luminance,
+        single_tone,
+    })
 }
 
-async fn download(url: Url) -> Option<Pixels> {
+// Use the existing theme's contrasting ink as a small substrate for monochrome
+// third-party marks that would otherwise disappear. No recoloring of brand art.
+fn logo_tone(pixels: &Pixels) -> Option<(f32, bool)> {
+    let (_, _, rgba) = pixels.to_rgba()?;
+    let mut weight = 0.0;
+    let mut luminance = 0.0;
+    let mut colorful = 0.0;
+    let mut dark = 0.0;
+    let mut light = 0.0;
+    for pixel in rgba.as_chunks::<4>().0 {
+        let a = f32::from(pixel[3]) / 255.0;
+        if a < 0.125 {
+            continue;
+        }
+        let channels = [pixel[0], pixel[1], pixel[2]];
+        if channels.iter().max()? - channels.iter().min()? > 24 {
+            colorful += a;
+        }
+        let [r, g, b] = channels.map(|v| {
+            let x = f32::from(v) / 255.0;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if l < 0.18 {
+            dark += a;
+        }
+        if l > 0.65 {
+            light += a;
+        }
+        luminance += l * a;
+        weight += a;
+    }
+    (weight > 0.0).then(|| {
+        // Color marks and black-and-white artwork already have a visible
+        // identity. Only nearly monochrome single-tone marks need the lift.
+        let single_tone =
+            colorful < weight * 0.1 && !(dark >= weight * 0.12 && light >= weight * 0.12);
+        (luminance / weight, single_tone)
+    })
+}
+
+fn plate(logo: &Logo, t: crate::theme::Theme) -> Color {
+    let contrast = |background: Color| {
+        let l = background.luminance();
+        (logo.luminance.max(l) + 0.05) / (logo.luminance.min(l) + 0.05)
+    };
+    if logo.single_tone && contrast(t.card) < 3.0 && contrast(t.ink) > contrast(t.card) {
+        t.ink
+    } else {
+        t.card
+    }
+}
+
+async fn download(url: Url) -> Option<Logo> {
     static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
@@ -278,15 +346,33 @@ fn load_review_assets(s: &mut State, catalog: &Value, folder: &std::path::Path) 
     }
 }
 
-pub(crate) fn visual(s: &State, toolkit: &str) -> Option<El> {
-    let pixels = s.tool_logos.0.get(id(toolkit))?.pixels.as_ref()?;
+pub(crate) fn visual(s: &State, toolkit: &str, t: crate::theme::Theme) -> Option<El> {
+    let logo = s.tool_logos.0.get(id(toolkit))?.pixels.as_ref()?;
     Some(
         rune::el()
-            .key(format!("toolkit-logo-{toolkit}"))
-            .size(24., 24.)
-            .pixels_fit(pixels, SurfaceFit::Fit)
+            .size(32., 32.)
+            .radius(8.0)
+            .fill(plate(logo, t))
+            .border(0.5, t.card_border)
+            .center()
+            .child(
+                rune::el()
+                    .key(format!("toolkit-logo-{toolkit}"))
+                    .size(24., 24.)
+                    .pixels_fit(&logo.pixels, SurfaceFit::Fit)
+                    .a11y_hidden(),
+            )
             .a11y_hidden(),
     )
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_mark(s: &mut State, toolkit: &str) {
+    s.tool_logos.0.insert(id(toolkit).into(), Entry {
+        url: format!("https://logos.composio.dev/api/{toolkit}"),
+        started: Instant::now(),
+        pixels: decode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M4 4h16v16H4z" fill="#1c1c1c"/></svg>"##.to_vec(), "image/svg+xml"),
+    });
 }
 
 #[cfg(test)]
@@ -353,9 +439,50 @@ mod tests {
                 let pixels = download(url)
                     .await
                     .unwrap_or_else(|| panic!("CDN logo failed: {slug}"));
-                assert_ne!(pixels.size(), (0, 0), "{slug}");
+                assert_ne!(pixels.pixels.size(), (0, 0), "{slug}");
             }
         });
+    }
+
+    #[test]
+    fn monochrome_marks_remain_legible_on_all_three_theme_palettes() {
+        let black = decode(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="20" height="20" fill="#161616"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ).unwrap();
+        let white = decode(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="20" height="20" fill="#f9f9f9"/></svg>"##.to_vec(),
+            "image/svg+xml",
+        ).unwrap();
+        assert!(black.luminance < 0.02);
+        assert!(white.luminance > 0.9);
+        let colored = decode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#4285f4"/></svg>"##.to_vec(), "image/svg+xml").unwrap();
+        let mixed = decode(br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="#fff"/><rect width="12" height="24" fill="#000"/></svg>"##.to_vec(), "image/svg+xml").unwrap();
+        assert!(!colored.single_tone);
+        assert!(!mixed.single_tone);
+        for theme in ["studio", "paper", "stone"] {
+            for mode in ["light", "dark"] {
+                let t = crate::theme::Theme::new(
+                    &serde_json::json!({"theme":theme,"mode":mode}),
+                    false,
+                );
+                assert_eq!(plate(&colored, t), t.card);
+                assert_eq!(plate(&mixed, t), t.card);
+                for logo in [&black, &white] {
+                    let bg = plate(logo, t).luminance();
+                    let contrast =
+                        (bg.max(logo.luminance) + 0.05) / (bg.min(logo.luminance) + 0.05);
+                    assert!(contrast >= 3.0, "{theme} {mode}: {contrast}");
+                }
+            }
+        }
+        assert!(
+            decode(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"/>"##.to_vec(),
+                "image/svg+xml"
+            )
+            .is_none()
+        );
     }
 
     #[test]
