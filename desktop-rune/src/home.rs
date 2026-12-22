@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use rune::tok::TextStyle;
-use rune::{El, Span, Tx, col, row};
+use rune::{El, Key, Span, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
@@ -338,6 +338,29 @@ fn review_receipt(receipt: &Receipt, snapshot: &Snapshot, t: Theme) -> El {
             .label(&status),
         t,
     )
+}
+
+fn disarm_review(s: &mut State, tx: &mut Tx) {
+    if crate::motion_hold::disarm(s) {
+        tx.cancel_pointer();
+    }
+}
+
+fn back_to_queue(s: &mut State, tx: &mut Tx) {
+    disarm_review(s, tx);
+    s.home_receipt = None;
+    let focus = s
+        .home_selected
+        .take()
+        .filter(|id| {
+            collect_queue(s, s.doc("home"))
+                .iter()
+                .any(|item| item.id == *id && !s.snoozed.contains(id) && !s.dismissed.contains(id))
+        })
+        .map_or_else(|| "home-queue-title".to_owned(), |id| format!("queue-{id}"));
+    tx.focus(focus, true);
+    s.save_ui_state();
+    tx.animated();
 }
 
 fn review_heading(kind: QueueKind) -> &'static str {
@@ -717,6 +740,9 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         tx.animated();
                         return;
                     }
+                    if st.home_selected.as_deref() != Some(item_id.as_str()) {
+                        disarm_review(st, tx);
+                    }
                     st.home_receipt = None;
                     st.home_selected = Some(item_id.clone());
                     st.save_ui_state();
@@ -808,7 +834,12 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         }
         left_col = left_col.child(later);
     }
-    if let Some(last) = s.last_dismissed.clone() {
+    if let Some(last) = s
+        .last_dismissed
+        .as_ref()
+        .filter(|id| s.dismissed.contains(*id) && queue.iter().any(|item| &item.id == *id))
+    {
+        let last = last.clone();
         left_col = left_col.child(
             row().key("home-undo").px(6.0).child(
                 action("Undo mark done", t)
@@ -818,6 +849,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     .radius(t.radius.sm)
                     .fill(t.well)
                     .child(label("Undo last completed", META, t.secondary))
+                    .press_on_return()
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
@@ -826,6 +858,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                                 item_id: last.clone(),
                             },
                         );
+                        tx.focus(format!("queue-{last}"), true);
                     }),
             ),
         );
@@ -854,20 +887,21 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .child(
                 catalog_ghost_icon("review-back", "Back to queue", "chevron-left", t)
                     .press_on_return()
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.home_receipt = None;
-                        if let Some(selected) = s.home_selected.take() {
-                            tx.focus(format!("queue-{selected}"), true);
-                        }
-                        s.save_ui_state();
-                        tx.animated();
-                    }),
+                    .on_press(back_to_queue),
             );
         // The draft already presents its mail icon, recipients and subject.
         if advancing || !selection.is_some_and(|item| item.kind == QueueKind::Mail) {
             detail_header = detail_header.child(label(heading, HOME_META, t.ink));
         }
-        stack = stack.child(detail_header);
+        stack = stack
+            .child(detail_header)
+            .on_key_preview(|s: &mut State, event, tx| {
+                if event.key != Key::Escape || s.snooze_target.is_some() {
+                    return false;
+                }
+                back_to_queue(s, tx);
+                true
+            });
     }
     if split {
         stack = stack.child(
@@ -900,6 +934,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         .child(
                             button("Open result", t, false)
                                 .disabled(s.busy || s.sending)
+                                .press_on_return()
                                 .on_press(move |s: &mut State| {
                                     s.show_home_result(session.clone(), selected.clone())
                                 }),
@@ -914,6 +949,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         .gap(4.0)
                         .child(
                             catalog_ghost_icon(format!("snooze-{key}"), "Snooze", "clock-3", t)
+                                .press_on_return()
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     dispatch(
                                         s,
@@ -926,6 +962,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         )
                         .child(
                             catalog_ghost_icon(format!("done-{restore}"), "Mark done", "check", t)
+                                .press_on_return()
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     dispatch(
                                         s,
@@ -942,11 +979,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             QueueKind::Routine => unreachable!("routine opens its own detail"),
             _ => cards::approval(s, item.data, t),
         };
+        let review = col().key(format!("focus-{}", item.id)).w_full();
+        let review = if compact {
+            review.items_center()
+        } else {
+            review
+        };
         stack = stack.child(crate::review_motion::home_review(
-            col()
-                .key(format!("focus-{}", item.id))
-                .w_full()
-                .child(panel.key(item.card_key.clone())),
+            review.child(panel.key(item.card_key.clone())),
             t,
         ));
     }
@@ -976,7 +1016,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             panel
         })
         .w_full()
-        .max_w(560.0)
+        .max_w(if detail { DETAIL_WIDTH } else { 560.0 })
     } else {
         col()
             .w_full()
@@ -1008,12 +1048,12 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     ),
             )
     };
-    let frame = workspace_frame().grow(1.0).min_h(0.0).pt(WORKSPACE_TOP);
-    if !compact {
-        frame.items_center().child(content)
-    } else {
-        frame.child(content)
-    }
+    workspace_frame()
+        .grow(1.0)
+        .min_h(0.0)
+        .pt(WORKSPACE_TOP)
+        .items_center()
+        .child(content)
 }
 
 fn calendar_card(event: &Value, t: Theme) -> El {
@@ -1103,6 +1143,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                     .key("event-prep")
                     .h(28.0)
                     .px(9.0)
+                    .press_on_return()
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
@@ -1114,8 +1155,9 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                     }),
             )
             .child(
-                catalog_ghost_icon("event-comment", "Comment", "message-square", t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
+                catalog_ghost_icon("event-comment", "Comment", "message-square", t)
+                    .press_on_return()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
                             tx,
@@ -1123,12 +1165,12 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                                 prompt: comment_prompt.clone(),
                             },
                         );
-                    },
-                ),
+                    }),
             )
             .child(
-                catalog_ghost_icon("event-snooze", "Snooze", "clock-3", t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
+                catalog_ghost_icon("event-snooze", "Snooze", "clock-3", t)
+                    .press_on_return()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
                             tx,
@@ -1136,12 +1178,12 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                                 item_id: snooze.clone(),
                             },
                         );
-                    },
-                ),
+                    }),
             )
             .child(
-                catalog_ghost_icon("event-done", "Mark done", "check", t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
+                catalog_ghost_icon("event-done", "Mark done", "check", t)
+                    .press_on_return()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
                             st,
                             tx,
@@ -1149,8 +1191,7 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                                 item_id: dismiss.clone(),
                             },
                         );
-                    },
-                ),
+                    }),
             ),
     )
 }
@@ -1921,5 +1962,186 @@ fn an_expiration_is_explained_without_preserving_any_review_actions() {
         }
         assert!(rt.find("approval-launch-decisions").is_some());
         assert!(rt.find("home-resolution-receipt").is_none());
+    }
+}
+
+#[test]
+fn changing_home_review_or_returning_to_queue_discards_high_risk_confirmation() {
+    for size in [(720.0, 510.0), (1120.0, 780.0)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s.snapshot.pending_approvals[0]["review"] =
+                    json!({"risk":"high", "concern":"exfiltration"});
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let email = "queue-approval:email-jordan";
+        let other = "queue-approval:launch-decisions";
+        rt.click(email);
+        rt.click("email-send-email-jordan");
+        assert!(rt.find("email-send-email-jordan-confirm").is_some());
+        if size.0 < 840.0 {
+            rt.key(rune::KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            assert!(rt.find(email).is_some());
+            assert_eq!(rt.presented_focus_key(), Some(email));
+        } else {
+            rt.click(other);
+            rt.frame(0.0);
+            assert!(rt.find("approval-launch-decisions").is_some());
+        }
+        assert!(!rt.state.flags.iter().any(|key| key.starts_with("confirm:")));
+        rt.click(email);
+        assert!(rt.find("email-send-email-jordan").is_some());
+        assert!(rt.find("email-send-email-jordan-confirm").is_none());
+        assert_eq!(rt.state.snapshot.pending_approvals.len(), 2);
+        assert!(!rt.state.busy);
+    }
+}
+
+#[test]
+fn home_calendar_comment_keyboard_opens_the_primary_chat_and_retains_draft() {
+    for size in [(720.0, 510.0), (1120.0, 780.0)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s.draft = rune::TextEdit::new("Existing draft");
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let id = event_key(&rt.state.doc("home")["next_event"]);
+        rt.click(&format!("queue-{id}"));
+        rt.update(|_, tx| tx.focus("event-comment", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.page == Page::Chat);
+        assert_eq!(rt.state.session, rt.state.primary_session);
+        assert!(
+            rt.state
+                .draft
+                .text
+                .starts_with("Existing draft\nAbout Northwind")
+        );
+        assert!(!rt.state.sending);
+    }
+}
+
+#[test]
+fn compact_review_and_queue_share_workspace_centerline() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([base_x, _, base_w, _], _) = rt.presented("workspace").unwrap();
+    let center = base_x + base_w / 2.0;
+    let ([queue_x, _, queue_w, _], _) = rt.presented("home-queue").unwrap();
+    assert!((queue_x + queue_w / 2.0 - center).abs() < 1.0);
+    rt.click("queue-approval:email-jordan");
+    let ([review_x, _, review_w, _], _) = rt.presented("approval-email-jordan").unwrap();
+    assert!((review_x + review_w / 2.0 - center).abs() < 1.0);
+}
+
+#[test]
+fn undo_is_visible_only_while_the_marked_done_item_is_still_restorable() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s
+        })
+        .headless_runtime((1120.0, 780.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let id = event_key(&rt.state.doc("home")["next_event"]);
+    rt.click(&format!("queue-{id}"));
+    rt.click("event-done");
+    assert!(rt.find("home-undo-dismiss").is_some());
+    rt.update(|_, tx| tx.focus("home-undo-dismiss", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some(format!("queue-{id}").as_str())
+    );
+    assert!(rt.find("home-undo-dismiss").is_none());
+    rt.click(&format!("queue-{id}"));
+    rt.click("event-done");
+    assert!(rt.find("home-undo-dismiss").is_some());
+    rt.update(|s, _| {
+        s.docs.get_mut("home").unwrap()["next_event"]["start_iso"] =
+            json!("2027-01-10T14:00:00-06:00");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("home-undo-dismiss").is_none());
+}
+
+/// Exercise the native queue and compact detail under every approved palette,
+/// including multilingual and long labels. Optionally capture real CPU-rendered
+/// proof for local design QA without adding any production demo chrome.
+#[test]
+fn home_presentation_matrix_preserves_lane_and_keyboard_controls() {
+    for theme in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for size in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        s.docs.get_mut("settings").unwrap()["appearance"] =
+                            json!({"theme":theme,"mode":mode});
+                        s.docs.get_mut("home").unwrap()["greeting"] =
+                            json!("Good afternoon, Aleksandra Wiśniewska-Kowalczyk");
+                        s.snapshot.pending_approvals[0]["queue_label"] =
+                            json!("Quarterly release notes · 東京研究チーム · Northwind readiness, deadlines and ownership");
+                        s
+                    })
+                    .headless_runtime(size, rune::Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.0);
+                let ([wx, _, ww, _], _) = rt.presented("workspace").unwrap();
+                let ([qx, _, qw, _], _) = rt.presented("home-queue").unwrap();
+                assert!(qx >= wx && qx + qw <= wx + ww);
+                if size.0 < 840.0 {
+                    assert!((qx + qw / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+                }
+                rt.click("queue-approval:launch-decisions");
+                assert!(rt.find("approval-launch-decisions").is_some());
+                let ([rx, _, rw, _], _) = rt.presented("approval-launch-decisions").unwrap();
+                assert!(rx >= wx && rx + rw <= wx + ww);
+                if size.0 < 840.0 {
+                    assert!((rx + rw / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+                }
+                if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+                    let path = std::path::PathBuf::from(dir)
+                        .join(format!("home-review-{theme}-{mode}-{}.png", size.0));
+                    let physical = (size.0 as u32, size.1 as u32);
+                    let pixels = crate::cpu_frame(&mut rt, physical).unwrap();
+                    rune::render::write_png(&path, physical.0, physical.1, &pixels).unwrap();
+                }
+            }
+        }
     }
 }

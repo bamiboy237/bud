@@ -26,10 +26,17 @@ const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ADVANCED: &str = "routine-advanced";
 const ROUTINE_COLUMN_WIDTH: f32 = 488.0;
 
+fn system_zone() -> String {
+    // Use the local machine's IANA zone (not an offset that would go stale with DST).
+    iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".to_owned())
+}
+
 pub fn start_form(s: &mut State) {
     s.form_open = true;
+    s.fields
+        .entry(FIELDS[3].to_owned())
+        .or_insert_with(|| rune::TextEdit::new(system_zone()));
     for (key, value) in [
-        (FIELDS[3], "UTC"),
         (FIELDS[4], "research"),
         (FIELDS[5], "Weekdays"),
         (FIELDS[6], "09:00"),
@@ -164,7 +171,12 @@ fn summary(routine: &Value) -> String {
     }
     let next = chrono::DateTime::parse_from_rfc3339(string(routine, "next_run_at"))
         .ok()
-        .map(|when| format!("Next {}", when.format("%b %-d")))
+        .map(|when| {
+            format!(
+                "Next {}",
+                when.with_timezone(&chrono::Local).format("%b %-d")
+            )
+        })
         .unwrap_or_else(|| "No next run scheduled".into());
     let latest = &routine["latest_occurrence"];
     if latest["execution_status"] == "failed" || latest["delivery_status"] == "failed" {
@@ -173,13 +185,21 @@ fn summary(routine: &Value) -> String {
     next
 }
 
-fn heading(routine: &Value, detail: bool, t: Theme) -> El {
+fn schedule_label(routine: &Value, detail: bool, local_zone: &str) -> String {
     let schedule = cadence(string(routine, "cron"));
+    let zone = string(routine, "timezone").trim();
+    if !zone.is_empty() && (detail || zone != local_zone) {
+        format!("{schedule} · {zone}")
+    } else {
+        schedule
+    }
+}
+
+fn heading(routine: &Value, detail: bool, local_zone: &str, t: Theme) -> El {
+    let schedule = schedule_label(routine, detail, local_zone);
     let review = needs_review(routine);
     let status = summary(routine);
-    let caption = if detail {
-        format!("{schedule} · {}", string(routine, "timezone"))
-    } else if review || status == "Paused" {
+    let caption = if detail || review || status == "Paused" {
         schedule
     } else {
         format!("{schedule} · {status}")
@@ -332,21 +352,38 @@ pub fn view(s: &State, t: Theme) -> El {
         tx.focus(FIELDS[0], true);
         tx.animated();
     };
-    let index_heading = row()
+    let mut index_heading = row()
         .key("routine-index-heading")
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(label("Routines", crate::theme::TITLE, t.ink))
-        .child(
+        .child(label("Routines", crate::theme::TITLE, t.ink));
+    if !empty {
+        index_heading = index_heading.child(
             catalog_ghost_icon("New routine", "New routine", "plus", t)
                 .press_on_return()
                 .disabled(s.busy)
                 .on_press(create),
         );
+    }
     body = body.child(index_heading);
     if empty {
-        body = body.child(label("No routines yet.", BODY, t.secondary).key("routines-empty"));
+        body = body.child(
+            col()
+                .w_full()
+                .items_center()
+                .pt(40.0)
+                .gap(12.0)
+                .child(label("No routines yet.", BODY, t.secondary).key("routines-empty"))
+                .child(
+                    button("Create routine", t, true)
+                        .key("New routine")
+                        .press_on_return()
+                        .disabled(s.busy)
+                        .opacity(if s.busy { 0.55 } else { 1.0 })
+                        .on_press(create),
+                ),
+        );
     } else if records.is_empty() {
         let mut status = row().w_full().items_center().gap(8.0).child(
             label(
@@ -372,6 +409,7 @@ pub fn view(s: &State, t: Theme) -> El {
         }
         body = body.child(status.key("routines-load-state"));
     }
+    let local_zone = system_zone();
     body = body.child(col().key("routine-index-list").w_full().gap(4.0).children(
         records.iter().map(|routine| {
             let id = string(routine, "routine_id");
@@ -380,7 +418,7 @@ pub fn view(s: &State, t: Theme) -> El {
             let mut info = show_detail(id, title, review, t)
                 .grow(1.0)
                 .min_w(0.0)
-                .child(heading(routine, false, t));
+                .child(heading(routine, false, &local_zone, t));
             let mut item = row()
                 .w_full()
                 .key(id)
@@ -460,10 +498,10 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     let review = needs_review(routine);
     let mut header = row()
         .w_full()
-        .items_center()
+        .items_start()
         .gap(12.0)
         .child(back_button)
-        .child(heading(routine, true, t));
+        .child(heading(routine, true, "", t));
     if !review {
         header = header.child(schedule_controls(s, routine, t).shrink_by(0.0));
     }
@@ -480,9 +518,10 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     if review {
         body = body.child(
             card(t)
-                .max_w(400.0)
-                .padding(10.0)
-                .gap(8.0)
+                .key("routine-review-card")
+                .w_full()
+                .padding(16.0)
+                .gap(12.0)
                 .children(
                     runs(routine)
                         .filter(|run| unresolved(run))
@@ -505,8 +544,15 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     ))
 }
 
+fn routine_by_id<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
+    items(&s.doc("routines")["routines"])
+        .iter()
+        .find(|item| string(item, "routine_id") == id)
+}
+
 fn recovery(s: &State, routine: &Value, t: Theme) -> El {
     let id = string(routine, "routine_id").to_owned();
+    let reviewed = routine.clone();
     // Resume resolves every uncertain occurrence, including any outside the recent page.
     let pending = runs(routine).any(unresolved)
         || items(&routine["recent_occurrences"]).len() >= 10
@@ -517,7 +563,9 @@ fn recovery(s: &State, routine: &Value, t: Theme) -> El {
         "Resume schedule"
     };
     let disabled = s.busy || routine["active_occurrence"].is_object();
-    if s.doc(DETAIL)["confirm_resume"] != true {
+    // The confirmation must describe the exact run/delivery state the owner reviewed.
+    // A new occurrence or externally confirmed delivery requires a fresh decision.
+    if s.doc(DETAIL)["confirm_resume"] != reviewed {
         return row().w_full().justify_end().child(
             inline(
                 if pending {
@@ -528,10 +576,14 @@ fn recovery(s: &State, routine: &Value, t: Theme) -> El {
                 t,
             )
             .key("recover-routine")
+            .press_on_return()
             .disabled(disabled)
-            .on_press(|s: &mut State, tx: &mut Tx| {
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if s.doc(DETAIL)["id"] != id || routine_by_id(s, &id) != Some(&reviewed) {
+                    return;
+                }
                 if let Some(detail) = s.docs.get_mut(DETAIL) {
-                    detail["confirm_resume"] = json!(true);
+                    detail["confirm_resume"] = reviewed.clone();
                 }
                 tx.focus("keep-paused", true);
             }),
@@ -548,10 +600,11 @@ fn recovery(s: &State, routine: &Value, t: Theme) -> El {
     let controls = row().w_full().gap(8.0).justify_end().child(
         inline("Keep paused", t)
             .key("keep-paused")
+            .press_on_return()
             .disabled(s.busy)
             .on_press(|s: &mut State, tx: &mut Tx| {
                 if let Some(detail) = s.docs.get_mut(DETAIL) {
-                    detail["confirm_resume"] = json!(false);
+                    detail["confirm_resume"] = Value::Null;
                 }
                 tx.focus("recover-routine", true);
             }),
@@ -560,10 +613,14 @@ fn recovery(s: &State, routine: &Value, t: Theme) -> El {
         controls.child(
             button(action, t, !pending)
                 .key("confirm-resume")
+                .press_on_return()
                 .disabled(disabled)
                 .on_press(move |s: &mut State| {
                     let id = id.clone();
-                    if s.doc(DETAIL)["id"] != id || s.doc(DETAIL)["confirm_resume"] != true {
+                    if s.doc(DETAIL)["id"] != id
+                        || s.doc(DETAIL)["confirm_resume"] != reviewed
+                        || routine_by_id(s, &id) != Some(&reviewed)
+                    {
                         return;
                     }
                     s.mutate(
@@ -651,6 +708,7 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
         };
         actions = actions.child(
             inline(title, t)
+                .press_on_return()
                 .disabled(s.busy || s.sending)
                 .on_press(move |s: &mut State| s.open_activity(session.clone())),
         );
@@ -668,6 +726,7 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
                 t,
             )
             .key("View report")
+            .press_on_return()
             .expanded(selected)
             .disabled(s.busy)
             .on_press(move |s: &mut State| {
@@ -710,6 +769,7 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
         let path = format!("routines/{routine_id}/occurrences/{id}/confirm-delivery");
         actions = actions.child(space()).child(
             button("Confirm delivery", t, true)
+                .press_on_return()
                 .help("Confirm receipt without resending or resuming")
                 .disabled(s.busy)
                 .on_press(move |s: &mut State| {
@@ -733,6 +793,14 @@ fn cancel_form(s: &mut State, tx: &mut Tx) {
     s.error = None;
     tx.focus("New routine", true);
     tx.animated();
+}
+
+fn zone_summary(s: &State, t: Theme) -> El {
+    label(s.field(FIELDS[3]), META, t.secondary)
+        .key("time-zone-summary")
+        .min_w(0.0)
+        .truncate_fade()
+        .help(s.field(FIELDS[3]).to_owned())
 }
 
 fn form(s: &State, t: Theme) -> El {
@@ -775,9 +843,26 @@ fn form(s: &State, t: Theme) -> El {
     );
     if s.field(FIELDS[5]) == "Custom" {
         options = options.child(
-            field_row(FIELDS[2], "Cron expression", "0 9 * * 1")
+            col()
                 .key("cron-row")
-                .help("Minute · hour · day · month · weekday"),
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .child(label("Cron expression", LABEL, t.ink))
+                        .child(space())
+                        .children((!advanced).then(|| zone_summary(s, t))),
+                )
+                .child(
+                    input(s, FIELDS[2], "0 9 * * 1", t)
+                        .label("Cron expression")
+                        .help("Minute · hour · day · month · weekday")
+                        .single_line()
+                        .w_full(),
+                ),
         );
         if cron.is_none() && !s.field(FIELDS[2]).is_empty() {
             options = options
@@ -803,12 +888,7 @@ fn form(s: &State, t: Theme) -> El {
             .child(label("Time", LABEL, t.ink).key("time-label"))
             .child(space().key("time-spacer"));
         if !advanced {
-            time_row = time_row.child(
-                label(s.field(FIELDS[3]), META, t.secondary)
-                    .key("time-zone-summary")
-                    .min_w(0.0)
-                    .truncate_fade(),
-            );
+            time_row = time_row.child(zone_summary(s, t));
         }
         options = options.child(
             time_row.child(
@@ -987,7 +1067,7 @@ fn repeat_controls_preserve_custom_input() {
     rt.click("Custom");
     assert_eq!(schedule(&rt.state).as_deref(), Some("25 17 * * 3"));
     rt.click("routine-advanced");
-    assert_eq!(rt.state.field(FIELDS[3]), "UTC");
+    assert_eq!(rt.state.field(FIELDS[3]), system_zone());
     assert_eq!(rt.state.field(FIELDS[4]), "research");
     rt.wheel(480.0, 440.0, -800.0);
     rt.settle_all();
@@ -1164,4 +1244,208 @@ fn loaded_empty_routines_has_create_but_no_retry_or_mutating_row_control() {
     assert!(rt.find("Retry").is_none());
     assert!(rt.find("Run now").is_none());
     assert!(!rt.state.busy);
+}
+
+#[test]
+fn routine_zone_default_is_local_and_explicit_zone_survives_schedule_changes() {
+    let mut state = State::default();
+    preview(&mut state);
+    start_form(&mut state);
+    assert_eq!(state.field(FIELDS[3]), system_zone());
+    assert!(!state.field(FIELDS[3]).is_empty());
+    state
+        .fields
+        .insert(FIELDS[3].to_owned(), rune::TextEdit::new("Europe/Dublin"));
+    start_form(&mut state);
+    assert_eq!(state.field(FIELDS[3]), "Europe/Dublin");
+
+    let mut rt = crate::app()
+        .init(move || state)
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert!(rt.find("time-zone-summary").is_some());
+    rt.click("Custom");
+    assert!(rt.find("time-zone-summary").is_some());
+    rt.click("routine-advanced");
+    assert!(rt.find("time-zone-summary").is_none());
+    assert_eq!(rt.state.field(FIELDS[3]), "Europe/Dublin");
+    rt.click("routine-advanced");
+    assert!(rt.find("time-zone-summary").is_some());
+}
+
+#[test]
+fn recurring_wall_clock_schedule_displays_the_foreign_zone_only_when_needed() {
+    let routine = json!({"cron":"30 17 * * 1-5","timezone":"America/Chicago"});
+    assert_eq!(
+        schedule_label(&routine, false, "America/Chicago"),
+        "Weekdays at 5:30 PM"
+    );
+    assert_eq!(
+        schedule_label(&routine, false, "Europe/Dublin"),
+        "Weekdays at 5:30 PM · America/Chicago"
+    );
+    assert_eq!(
+        schedule_label(&routine, true, ""),
+        "Weekdays at 5:30 PM · America/Chicago"
+    );
+    let no_zone = json!({"cron":"0 9 * * *"});
+    assert_eq!(
+        schedule_label(&no_zone, true, "America/Chicago"),
+        "Daily at 9:00 AM"
+    );
+}
+
+#[test]
+fn next_occurrence_day_matches_machine_local_display_for_both_dst_seasons() {
+    for raw in ["2026-01-04T00:15:00Z", "2026-07-04T00:15:00Z"] {
+        let routine = json!({"next_run_at":raw,"status":"active"});
+        let expected = chrono::DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        assert_eq!(
+            summary(&routine),
+            format!("Next {}", expected.format("%b %-d"))
+        );
+    }
+}
+
+#[test]
+fn empty_routines_has_one_visible_create_action_and_keyboard_focus() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.docs.insert("routines", json!({"routines":[]}));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([x, _, w, _], _) = rt.presented("New routine").unwrap();
+    let ([wx, _, ww, _], _) = rt.presented("workspace").unwrap();
+    assert!((x + w / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+    assert_eq!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Create routine"))
+            .count(),
+        1
+    );
+    rt.update(|_, tx| tx.focus("New routine", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.find("routines-create").is_some());
+    assert_eq!(rt.presented_focus_key(), Some(FIELDS[0]));
+    assert!(!rt.state.busy);
+}
+
+#[test]
+fn routine_review_card_shares_full_column_and_keyboard_cancel_is_local() {
+    for size in [(720.0, 510.0), (1120.0, 780.0)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                open(&mut s, "weekly");
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let ([x, _, w, _], _) = rt.presented("routine-review-card").unwrap();
+        let ([detail_x, _, detail_w, _], _) = rt.presented("routines-detail").unwrap();
+        assert!((x - detail_x).abs() < 1.0 && (w - detail_w).abs() < 1.0);
+        rt.update(|_, tx| tx.focus("recover-routine", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("confirm-resume").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("keep-paused"));
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("confirm-resume").is_none());
+        assert_eq!(rt.presented_focus_key(), Some("recover-routine"));
+        assert!(!rt.state.busy);
+    }
+}
+
+#[test]
+fn routine_recovery_confirmation_cannot_apply_to_a_different_occurrence() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            open(&mut s, "weekly");
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    rt.click("recover-routine");
+    assert!(rt.find("confirm-resume").is_some());
+    rt.update(|s, _| {
+        s.docs.get_mut("routines").unwrap()["routines"][1]["latest_occurrence"] =
+            json!({"occurrence_id":"new-run","execution_status":"needs_review"});
+    });
+    rt.frame(0.0);
+    assert!(rt.find("recover-routine").is_some());
+    assert!(rt.find("confirm-resume").is_none());
+    assert!(!rt.state.busy);
+    rt.click("recover-routine");
+    assert!(rt.find("confirm-resume").is_some());
+}
+
+#[test]
+fn routine_review_matrix_keeps_the_card_in_scope_in_every_palette() {
+    for theme in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for size in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        s.docs.get_mut("settings").unwrap()["appearance"] =
+                            json!({"theme":theme,"mode":mode});
+                        s.docs.get_mut("routines").unwrap()["routines"][1]["title"] =
+                            json!("Quarterly operational review · Aleksandra Wiśniewska-Kowalczyk");
+                        open(&mut s, "weekly");
+                        s
+                    })
+                    .headless_runtime(size, rune::Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.0);
+                let ([wx, _, ww, _], _) = rt.presented("workspace").unwrap();
+                let ([x, _, w, _], _) = rt.presented("routine-review-card").unwrap();
+                assert!((x + w / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+                assert!((w - ROUTINE_COLUMN_WIDTH).abs() < 1.0);
+                for key in [
+                    "routine-back",
+                    "run-brief/Confirm delivery",
+                    "recover-routine",
+                ] {
+                    let ([x, y, w, h], _) = rt.presented(key).unwrap();
+                    assert!(x >= wx && x + w <= wx + ww && y >= 0.0 && y + h <= size.1);
+                }
+                if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+                    let path = std::path::PathBuf::from(dir)
+                        .join(format!("routine-review-{theme}-{mode}-{}.png", size.0));
+                    let physical = (size.0 as u32, size.1 as u32);
+                    let pixels = crate::cpu_frame(&mut rt, physical).unwrap();
+                    rune::render::write_png(&path, physical.0, physical.1, &pixels).unwrap();
+                }
+            }
+        }
+    }
 }

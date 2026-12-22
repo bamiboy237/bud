@@ -239,7 +239,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             backdrop::surface(appearance["backdrop"].as_str().unwrap_or("plain"), t, false)
                 .map(|el| el.key("workspace-backdrop"))
         })
-        .child(page);
+        // A route change is an immediate content boundary. Never retain the
+        // outgoing page's private pixels; motion belongs to the selected rail
+        // icon and to transitions within the current page.
+        .child(
+            page.transition(rune::Transition::none())
+                .transition_motion(rune::Anim::INSTANT, rune::Anim::INSTANT),
+        );
     panel = review_motion::surface(panel, t);
     if !chat::has_primary_composer(s) {
         if let Some((_, accepted)) = &s.approval_in_flight {
@@ -1347,7 +1353,8 @@ mod tests {
                 assert!(greeting_x > base_x + theme::WORKSPACE_GUTTER);
                 assert!(rt.find("approval-launch-decisions").is_none());
             } else {
-                near(greeting_x - base_x, theme::WORKSPACE_GUTTER);
+                near(queue_x + queue_w / 2.0, base_x + base_w / 2.0);
+                assert!(greeting_x >= base_x + theme::WORKSPACE_GUTTER);
                 assert!(rt.find("home-right").is_none());
             }
             rt.click("Settings");
