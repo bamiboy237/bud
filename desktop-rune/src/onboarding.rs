@@ -987,7 +987,7 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
                 // Refresh the current query/list immediately instead of requiring
                 // the user to rediscover the manual refresh action.
                 if key == "COMPOSIO_API_KEY" {
-                    crate::tool_connections::load_catalog(s);
+                    crate::tool_connections::refresh_catalog_after_key_change(s);
                 }
             }
         },
