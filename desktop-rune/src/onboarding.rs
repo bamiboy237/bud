@@ -578,7 +578,12 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
             } else if status == "error" {
                 ("Reconnect ChatGPT", ICON_REFRESH, "rotate-ccw", "start")
             } else if can_disconnect {
-                ("Reconnect ChatGPT", ICON_SIGN_IN, "log-in", "start")
+                (
+                    "Reconnect or switch ChatGPT account",
+                    ICON_REFRESH,
+                    "refresh-cw",
+                    "start",
+                )
             } else {
                 ("Sign in to ChatGPT", ICON_SIGN_IN, "log-in", "start")
             };
@@ -1655,7 +1660,7 @@ mod tests {
             assert_eq!(grid_y - workspace_y, 0.0);
             assert_eq!(grid_w, 592.0);
             for (key, title) in [
-                ("account-connect", "Reconnect ChatGPT"),
+                ("account-connect", "Reconnect or switch ChatGPT account"),
                 ("account-sign-out", "Sign out of ChatGPT"),
                 ("select-MISTRAL_API_KEY", "Add Mistral key"),
                 ("select-OPENAI_API_KEY", "Replace OpenAI key"),
