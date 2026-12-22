@@ -198,6 +198,18 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
             y + h
         };
         let initial = bottom(&rt);
+        let [x, y, w, h] = rt.presented("transcript").unwrap().0;
+        let [px, py, pw, ph] = rt.presented("chat-empty-prompt").unwrap().0;
+        assert!((px + pw / 2.0 - x - w / 2.0).abs() < 1.0);
+        assert!((py + ph / 2.0 - y - h / 2.0).abs() < 1.0);
+        if let Some(folder) = std::env::var_os("BUD_CHAT_EMPTY_QA_DIR") {
+            let path =
+                std::path::PathBuf::from(folder).join(format!("chat-empty-{}.png", width as u32));
+            let size = (width as u32, height as u32);
+            let rgba = crate::cpu_frame(&mut rt, size).unwrap();
+            rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+        }
+
         assert!(initial > height - 40.0, "composer bottom: {initial}");
         rt.click("draft");
         rt.key(rune::KeyEvent {
@@ -213,6 +225,7 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
         rt.settle_all();
         rt.frame(0.65);
         assert!((bottom(&rt) - initial).abs() < 0.5);
+        assert!(rt.find("chat-empty").is_none());
         rt.update(|s, _| {
             s.snapshot.run_active = false;
             s.snapshot.transcript =
@@ -222,6 +235,83 @@ fn first_chat_composer_stays_bottom_docked_through_first_turn() {
         rt.frame(1.3);
         assert!((bottom(&rt) - initial).abs() < 0.5);
         assert_eq!(rt.presented_focus_key(), Some("draft"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn known_empty_chat_prompt_is_absent_during_hydration_and_error() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for (w, h) in [(720., 510.), (1120., 780.)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview_empty(&mut s);
+                        s.docs.insert(
+                            "settings",
+                            json!({"appearance":{"theme":preset,"mode":mode}}),
+                        );
+                        s
+                    })
+                    .headless_runtime((w, h), rune::Env::default());
+                rt.set_system_reduced_motion(mode == "dark");
+                rt.frame(0.0);
+                let dock = rt.presented("composer-dock").unwrap().0;
+                assert!(rt.find("chat-empty-prompt").is_some());
+                assert!(
+                    rt.accessibility_tree()
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.label() == Some("What’s on your mind?"))
+                );
+                let capture = |rt: &mut rune::Runtime<State>, state: &str| {
+                    if let Some(base) = std::env::var_os("BUD_CHAT_EMPTY_QA_DIR") {
+                        let path = std::path::PathBuf::from(base)
+                            .join(format!("{preset}-{mode}-{}-{state}.png", w as u32));
+                        let size = (w as u32, h as u32);
+                        let rgba = crate::cpu_frame(rt, size).unwrap();
+                        rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+                    }
+                };
+                capture(&mut rt, "first");
+                rt.update(|s, _| {
+                    s.starting = true;
+                    s.busy = true;
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                capture(&mut rt, "loading-existing");
+                rt.update(|s,_| {
+                    s.starting=false;s.busy=false;
+                    s.snapshot.transcript=serde_json::from_value(json!([
+                        {"role":"user","seq":1,"text":"What changed in the review?"},
+                        {"role":"assistant","seq":2,"text":"The report is ready. All three milestones are confirmed."}
+                    ])).unwrap();
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                capture(&mut rt, "hydrated");
+                rt.update(|s, _| {
+                    s.snapshot.transcript.clear();
+                    s.stream_error = Some("Synthetic reconnect".into());
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+                assert!(rt.find("chat-reconnecting").is_some());
+                rt.update(|s, _| {
+                    s.stream_error = None;
+                    s.snapshot.recent_runs.push(crate::state::RunOutcome {
+                        status: "failed".into(),
+                        kind: Some("network".into()),
+                    });
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("chat-empty").is_none());
+            }
+        }
     }
 }
 
@@ -273,6 +363,7 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     }
     let compact = viewport_height < 620.0;
     let inline_capture = crate::computer_flow::chat_preview(s, t);
+    let has_inline_capture = inline_capture.is_some();
     let mut timeline = content(READING_WIDTH)
         .key("chat-reading-column")
         .pt(if compact {
@@ -508,6 +599,33 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
                 .child(label("Activity", LABEL, t.ink)),
         );
     }
+    // The primary session id is committed only alongside its loaded snapshot.
+    // Keep the invitation out of reconnect, session-switch and error states.
+    let first_conversation = has_primary_composer(s)
+        && !s.starting
+        && !s.busy
+        && !has_inline_capture
+        && s.snapshot.transcript.is_empty()
+        && s.activities.is_empty()
+        && s.stream.is_empty()
+        && !s.snapshot.run_active
+        && !s.sending
+        && s.snapshot.pending_approvals.is_empty()
+        && s.snapshot.pending_setup.is_empty()
+        && s.snapshot.surfaces.is_empty()
+        && s.snapshot.tasks.is_empty()
+        && s.snapshot.background_items.is_empty()
+        && s.snapshot.queued_messages.is_empty()
+        && s.snapshot.recent_runs.is_empty()
+        && !s.snapshot.queue_paused
+        && s.review_execution.is_empty()
+        && s.error.is_none()
+        && s.stream_error.is_none()
+        && s.send_error.is_none()
+        && !matches!(
+            s.snapshot.status.as_str(),
+            "failed" | "cancelled" | "interrupted"
+        );
     let tail_flag = format!("chat-tail-away:{}", s.session);
     let scroll_flag = tail_flag.clone();
     // The native viewport reports only threshold crossings, not every scroll
@@ -539,6 +657,20 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
                 })
                 .child(timeline),
         );
+    if first_conversation {
+        scroll_area = scroll_area.child(
+            col()
+                .key("chat-empty")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .center()
+                .child(
+                    label("What’s on your mind?", crate::theme::TITLE, t.ink)
+                        .key("chat-empty-prompt")
+                        .role("heading")
+                        .level(1),
+                ),
+        );
+    }
     if s.flags.contains(&tail_flag) {
         scroll_area = scroll_area.child(
             row()
@@ -2306,7 +2438,7 @@ fn markdown_preserves_nested_lists_and_actually_opens_safe_links() {
     );
     rt.click(&link(0));
     assert_eq!(rt.take_url_requests(), [URL]);
-    rt.update(|_, tx| tx.focus(&link(1), true));
+    rt.update(|_, tx| tx.focus(link(1), true));
     rt.frame(0.0);
     assert_eq!(rt.presented_focus_key(), Some(link(1).as_str()));
     rt.key(rune::KeyEvent {
