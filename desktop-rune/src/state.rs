@@ -585,8 +585,8 @@ impl State {
                 self.load_settings_if_idle("grants");
             }
             Tab::Integrations if self.doc("runtime")["mode"] != "simulate" => {
-                self.load("connections");
-                self.load("tool-sources");
+                crate::tool_connections::reload_resource(self, "connections");
+                crate::tool_connections::reload_resource(self, "tool-sources");
                 crate::tool_connections::load_catalog(self);
             }
             Tab::Computers => self.load_settings_if_idle("macs"),
@@ -981,6 +981,12 @@ impl State {
                             crate::onboarding::restore_key_error_focus(s, tx, scope.as_deref());
                         } else if let Some(action) = path.strip_prefix("onboarding/chatgpt/") {
                             crate::onboarding::restore_login_error_focus(s, tx, action);
+                        } else if path == "tool-sources" {
+                            crate::tool_connections::restore_source_error_focus(
+                                s,
+                                tx,
+                                scope.as_deref(),
+                            );
                         }
                         if let Some(key) = scope {
                             if key.starts_with("revoke-") {

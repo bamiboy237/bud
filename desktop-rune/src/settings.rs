@@ -1111,6 +1111,8 @@ pub(crate) fn tool_app_row(
     };
     let confirming = s.flags.contains(&format!("confirm-app-{toolkit}"));
     let disconnectable = status == "ACTIVE";
+    let inventory_uncertain =
+        s.settings_pending.contains("connections") || s.settings_errors.contains_key("connections");
     let control = if confirming && !pending && disconnectable {
         rune::el()
             .size(32.0, 32.0)
@@ -1134,9 +1136,16 @@ pub(crate) fn tool_app_row(
             },
             crate::theme::ICON_OPEN,
         )
-        .disabled(s.busy)
+        .disabled(s.busy || inventory_uncertain)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            s.flags.insert(format!("confirm-app-{id}"));
+            if s.busy
+                || s.settings_pending.contains("connections")
+                || s.settings_errors.contains_key("connections")
+                || s.doc("connections")["statuses"][&id] != "ACTIVE"
+            {
+                return;
+            }
+            crate::tool_connections::confirm_only(s, format!("confirm-app-{id}"));
             tx.focus(format!("cancel-disconnect-{id}"), true);
         })
     } else if disconnecting {
@@ -1175,9 +1184,13 @@ pub(crate) fn tool_app_row(
             clip,
             crate::theme::ICON_OPEN,
         )
-        .disabled(s.busy || pending)
+        .disabled(s.busy || pending || inventory_uncertain)
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.busy {
+            if s.busy
+                || s.settings_pending.contains("connections")
+                || s.settings_errors.contains_key("connections")
+                || s.doc("connections")["statuses"][&toolkit] == "ACTIVE"
+            {
                 return;
             }
             cue(s, tx, action_key.clone(), "refresh-cw");
@@ -1197,7 +1210,7 @@ pub(crate) fn tool_app_row(
                         s.settings_errors
                             .insert(row_scope, "Couldn’t open sign-in. Try again.".into());
                     }
-                    s.load("connections");
+                    crate::tool_connections::reload_resource(s, "connections");
                 },
             );
         })
@@ -1208,7 +1221,15 @@ pub(crate) fn tool_app_row(
         detail
     };
     let visible_error = error.filter(|_| !pending);
-    let status_text = visible_error.map_or(description, String::as_str);
+    let status_text = if s.settings_errors.contains_key("connections")
+        && !pending
+        && visible_error.is_none()
+        && status == "ACTIVE"
+    {
+        "Last known: connected"
+    } else {
+        visible_error.map_or(description, String::as_str)
+    };
     let status_label = label(
         status_text,
         DETAIL,
@@ -1324,10 +1345,17 @@ pub(crate) fn tool_app_row(
                     button("Disconnect", t, false)
                         .radius(6.0)
                         .press_on_return()
-                        .disabled(s.busy)
+                        .disabled(s.busy || inventory_uncertain)
                         .on_press(move |s: &mut State| {
+                            if s.busy
+                                || s.settings_pending.contains("connections")
+                                || s.settings_errors.contains_key("connections")
+                                || s.doc("connections")["statuses"][&id] != "ACTIVE"
+                                || !s.flags.remove(&format!("confirm-app-{id}"))
+                            {
+                                return;
+                            }
                             let scope = format!("disconnect-connection-{id}");
-                            s.flags.remove(&format!("confirm-app-{id}"));
                             s.settings_errors.remove(&format!("connection-{id}"));
                             let id = id.clone();
                             s.mutate_scoped(
@@ -1348,7 +1376,7 @@ pub(crate) fn tool_app_row(
                                             .into(),
                                     );
                                     }
-                                    s.load("connections");
+                                    crate::tool_connections::reload_resource(s, "connections");
                                 },
                             );
                         }),

@@ -3,7 +3,7 @@ use rune::{Color, El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
-    settings::{DETAIL, ROW, group, icon_control, navigation_row, section, tool_app_row},
+    settings::{DETAIL, ROW, icon_control, navigation_row, tool_app_row},
     state::{State, items, string},
     theme::{
         ICON_CLOSE, ICON_FORWARD, ICON_PLUS, ICON_REFRESH, LABEL, Theme, action, button, input,
@@ -12,6 +12,49 @@ use crate::{
 };
 
 const FIELDS: [&str; 3] = ["tool-source-name", "tool-source-url", "tool-source-token"];
+
+fn source_editor_open(s: &State) -> bool {
+    s.flags.contains("add-executor") || s.flags.contains("add-mcp")
+}
+
+fn integrations_open(s: &State) -> bool {
+    s.page == crate::state::Page::Settings && s.tab == crate::state::Tab::Integrations
+}
+
+fn source_can_save(s: &State) -> bool {
+    source_editor_open(s)
+        && !s.busy
+        && !s.settings_pending.contains("tool-sources")
+        && !FIELDS.iter().any(|field| s.field_is_composing(field))
+        && !s.field(FIELDS[0]).is_empty()
+        && !s.field(FIELDS[1]).is_empty()
+}
+
+// A read-only inventory load is not a mutation: reserve the loading state and
+// coalesce duplicate loads without disabling the rest of the settings page.
+pub(crate) fn reload_resource(s: &mut State, resource: &'static str) {
+    if s.api.is_none() || s.handle.is_none() || s.settings_pending.contains(resource) {
+        return;
+    }
+    s.settings_pending.insert(resource.into());
+    s.settings_errors.remove(resource);
+    s.load(resource);
+}
+
+pub(crate) fn confirm_only(s: &mut State, flag: String) {
+    s.flags
+        .retain(|f| !f.starts_with("confirm-source-") && !f.starts_with("confirm-app-"));
+    s.flags.insert(flag);
+}
+
+pub(crate) fn restore_source_error_focus(s: &State, tx: &mut Tx, scope: Option<&str>) {
+    if !integrations_open(s) || scope != Some("tool-source-form") || !source_editor_open(s) {
+        return;
+    }
+    if matches!(tx.focused(), None | Some("Settings")) || tx.focus_within("tool-source-form") {
+        tx.focus(FIELDS[1], true);
+    }
+}
 pub fn clear_editor(s: &mut State) {
     s.clear_fields(&FIELDS);
     for flag in ["add-executor", "add-mcp", "choose-tool-source"] {
@@ -37,8 +80,33 @@ fn open_editor(s: &mut State, tx: &mut Tx, executor: bool) {
     tx.focus(FIELDS[0], true);
 }
 
-fn save(s: &mut State) {
-    if s.busy || s.field(FIELDS[0]).is_empty() || s.field(FIELDS[1]).is_empty() {
+fn valid_endpoint(raw: &str) -> bool {
+    // Local guidance only: the backend remains the authoritative URL validator.
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && (url.scheme() == "https"
+            || matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !raw.chars().any(char::is_whitespace)
+        && url.port() != Some(0)
+}
+
+fn save(s: &mut State, tx: &mut Tx) {
+    if !source_can_save(s) {
+        return;
+    }
+    if !valid_endpoint(s.field(FIELDS[1])) {
+        s.settings_errors.insert(
+            "tool-source-form".into(),
+            "Use an HTTPS server URL, or HTTP on this computer’s loopback address.".into(),
+        );
+        tx.focus(FIELDS[1], true);
         return;
     }
     let body = json!({
@@ -55,9 +123,13 @@ fn save(s: &mut State) {
         |s, doc, tx| {
             s.docs.insert("tool-sources", doc);
             clear_editor(s);
-            if s.page == crate::state::Page::Settings && s.tab == crate::state::Tab::Integrations {
+            if integrations_open(s) {
                 s.flags.insert("tools-installed".into());
-                tx.focus("add-tool-source", true);
+                if matches!(tx.focused(), None | Some("Settings"))
+                    || tx.focus_within("tool-source-form")
+                {
+                    tx.focus("add-tool-source", true);
+                }
             }
         },
     );
@@ -76,8 +148,22 @@ fn form(s: &State, t: Theme) -> El {
         clear_editor(s);
         tx.focus("add-tool-source", true);
     };
-    // Secure input has its own text edit state, and is cleared when the form exits.
-    token = token.on_submit(|s, _| save(s));
+    // Keep the unavailable pointer gesture attached to its original intent even
+    // if the native input method commits on pointer blur before release.
+    token = token.on_submit(save);
+    let composing = FIELDS.iter().any(|field| s.field_is_composing(field));
+    let ready = source_can_save(s);
+    let submit = button("Connect", t, true)
+        .key(if composing {
+            "connect-source-composing"
+        } else {
+            "connect-source"
+        })
+        .radius(6.0)
+        .preserve_focus_on_press(true)
+        .press_on_return()
+        .disabled(!ready);
+    let submit = if ready { submit.on_press(save) } else { submit };
     col()
         .key("tool-source-form")
         .w_full()
@@ -135,20 +221,13 @@ fn form(s: &State, t: Theme) -> El {
                         .disabled(s.busy)
                         .on_press(clear),
                 )
-                .child(
-                    button("Connect", t, true)
-                        .radius(6.0)
-                        .press_on_return()
-                        .disabled(
-                            s.busy
-                                || s.field(FIELDS[0]).is_empty()
-                                || s.field(FIELDS[1]).is_empty(),
-                        )
-                        .on_press(save),
-                ),
+                .child(submit),
         )
         .on_key_preview(move |s: &mut State, event, tx| {
-            if event.key == rune::Key::Escape && !s.busy {
+            if event.key == rune::Key::Escape
+                && !s.busy
+                && !FIELDS.iter().any(|field| s.field_is_composing(field))
+            {
                 clear(s, tx);
                 true
             } else {
@@ -173,6 +252,7 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                 "MCP"
             };
             let count_label = format!("{count} {}", if count == 1 { "tool" } else { "tools" });
+            let endpoint = string(source, "url");
             let pending = s.settings_pending.contains(&format!("source-{id}"));
             let detail = if pending {
                 "Removing…".into()
@@ -225,12 +305,13 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(
-                                label(name, ROW, t.row_ink)
-                                    .w_full()
-                                    .truncate()
-                                    .help_when_truncated(name),
-                            )
+                            .child(label(name, ROW, t.row_ink).w_full().truncate().help(
+                                if endpoint.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{name}\n{endpoint}")
+                                },
+                            ))
                             .child(
                                 label(&detail, DETAIL, t.secondary)
                                     .w_full()
@@ -287,10 +368,13 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                                     "trash-2",
                                     ICON_CLOSE,
                                 )
-                                .disabled(s.busy)
+                                .disabled(s.busy || s.settings_pending.contains("tool-sources"))
                                 .on_press(
                                     move |s: &mut State, tx: &mut Tx| {
-                                        s.flags.insert(confirm.clone());
+                                        if s.busy || s.settings_pending.contains("tool-sources") {
+                                            return;
+                                        }
+                                        confirm_only(s, confirm.clone());
                                         tx.focus(
                                             format!("cancel-remove-{}", remove_for_focus),
                                             true,
@@ -337,17 +421,24 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                                 .key(format!("confirm-remove-{id}"))
                                 .radius(6.0)
                                 .press_on_return()
-                                .disabled(s.busy)
+                                .disabled(s.busy || s.settings_pending.contains("tool-sources"))
                                 .on_press(move |s: &mut State| {
-                                    s.flags.remove(&format!("confirm-source-{remove}"));
+                                    if s.busy
+                                        || s.settings_pending.contains("tool-sources")
+                                        || !s.flags.remove(&format!("confirm-source-{remove}"))
+                                    {
+                                        return;
+                                    }
+                                    let removed = remove.clone();
                                     s.mutate_scoped(
                                         Method::DELETE,
                                         format!("tool-sources/{remove}"),
                                         None,
                                         None,
                                         Some(format!("source-{remove}")),
-                                        |s, doc, _| {
+                                        move |s, doc, _| {
                                             s.docs.insert("tool-sources", doc);
+                                            s.flags.remove(&format!("source-details-{removed}"));
                                         },
                                     );
                                 }),
@@ -432,8 +523,16 @@ pub(crate) fn refresh_catalog_after_key_change(s: &mut State) {
     }
 }
 
+const CATALOG_QUEUED: &str = "catalog-search-queued";
+
 fn search(s: &mut State) {
+    if s.busy || s.field_is_composing("tool-catalog-search") {
+        return;
+    }
     if s.settings_pending.contains(CATALOG) {
+        // Typing and clear stay responsive while the read-only request runs;
+        // submission coalesces to the newest query instead of losing the intent.
+        s.flags.insert(CATALOG_QUEUED.into());
         return;
     }
     let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
@@ -442,20 +541,20 @@ fn search(s: &mut State) {
     let query = s.field("tool-catalog-search").to_owned();
     s.settings_errors.remove(CATALOG);
     s.settings_pending.insert(CATALOG.into());
-    // Discovery is read-only even though the query is sent via POST. Do not
-    // freeze unrelated settings controls while a provider's catalog is slow.
     tokio::spawn(async move {
         let result = api
             .send::<Value>(Method::POST, CATALOG, Some(json!({"query":query})))
             .await;
-        handle.update(move |s, _| finish_catalog(s, result));
+        handle.update(move |s, _| finish_catalog(s, &query, result));
     });
 }
 
-fn finish_catalog(s: &mut State, result: Result<Value, String>) {
+fn finish_catalog(s: &mut State, requested: &str, result: Result<Value, String>) {
     s.settings_pending.remove(CATALOG);
-    if s.flags.remove(CATALOG_KEY_CHANGED) {
-        if s.page == crate::state::Page::Settings && s.tab == crate::state::Tab::Integrations {
+    let key_changed = s.flags.remove(CATALOG_KEY_CHANGED);
+    let queued = s.flags.remove(CATALOG_QUEUED);
+    if key_changed || (queued && s.field("tool-catalog-search") != requested) {
+        if integrations_open(s) && !s.flags.contains("tools-installed") {
             search(s);
         }
         return;
@@ -469,6 +568,43 @@ fn finish_catalog(s: &mut State, result: Result<Value, String>) {
             s.settings_errors.insert(CATALOG.into(), error);
         }
     }
+}
+
+fn flat_section(title: &str, rows: impl IntoIterator<Item = El>, t: Theme) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(label(title, DETAIL, t.secondary).px(16.0))
+        .children(rows)
+}
+
+// One reserved list shell on first load, not a momentary empty list or fake
+// disabled connection rows. Static silhouettes respect Reduce Motion.
+fn loading_rows(title: &str, key: &str, t: Theme) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(4.0)
+        .child(label(title, DETAIL, t.secondary).px(16.0))
+        .children((0..2).map(|_| {
+            row()
+                .min_h(56.0)
+                .w_full()
+                .px(16.0)
+                .gap(10.0)
+                .items_center()
+                .child(rune::el().size(32.0, 32.0).radius(8.0).fill(t.well))
+                .child(
+                    col()
+                        .gap(6.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(rune::el().w(104.0).h(10.0).radius(3.0).fill(t.well))
+                        .child(rune::el().w(72.0).h(8.0).radius(3.0).fill(t.well)),
+                )
+                .child(rune::el().size(16.0, 16.0).radius(4.0).fill(t.well).mr(8.0))
+                .a11y_hidden()
+        }))
 }
 
 fn app_name(id: &str, provided: &str) -> String {
@@ -506,9 +642,9 @@ pub fn view(s: &State, t: Theme) -> El {
     let configured = key_configured != Some(false) && catalog_doc["configured"] != false;
     let search_pending = s.settings_pending.contains("connections/catalog");
     let choosing = s.flags.contains("choose-tool-source");
-    let editing = s.flags.contains("add-executor") || s.flags.contains("add-mcp");
+    let editing = source_editor_open(s);
     let search_visible = !installed && !choosing && !editing && configured;
-    let disabled_search = s.busy || search_pending;
+    let disabled_search = s.busy;
 
     let search_box = row()
         .key("tool-catalog-search-box")
@@ -548,6 +684,7 @@ pub fn view(s: &State, t: Theme) -> El {
                     .a11y_hidden()
             } else {
                 icon_control(s, t, "clear-tool-catalog", "Clear search", "x", ICON_CLOSE)
+                    .preserve_focus_on_press(true)
                     .disabled(disabled_search)
                     .on_press(|s: &mut State, tx: &mut Tx| {
                         s.clear_fields(&["tool-catalog-search"]);
@@ -565,8 +702,12 @@ pub fn view(s: &State, t: Theme) -> El {
                 "search",
                 ICON_FORWARD,
             )
-            .disabled(disabled_search)
+            .preserve_focus_on_press(true)
+            .disabled(disabled_search || s.field_is_composing("tool-catalog-search"))
             .on_press(|s: &mut State, tx: &mut Tx| {
+                if s.field_is_composing("tool-catalog-search") {
+                    return;
+                }
                 crate::settings::cue(s, tx, "search-tool-catalog", "search");
                 search(s);
             }),
@@ -658,15 +799,10 @@ pub fn view(s: &State, t: Theme) -> El {
                         .any(|key| s.settings_pending.contains(*key)),
             )
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.settings_errors.remove("connections");
-                s.settings_pending.insert("connections".into());
+                reload_resource(s, "connections");
+                reload_resource(s, "tool-sources");
                 crate::settings::cue(s, tx, "refresh-connections", "refresh-cw");
-                s.load("connections");
-                if installed {
-                    s.settings_errors.remove("tool-sources");
-                    s.settings_pending.insert("tool-sources".into());
-                    s.load("tool-sources");
-                } else {
+                if !installed {
                     search(s);
                 }
             }),
@@ -714,11 +850,12 @@ pub fn view(s: &State, t: Theme) -> El {
         .child(control);
     if s.flags.contains("choose-tool-source") {
         return pane.child(
-            section(
+            flat_section(
                 "Add source",
                 [
-                    navigation_row(s, "add-composio", "Composio", t).on_press(
-                        |s: &mut State, tx: &mut Tx| {
+                    navigation_row(s, "add-composio", "Composio", t)
+                        .radius(8.0)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             clear_editor(s);
                             crate::onboarding::reset_step(s);
                             s.setup_step =
@@ -728,11 +865,12 @@ pub fn view(s: &State, t: Theme) -> El {
                             s.flags.remove("tools-installed");
                             tx.focus("COMPOSIO_API_KEY", true);
                             tx.scroll_into_view("key-form-COMPOSIO_API_KEY");
-                        },
-                    ),
+                        }),
                     navigation_row(s, "add-executor", "Executor", t)
+                        .radius(8.0)
                         .on_press(|s: &mut State, tx: &mut Tx| open_editor(s, tx, true)),
                     navigation_row(s, "add-custom-mcp", "Custom MCP server", t)
+                        .radius(8.0)
                         .on_press(|s: &mut State, tx: &mut Tx| open_editor(s, tx, false)),
                 ],
                 t,
@@ -748,8 +886,8 @@ pub fn view(s: &State, t: Theme) -> El {
                 }
             }),
         );
-    } else if s.flags.contains("add-executor") || s.flags.contains("add-mcp") {
-        return pane.child(group([form(s, t)], t));
+    } else if source_editor_open(s) {
+        return pane.child(form(s, t));
     }
     for resource in ["connections", "connections/catalog"] {
         if (installed && resource == "connections/catalog") || s.settings_pending.contains(resource)
@@ -833,9 +971,24 @@ pub fn view(s: &State, t: Theme) -> El {
         }
     }
     let sources = remote_rows(s, t);
-    if installed && !sources.is_empty() {
-        pane = pane.child(section("Tool sources", sources, t).key("installed-tool-sources"));
+    let has_sources = !sources.is_empty();
+    let sources_loading =
+        installed && s.doc("tool-sources").is_null() && s.settings_pending.contains("tool-sources");
+    if installed {
+        if sources_loading {
+            pane = pane.child(loading_rows(
+                "Loading tool sources…",
+                "loading-tool-sources",
+                t,
+            ));
+        } else if has_sources {
+            pane =
+                pane.child(flat_section("Tool sources", sources, t).key("installed-tool-sources"));
+        }
     }
+    let connections_known = doc["statuses"].is_object();
+    let apps_loading = (!connections_known && !s.settings_errors.contains_key("connections"))
+        || (!installed && catalog_doc.is_null() && search_pending);
     let rows: Vec<_> = apps
         .into_iter()
         .filter(|(id, _)| {
@@ -850,53 +1003,48 @@ pub fn view(s: &State, t: Theme) -> El {
         })
         .map(|(id, (name, description))| tool_app_row(s, t, doc, id, name, &description))
         .collect();
-    if rows.is_empty() {
-        pane = pane.child(
-            label(
-                if installed {
-                    "No installed apps"
-                } else if search_pending {
-                    "Searching…"
-                } else if !query.is_empty() {
-                    "No matching apps"
-                } else if s.settings_errors.contains_key("connections/catalog") {
-                    "Apps unavailable"
-                } else {
-                    "No apps available"
-                },
-                ROW,
-                t.secondary,
-            )
-            .px(16.0)
-            .py(12.0),
-        );
-    } else if installed {
-        pane = pane.child(section("Apps", rows, t).key("accounts-group"));
-    } else {
-        pane = pane.child(
-            col()
-                .key("accounts-group")
-                .w_full()
-                .gap(4.0)
-                .child(
-                    label(
-                        if search_pending {
-                            "Searching…"
-                        } else if !catalog_doc.is_null() && s.settings_errors.contains_key(CATALOG)
-                        {
-                            "Previous results"
-                        } else if query.is_empty() {
-                            "Apps"
-                        } else {
-                            "Search results"
-                        },
-                        DETAIL,
-                        t.secondary,
-                    )
-                    .px(16.0),
+    if apps_loading {
+        pane = pane.child(loading_rows("Loading apps…", "loading-apps", t));
+    } else if !connections_known {
+        // Resource-local errors above are the retry affordance's explanation.
+        // Without an inventory, don't show false disconnected/empty status.
+    } else if rows.is_empty() {
+        if !installed
+            || (!has_sources && !sources_loading && s.doc("tool-sources")["sources"].is_array())
+        {
+            pane = pane.child(
+                label(
+                    if installed {
+                        "No connections yet"
+                    } else if search_pending {
+                        "Searching…"
+                    } else if !query.is_empty() {
+                        "No matching apps"
+                    } else if s.settings_errors.contains_key("connections/catalog") {
+                        "Apps unavailable"
+                    } else {
+                        "No apps available"
+                    },
+                    ROW,
+                    t.secondary,
                 )
-                .children(rows),
-        );
+                .px(16.0)
+                .py(12.0),
+            );
+        }
+    } else {
+        let title = if installed {
+            "Apps"
+        } else if search_pending {
+            "Searching…"
+        } else if !catalog_doc.is_null() && s.settings_errors.contains_key(CATALOG) {
+            "Previous results"
+        } else if query.is_empty() {
+            "Apps"
+        } else {
+            "Search results"
+        };
+        pane = pane.child(flat_section(title, rows, t).key("accounts-group"));
     }
     if installed
         && !s.settings_pending.contains("tool-sources")
@@ -958,6 +1106,233 @@ mod tests {
         rt.frame(0.);
         rt
     }
+    fn text_present(rt: &rune::Runtime<State>, text: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(text))
+    }
+
+    #[test]
+    fn first_load_and_error_never_claim_an_empty_or_connected_inventory() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            for path in ["connections", "tool-sources", CATALOG] {
+                s.docs.remove(path);
+                s.settings_pending.insert(path.into());
+            }
+        });
+        rt.frame(0.);
+        assert!(rt.find("loading-apps").is_some());
+        assert!(rt.find("connect-gmail").is_none());
+        rt.click("tools-tab-Installed");
+        rt.frame(0.);
+        assert!(rt.find("loading-apps").is_some());
+        assert!(rt.find("loading-tool-sources").is_some());
+        assert!(!text_present(&rt, "No connections yet"));
+        rt.update(|s, _| {
+            s.settings_pending.clear();
+            s.settings_errors
+                .insert("connections".into(), "Could not load apps.".into());
+            s.settings_errors
+                .insert("tool-sources".into(), "Could not load sources.".into());
+        });
+        rt.frame(0.);
+        assert!(text_present(&rt, "Could not load apps."));
+        assert!(text_present(&rt, "Could not load sources."));
+        assert!(!text_present(&rt, "No connections yet"));
+        rt.update(|s, _| {
+            s.settings_errors.clear();
+            s.docs.insert("connections", json!({"statuses":{}}));
+            s.docs.insert("tool-sources", json!({"sources":[]}));
+        });
+        rt.frame(0.);
+        assert!(text_present(&rt, "No connections yet"));
+        assert!(rt.duplicate_keys().is_empty());
+    }
+
+    #[test]
+    fn installed_rows_are_flat_and_only_one_removal_is_armed() {
+        let mut rt = runtime();
+        rt.update(|s, _| {
+            s.docs.get_mut("connections").unwrap()["statuses"]["gmail"] = json!("ACTIVE");
+        });
+        rt.frame(0.);
+        rt.click("tools-tab-Installed");
+        rt.frame(0.);
+        for key in ["accounts-group", "installed-tool-sources"] {
+            let group = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap();
+            assert_eq!(group.fill, rune::Color::TRANSPARENT);
+            assert!(group.border_color.is_none());
+        }
+        rt.click("remove-source-fixture-source");
+        rt.frame(0.);
+        assert!(rt.find("confirm-source-fixture-source").is_some());
+        rt.click("disconnect-gmail");
+        rt.frame(0.);
+        assert!(rt.find("confirm-source-fixture-source").is_none());
+        assert!(rt.find("confirm-gmail").is_some());
+        rt.click("cancel-disconnect-gmail");
+        rt.frame(0.);
+        rt.update(|s, _| {
+            s.settings_errors
+                .insert("connections".into(), "Could not refresh apps.".into());
+        });
+        rt.frame(0.);
+        assert!(text_present(&rt, "Last known: connected"));
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Disconnect Gmail") && node.is_disabled())
+        );
+        rt.click("disconnect-gmail");
+        rt.frame(0.);
+        assert!(rt.find("confirm-gmail").is_none());
+    }
+
+    #[test]
+    fn source_url_feedback_is_local_and_composition_never_submits() {
+        let mut rt = runtime();
+        rt.click("add-tool-source");
+        rt.frame(0.);
+        rt.click("add-custom-mcp");
+        rt.frame(0.);
+        rt.paste("New source");
+        rt.frame(0.);
+        rt.click(FIELDS[1]);
+        rt.paste("http://example.com/mcp");
+        rt.frame(0.);
+        rt.click("connect-source");
+        rt.frame(0.);
+        assert!(
+            rt.state
+                .settings_errors
+                .get("tool-source-form")
+                .unwrap()
+                .contains("HTTPS")
+        );
+        assert_eq!(rt.presented_focus_key(), Some(FIELDS[1]));
+        assert!(!rt.state.busy);
+        rt.update(|s, tx| {
+            s.fields.insert(
+                FIELDS[1].into(),
+                rune::TextEdit::new("https://mcp.example.com/mcp"),
+            );
+            tx.focus(FIELDS[0], true);
+        });
+        rt.frame(0.);
+        assert!(source_can_save(&rt.state));
+        rt.ime(rune::Ime::Preedit("新".into(), None, Vec::new()));
+        rt.frame(0.);
+        assert!(rt.state.field_is_composing(FIELDS[0]));
+        assert!(!source_can_save(&rt.state));
+        assert!(rt.find("connect-source-composing").is_some());
+        rt.click("connect-source-composing");
+        rt.frame(0.);
+        assert!(!rt.state.busy);
+        assert!(valid_endpoint("https://mcp.example.com/mcp"));
+        assert!(valid_endpoint("http://127.0.0.1:4312/mcp"));
+        assert!(valid_endpoint("http://[::1]:4312/mcp"));
+        for invalid in [
+            "https://user:pw@example.com/mcp",
+            "http://example.com",
+            "https://example.com?q=token",
+            "https://example.com#token",
+            "ftp://example.com",
+            "abc",
+            "https://example.com/mcp endpoint",
+        ] {
+            assert!(!valid_endpoint(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn queued_search_discards_older_results_and_uses_latest_query() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+        fn respond(mut stream: TcpStream, body: Value) {
+            let payload = body.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        }
+        fn pump_until(rt: &mut rune::Runtime<State>, ready: impl Fn(&State) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready(&rt.state) {
+                assert!(Instant::now() < deadline, "request did not settle");
+                rt.frame(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let mut rt = app.init(move || {
+            let mut s = State::with_handle(handle);
+            crate::settings::preview_integrations(&mut s);
+            s.docs.insert(CATALOG, json!({"configured":true,"apps":[{"toolkit":"initial","name":"Initial results"}],"query":""}));
+            s.api = Some(api);
+            s
+        }).headless_runtime((720.,510.),Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let rect = rt.presented("tool-catalog-search").unwrap().0;
+        rt.click("tool-catalog-search");
+        rt.paste("calendar");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        let (first, payload) =
+            crate::actions::take_test_post(&listener, "POST /connections/catalog HTTP/1.1");
+        assert_eq!(payload, json!({"query":"calendar"}));
+        rt.click("clear-tool-catalog");
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("tool-catalog-search"));
+        rt.paste("design");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert!(rt.state.flags.contains(CATALOG_QUEUED));
+        assert_eq!(rt.presented("tool-catalog-search").unwrap().0, rect);
+        respond(
+            first,
+            json!({"configured":true,"query":"calendar","apps":[{"toolkit":"calendar"}]}),
+        );
+        pump_until(&mut rt, |s| !s.flags.contains(CATALOG_QUEUED));
+        assert_eq!(rt.state.doc(CATALOG)["apps"][0]["toolkit"], "initial");
+        let (second, payload) =
+            crate::actions::take_test_post(&listener, "POST /connections/catalog HTTP/1.1");
+        assert_eq!(payload, json!({"query":"design"}));
+        respond(
+            second,
+            json!({"configured":true,"query":"design","apps":[{"toolkit":"figma","name":"Figma"}]}),
+        );
+        pump_until(&mut rt, |s| !s.settings_pending.contains(CATALOG));
+        rt.frame(0.);
+        assert_eq!(rt.state.doc(CATALOG)["query"], "design");
+        assert!(rt.find("connect-figma").is_some());
+        assert!(rt.find("connect-initial").is_none());
+        assert_eq!(rt.presented("tool-catalog-search").unwrap().0, rect);
+        assert_eq!(rt.presented_focus_key(), Some("tool-catalog-search"));
+    }
+
     #[test]
     fn browse_installed_and_source_disclosure_are_real_states() {
         let mut rt = runtime();
@@ -1256,12 +1631,16 @@ mod tests {
             assert!(s.flags.contains(CATALOG_KEY_CHANGED));
             assert!(s.doc(CATALOG).is_null());
             assert!(!s.settings_errors.contains_key(CATALOG));
-            finish_catalog(&mut s, old);
+            finish_catalog(&mut s, "", old);
             assert!(!s.flags.contains(CATALOG_KEY_CHANGED));
             assert!(s.doc(CATALOG).is_null());
             assert!(!s.settings_errors.contains_key(CATALOG));
             assert!(!s.settings_pending.contains(CATALOG));
-            finish_catalog(&mut s, Ok(json!({"configured":false,"apps":[],"query":""})));
+            finish_catalog(
+                &mut s,
+                "",
+                Ok(json!({"configured":false,"apps":[],"query":""})),
+            );
             assert_eq!(s.doc(CATALOG)["configured"], false);
         }
     }
