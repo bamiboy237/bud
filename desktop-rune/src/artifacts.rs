@@ -1148,7 +1148,7 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
     out
 }
 
-fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
+fn comparison(s: &State, g: &Guide, table: &Table, available: f32, t: Theme) -> El {
     let lanes = || row().w_full().gap(12.0).items_start();
     let lane = || col().w(0.0).min_w(0.0).grow(1.0);
     let label_lane = || el().w(126.0).min_w(94.0).shrink();
@@ -1212,10 +1212,10 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             ),
         );
     }
-    let mut out = col()
-        .w_full()
-        .min_w(118.0 + (g.selected.len() as f32) * 140.0)
-        .child(heads);
+    // Rune's horizontal viewport proposes natural width. Explicitly fit the content to
+    // the workspace at normal sizes so long values wrap instead of hiding the last column.
+    let content_width = available.max(118.0 + (g.selected.len() as f32) * 140.0);
+    let mut out = col().w(content_width).child(heads);
     for c in table.comparable_attributes() {
         if g.selected
             .iter()
@@ -1255,7 +1255,7 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
         .min_w(0.0)
         .scroll_x()
         .scroll_edge_fade(8.0)
-        .child(out.grow(1.0))
+        .child(out)
 }
 
 fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
@@ -1442,7 +1442,7 @@ fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     out.child(tools.child(space()).child(follow_up(s, table.name(i), t)))
 }
 
-pub fn view(s: &State, t: Theme) -> Option<El> {
+pub fn view(s: &State, t: Theme, viewport_width: f32) -> Option<El> {
     let key = s.artifacts.active.as_ref()?;
     let id = key.strip_prefix(&format!("{}:", s.session))?;
     let g = s.artifacts.guides.get(key)?;
@@ -1497,10 +1497,13 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
     if let Some(summary) = spec.summary.as_deref() {
         heading = heading.child(label(summary, GUIDE_BODY, t.secondary).wrap_anywhere());
     }
+    const PAGE_MAX_WIDTH: f32 = 1060.0;
+    const PAGE_PADDING: f32 = 20.0;
+    let content_width = (viewport_width - 16.0).min(PAGE_MAX_WIDTH) - PAGE_PADDING * 2.0;
     let mut page = col()
         .w_full()
-        .max_w(1060.0)
-        .px(20.0)
+        .max_w(PAGE_MAX_WIDTH)
+        .px(PAGE_PADDING)
         .pt(16.0)
         .pb(20.0)
         .gap(12.0);
@@ -1618,7 +1621,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         } else if let Some(i) = g.detail {
             product_detail(s, g, &table, i, t)
         } else if comparing {
-            comparison(s, g, &table, t)
+            comparison(s, g, &table, content_width, t)
         } else {
             grid(s, g, &table, t)
         });
@@ -2260,6 +2263,54 @@ mod tests {
             );
             fixture_proof(&mut rt, size.0, size.1, "artifact-aligned-comparison");
             assert!(rt.duplicate_keys().is_empty());
+        }
+    }
+
+    #[test]
+    fn actual_long_comparison_keeps_all_three_columns_at_supported_sizes() {
+        for size in [(320.0, 510.0), (720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_product_comparison(&mut s);
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let ([left, _, width, _], _) = rt.presented("artifact-comparison-scroll").unwrap();
+            let first_price = rt.presented("comparison-price-0").unwrap().0[1];
+            let first_image = rt.presented("comparison-image-0").unwrap().0[1];
+            for i in 0..3 {
+                let ([x, _, w, _], _) = rt.presented(&format!("remove-{i}")).unwrap();
+                if size.0 >= 720.0 {
+                    assert!(
+                        x >= left && x + w <= left + width + 1.0,
+                        "comparison column {i} clipped at {}",
+                        size.0
+                    );
+                }
+                assert!(
+                    (rt.presented(&format!("comparison-price-{i}")).unwrap().0[1] - first_price)
+                        .abs()
+                        <= 1.0
+                );
+                assert!(
+                    (rt.presented(&format!("comparison-image-{i}")).unwrap().0[1] - first_image)
+                        .abs()
+                        <= 1.0
+                );
+            }
+            if size.0 < 720.0 {
+                rt.update(|_, tx| tx.scroll_into_view("remove-2"));
+                rt.frame(0.0);
+                let ([x, _, w, _], _) = rt.presented("remove-2").unwrap();
+                assert!(
+                    x >= left && x + w <= left + width + 1.0,
+                    "last column cannot be scrolled into view"
+                );
+            }
+            fixture_proof(&mut rt, size.0, size.1, "artifact-exact-comparison");
         }
     }
 

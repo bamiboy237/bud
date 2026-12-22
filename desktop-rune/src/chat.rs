@@ -354,8 +354,8 @@ pub(crate) fn has_primary_composer(s: &State) -> bool {
         && !showing_task
 }
 
-pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
-    if let Some(view) = crate::artifacts::view(s, t) {
+pub fn view(s: &State, t: Theme, viewport_width: f32, viewport_height: f32) -> El {
+    if let Some(view) = crate::artifacts::view(s, t, viewport_width) {
         return view;
     }
     if let Some(detail) = task_detail(s, t) {

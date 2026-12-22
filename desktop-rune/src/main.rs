@@ -215,7 +215,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         match s.page {
             Page::Home => home::view(s, t, width < 840.0).key("home-page"),
-            Page::Chat => chat::view(s, t, height).key("chat-page"),
+            Page::Chat => chat::view(s, t, width, height).key("chat-page"),
             Page::Routines => routines::view(s, t).key("routines-page"),
             Page::Settings => settings::view(s, t).key("settings-page"),
             Page::Browser => computer_flow::view(s, t, cx).key("browser-page"),
