@@ -1430,6 +1430,30 @@ pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
         )
 }
 
+/// A completed job has stopped working; only its filed outcome says what
+/// it delivered. Keep earlier reports with no outcome neutral.
+pub(crate) fn task_status(task: &Value, t: Theme) -> (&'static str, Color) {
+    match string(task, "status") {
+        "completed" => match string(task, "outcome") {
+            "delivered" => ("Delivered", t.good),
+            "partly_delivered" => ("Partly delivered", t.warn),
+            "not_delivered" => ("Not delivered", t.warn),
+            _ => ("Finished", t.secondary),
+        },
+        "queued" => ("Queued", t.secondary),
+        "paused" => ("Paused", t.warn),
+        "running" => ("Working", t.accent),
+        "awaiting_approval" => ("Needs approval", t.warn),
+        "awaiting_input" | "needs_you" => ("Needs input", t.warn),
+        "needs_review" => ("Needs review", t.warn),
+        "stopping" => ("Stopping", t.secondary),
+        "failed" => ("Failed", t.error),
+        "cancelled" => ("Cancelled", t.secondary),
+        "interrupted" => ("Interrupted", t.warn),
+        _ => ("Status unavailable", t.secondary),
+    }
+}
+
 pub fn task_bar(s: &State, t: Theme) -> Option<El> {
     if s.snapshot.background_items.is_empty() && s.snapshot.tasks.is_empty() {
         return None;
@@ -1478,13 +1502,12 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
             .or_else(|| task["title"].as_str())
             .filter(|v| !v.trim().is_empty())
             .unwrap_or("Queued request");
-        let task_status = task["status"]
-            .as_str()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or(s.snapshot.status.as_str());
+        let (status, tone) = task_status(task, t);
         let bar = if let Some(tid) = task["task_id"].as_i64().filter(|id| *id > 0) {
-            action(text, t)
+            action(&format!("{text}, {status}"), t)
                 .key(format!("queued-task-{tid}"))
+                .help(format!("{text}: {status}"))
+                .press_on_return()
                 .on_press(move |s: &mut State| crate::chat::open_task(s, tid))
         } else {
             row().key(format!("queued-task-missing-{idx}"))
@@ -1497,14 +1520,18 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
                 .radius(t.radius.md)
                 .fill(t.well)
                 .items_center()
-                .child(dot(t.lifecycle_color(task_status), 6.0))
+                .child(dot(tone, 6.0).key("task-status-mark"))
                 .child(
                     label(text, META, t.ink)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate_fade(),
                 )
-                .child(label(Theme::lifecycle_label(task_status), MICRO, t.muted).shrink_by(0.0)),
+                .child(
+                    label(status, MICRO, t.secondary)
+                        .key("task-status-label")
+                        .shrink_by(0.0),
+                ),
         );
     }
     Some(list)
@@ -1516,6 +1543,35 @@ mod tests {
     use crate::state::Page;
     use rune::Env;
     use serde_json::json;
+
+    #[test]
+    fn task_status_uses_filed_outcome_only_for_finished_jobs() {
+        for palette in ["studio", "paper", "stone"] {
+            for mode in ["light", "dark"] {
+                let t = crate::theme::Theme::new(&json!({"theme":palette,"mode":mode}), false);
+                for (status, outcome, expected, color) in [
+                    ("completed", "delivered", "Delivered", t.good),
+                    ("completed", "partly_delivered", "Partly delivered", t.warn),
+                    ("completed", "not_delivered", "Not delivered", t.warn),
+                    ("completed", "", "Finished", t.secondary),
+                    ("completed", "unrecognized", "Finished", t.secondary),
+                    ("queued", "delivered", "Queued", t.secondary),
+                    ("running", "not_delivered", "Working", t.accent),
+                    ("paused", "not_delivered", "Paused", t.warn),
+                    ("awaiting_approval", "", "Needs approval", t.warn),
+                    ("needs_review", "", "Needs review", t.warn),
+                    ("failed", "delivered", "Failed", t.error),
+                    ("cancelled", "delivered", "Cancelled", t.secondary),
+                    ("", "delivered", "Status unavailable", t.secondary),
+                ] {
+                    assert_eq!(
+                        super::task_status(&json!({"status":status,"outcome":outcome}), t),
+                        (expected, color)
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_native_receipts_with_a_current_session_grant_offer_undo() {

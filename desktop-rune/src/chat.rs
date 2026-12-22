@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::{
     actions::{ComponentAction, dispatch},
     cards,
-    components::{permission_card, receipt_card, render_surface, task_bar},
+    components::{permission_card, receipt_card, render_surface, task_bar, task_status},
     state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
         BODY as COMPOSER_BODY, EMAIL_BODY as BODY, ICON_CLOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT,
@@ -550,6 +550,7 @@ pub fn view(s: &State, t: Theme, viewport_height: f32) -> El {
     {
         root = root.child(
             content(READING_WIDTH)
+                .key("task-bar-scroll")
                 .pb(6.0)
                 .max_h(if compact { 54.0 } else { 100.0 })
                 .scroll(ScrollSpec::default())
@@ -649,6 +650,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
         return None;
     }
     let brief = &detail["brief"];
+    let (status, tone) = task_status(task, t);
     let mut body = content(READING_WIDTH)
         .key("task-detail")
         .py(24.0)
@@ -678,16 +680,11 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                 ),
         )
         .child(label(string(task, "title"), LABEL, t.ink).wrap_anywhere())
-        .child(label(
-            Theme::lifecycle_label(string(task, "status")),
-            META,
-            t.secondary,
-        ));
+        .child(label(status, META, tone).key("task-detail-status"));
     for (name, value) in [
         ("Waiting", string(task, "stalled")),
         ("Goal", string(brief, "goal")),
         ("Expected result", string(brief, "expected_result")),
-        ("Outcome", string(task, "outcome")),
         ("Result", string(task, "result")),
         ("Report", string(task, "report")),
     ] {
