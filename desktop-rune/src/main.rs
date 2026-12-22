@@ -110,9 +110,10 @@ fn nav_icon(
     }
     .press_on_return()
     .on_press(move |s: &mut State, tx: &mut Tx| {
-        // The current Browser route is not a refresh action. Only actual
-        // departure or explicit refresh should discard its transient frame.
-        if page == Page::Browser && s.page == Page::Browser && !s.onboarding_open {
+        // Reselecting Browser or Settings is not Refresh or Back. Keep
+        // unsent fields and the current surface until an explicit departure.
+        if s.page == page && (page == Page::Settings || page == Page::Browser && !s.onboarding_open)
+        {
             return;
         }
         if matches!(page, Page::Home | Page::Chat) && s.in_activity() {
@@ -991,6 +992,50 @@ mod tests {
                 rt.frame(0.016);
                 assert!(rt.presented("browser-preview").is_none());
             }
+        }
+    }
+
+    #[test]
+    fn reselecting_settings_keeps_account_editor_until_explicit_departure() {
+        for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = app()
+                .init(|| {
+                    let mut s = State::default();
+                    settings::gate_preview(&mut s, "accounts", false);
+                    s
+                })
+                .headless_runtime(viewport, Env::default());
+            rt.frame(0.0);
+            let key = "MISTRAL_API_KEY";
+            let original = rt.state.field(key).to_owned();
+            assert!(!original.is_empty());
+            assert!(rt.find(key).is_some());
+            let error = rt.state.settings_errors[key].clone();
+            for _ in 0..3 {
+                rt.click("Settings");
+                rt.frame(0.016);
+                assert!(rt.state.onboarding_open);
+                assert_eq!(rt.state.field(key), original);
+                assert_eq!(rt.state.settings_errors[key], error);
+                assert!(rt.find(key).is_some());
+            }
+            // Explicit Back still discards the secure input and returns to the host page.
+            rt.click("account-access-done");
+            rt.frame(0.016);
+            assert!(!rt.state.onboarding_open);
+            assert!(rt.state.field(key).is_empty());
+            assert!(rt.find(key).is_none());
+            // Restore the fixture, then actually leave by another route.
+            rt.update(|s, _| settings::gate_preview(s, "accounts", false));
+            rt.frame(0.016);
+            assert!(rt.find(key).is_some());
+            rt.click("Chat");
+            rt.frame(0.016);
+            assert!(!rt.state.onboarding_open);
+            assert!(rt.state.field(key).is_empty());
+            rt.click("Settings");
+            rt.frame(0.016);
+            assert!(rt.find(key).is_none());
         }
     }
 
