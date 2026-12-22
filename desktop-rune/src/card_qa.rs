@@ -17,17 +17,19 @@ fn show(rt: &mut rune::Runtime<State>, key: &str) {
     settle(rt);
 }
 
-// Scroll the margin of the conversation, away from the nested scrollport.
+// Target the outer viewport explicitly; a nested read-only draft can keep
+// keyboard or wheel scrolling local to its own viewport.
 fn show_in_transcript(rt: &mut rune::Runtime<State>, key: &str) {
     for _ in 0..4 {
         let [_, y, _, h] = rt.presented(key).unwrap().0;
-        let [left, top, _, height] = rt.presented("transcript").unwrap().0;
+        let [_, top, _, height] = rt.presented("transcript").unwrap().0;
         if y >= top + 8.0 && y + h <= top + height - 8.0 {
             return;
         }
-        let delta = (top + height / 2.0) - (y + h / 2.0);
-        // The native transcript's gutter is outside every content card.
-        rt.wheel(left + 8.0, top + height / 2.0, delta);
+        let (_, offset) = rt.scroll_offset_f64("transcript").unwrap();
+        let (_, max) = rt.scroll_max_f64("transcript").unwrap();
+        let desired = (offset + f64::from(y + h / 2.0 - (top + height / 2.0))).clamp(0.0, max);
+        rt.update(|_, tx| tx.scroll_to_instant_f64("transcript", 0.0, desired));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
     }
@@ -39,6 +41,36 @@ fn show_in_transcript(rt: &mut rune::Runtime<State>, key: &str) {
         rt.scroll_offset_f64("transcript"),
         rt.scroll_max_f64("transcript")
     );
+}
+
+// Rune's test-only `click(key)` settles all animations, including the
+// stick-bottom viewport, before dispatching. A real user taps the visible
+// presented frame, so dispatch those exact pointer events in scrolled tests.
+fn tap_visible(rt: &mut rune::Runtime<State>, key: &str) {
+    let [x, y, w, h] = rt.presented(key).unwrap().0;
+    let [_, top, _, height] = rt.presented("transcript").unwrap().0;
+    assert!(
+        y >= top && y + h <= top + height,
+        "pointer target clipped: {key}"
+    );
+    let (x, y) = (x + w / 2.0, y + h / 2.0);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn proof_scrolled(rt: &mut rune::Runtime<State>, size: (f32, f32), key: &str, name: &str) {
+    if let Ok(dir) = std::env::var("BUD_CARDS_QA_PROOF") {
+        let dimensions = (size.0 as u32, size.1 as u32);
+        rt.set_renderer_kind(rune::RendererKind::Cpu);
+        rune::render::cpu_boot::attach_text(rt.paint_buffers_mut().atlas);
+        settle(rt);
+        show_in_transcript(rt, key);
+        let pixels = crate::paint_cpu_frame(rt, dimensions).unwrap();
+        let path = std::path::Path::new(&dir).join(format!("{name}-{}.png", size.0));
+        rune::render::write_png(&path, dimensions.0, dimensions.1, &pixels).unwrap();
+    }
 }
 
 fn proof(rt: &mut rune::Runtime<State>, size: (f32, f32), name: &str) {
@@ -126,10 +158,15 @@ fn earlier_draft_remains_read_only_and_locally_scrollable() {
     rt.set_system_reduced_motion(true);
     settle(&mut rt);
     show_in_transcript(&mut rt, "previous-mail-earlier");
-    rt.click("previous-mail-earlier");
+    tap_visible(&mut rt, "previous-mail-earlier");
     settle(&mut rt);
     show_in_transcript(&mut rt, "previous-mail-content-earlier");
-    proof(&mut rt, size, "earlier-draft-expanded");
+    proof_scrolled(
+        &mut rt,
+        size,
+        "previous-mail-content-earlier",
+        "earlier-draft-expanded",
+    );
     let [x, y, w, h] = rt.presented("previous-mail-content-earlier").unwrap().0;
     assert!(h <= 132.);
     assert!(
@@ -172,8 +209,8 @@ fn disclosures_for_multiple_earlier_drafts_are_independent() {
     assert!(rt.find("previous-mail-content-earlier").is_some());
     assert!(rt.find("previous-mail-content-another-earlier").is_some());
     show_in_transcript(&mut rt, "previous-mail-another-earlier");
-    rt.click("previous-mail-another-earlier");
-    settle(&mut rt);
+    tap_visible(&mut rt, "previous-mail-another-earlier");
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("previous-mail-content-earlier").is_some());
     assert!(rt.find("previous-mail-content-another-earlier").is_none());
 }

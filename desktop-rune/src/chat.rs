@@ -3691,8 +3691,54 @@ fn acknowledgement_does_not_discard_a_live_ime_composition() {
 }
 
 #[cfg(test)]
+fn accept_chat_fixture_request(
+    listener: &std::net::TcpListener,
+    deadline: std::time::Instant,
+) -> (std::net::TcpStream, String, Vec<u8>) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::time::{Duration, Instant};
+    let conn = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("no fixture request: {e}"),
+        }
+    };
+    conn.set_nonblocking(false).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut reader = BufReader::new(&conn);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let request = line.trim().to_owned();
+    let mut len = 0;
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            len = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).unwrap();
+    drop(reader);
+    (conn, request, body)
+}
+
+#[cfg(test)]
+fn reply_to_runtime_fixture(mut conn: std::net::TcpStream) {
+    use std::io::Write;
+    let body = r#"{"mode":"accounts","approval_mode":"strict"}"#;
+    write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+}
+
+#[cfg(test)]
 fn delayed_send_scenario(compose_after_send: bool) {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -3759,42 +3805,29 @@ fn delayed_send_scenario(compose_after_send: bool) {
         assert_eq!(rt.presented_focus_key(), Some("owner-name"));
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut connection = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            Err(e) => panic!("no message POST: {e}"),
+    let mut runtime_seen = false;
+    let (mut connection, body) = loop {
+        let (conn, request, body) = accept_chat_fixture_request(&listener, deadline);
+        if request == "GET /runtime HTTP/1.1" && !compose_after_send && !runtime_seen {
+            reply_to_runtime_fixture(conn);
+            runtime_seen = true;
+            continue;
         }
+        assert_eq!(
+            request,
+            "POST /sessions/empty-conversation/messages HTTP/1.1"
+        );
+        break (conn, body);
     };
-    connection
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    let mut reader = BufReader::new(&connection);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert_eq!(
-        line.trim(),
-        "POST /sessions/empty-conversation/messages HTTP/1.1"
-    );
-    let mut len = 0;
-    loop {
-        line.clear();
-        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            len = value.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; len];
-    reader.read_exact(&mut body).unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap()["text"],
         "First send"
     );
+    if !compose_after_send && !runtime_seen {
+        let (conn, request, _) = accept_chat_fixture_request(&listener, deadline);
+        assert_eq!(request, "GET /runtime HTTP/1.1");
+        reply_to_runtime_fixture(conn);
+    }
     connection
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
         .unwrap();
@@ -4010,7 +4043,7 @@ fn removing_last_attachment_returns_to_the_input_and_keeps_the_draft() {
 
 #[test]
 fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
@@ -4037,34 +4070,18 @@ fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
         .headless_runtime((720.0,510.0),rune::Env::default());
     let accept_request = |id: i64| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let conn = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                Err(e) => panic!("no task GET: {e}"),
-            }
-        };
-        conn.set_nonblocking(false).unwrap();
-        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut reader = BufReader::new(&conn);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert_eq!(
-            line.trim(),
-            format!("GET /sessions/empty-conversation/tasks/{id} HTTP/1.1")
-        );
         loop {
-            line.clear();
-            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-            if line == "\r\n" {
-                break;
+            let (conn, request, _) = accept_chat_fixture_request(&listener, deadline);
+            if request == "GET /runtime HTTP/1.1" {
+                reply_to_runtime_fixture(conn);
+                continue;
             }
+            assert_eq!(
+                request,
+                format!("GET /sessions/empty-conversation/tasks/{id} HTTP/1.1")
+            );
+            break conn;
         }
-        conn
     };
     let respond = |mut conn: std::net::TcpStream, id: i64| {
         let body = json!({"task":{"task_id":id,"title":format!("Task {id}"),"status":"completed","outcome":"delivered"}}).to_string();

@@ -1553,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn first_approval_preserves_home_grid_and_preexisting_row_width() {
+    fn first_approval_preserves_the_centered_home_lane() {
         let mut rt = app()
             .init(|| {
                 let mut s = State::default();
@@ -1563,16 +1563,23 @@ mod tests {
                 s
             })
             .headless_runtime((1120., 780.), Env::default());
+        rt.set_system_reduced_motion(true);
         rt.frame(0.);
         let greeting = rt.presented("home-greeting").unwrap().0;
-        let queue = rt.presented("home-queue-pane").unwrap().0;
-        rt.update(|s, _| home::preview(s));
-        rt.frame(0.04);
+        rt.update(|s, _| {
+            s.snapshot.pending_approvals = vec![serde_json::json!({
+                "approval_id":"file", "tool":"workspace_create",
+                "args":{"path":"report.md","content":"Draft for approval."}
+            })];
+        });
+        rt.frame(0.);
         let updated_greeting = rt.presented("home-greeting").unwrap().0;
-        let updated_queue = rt.presented("home-queue-pane").unwrap().0;
         assert_eq!(greeting[0], updated_greeting[0]);
-        assert_eq!(queue, updated_queue);
-        assert!(rt.find("approval-email-jordan").is_some());
+        assert_eq!(greeting[2], updated_greeting[2]);
+        let card = rt.presented("approval-file").unwrap().0;
+        let work = rt.presented("workspace").unwrap().0;
+        assert!((card[0] + card[2] / 2. - (work[0] + work[2] / 2.)).abs() < 1.);
+        assert!(rt.find("queue-approval:file").is_none());
     }
 
     #[test]
