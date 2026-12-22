@@ -880,7 +880,11 @@ fn exact_review(id: &str, mut fields: Vec<ReviewField>, t: Theme) -> El {
         .w_full()
         .gap(8.0)
         .children(fields.into_iter().map(|(name, value)| {
-            let exact = paragraph(value, t.prose).selectable(true);
+            let exact = if name == "Exact file content" && value.is_empty() {
+                label("Empty file", META, t.secondary)
+            } else {
+                paragraph(value, t.prose).selectable(true)
+            };
             let content = if name == "Exact file content" {
                 col()
                     .key(format!("file-content-{id}"))
@@ -1264,6 +1268,8 @@ fn mail_field(
         if t.short_viewport { 6 } else { 12 },
     )
     .key(format!("draft-{id}-body-viewport"))
+    .scroll_edge_fade(24.0)
+    .scroll_margin(8.0)
     .w_full()
     .min_h(72.0)
     .min_w(0.0)

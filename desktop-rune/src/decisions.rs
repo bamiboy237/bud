@@ -1,5 +1,5 @@
 use chrono::DateTime;
-use rune::{El, Tx, col, row};
+use rune::{El, ScrollSpec, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
@@ -497,7 +497,24 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
         .selectable(true),
     );
     if let Some(description) = args["description"].as_str().filter(|text| !text.is_empty()) {
-        event_details = event_details.child(paragraph(description, t.prose).selectable(true));
+        event_details = event_details.child(
+            col()
+                .key(format!("event-description-{id}"))
+                .w_full()
+                .gap(2.0)
+                .child(label("Description", META, t.secondary))
+                .child(
+                    col()
+                        .key(format!("event-description-scroll-{id}"))
+                        .w_full()
+                        .max_h(if t.short_viewport { 100.0 } else { 180.0 })
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(16.0)
+                        .child(paragraph(description, t.prose).selectable(true)),
+                ),
+        );
     }
     if !simulated {
         let updates = match args["send_updates"].as_str()? {
@@ -974,4 +991,51 @@ fn contact_choice_does_not_offer_send_or_approve() {
     assert!(rt.find("approval-ok-deck-audience").is_none());
     assert!(rt.find("send").is_some());
     assert!(!rt.state.can_send());
+}
+
+#[cfg(test)]
+#[test]
+fn calendar_review_keeps_exact_description_scrollable_and_decisions_visible() {
+    let text = "The attendee will see this exact event description.\n".repeat(30);
+    for size in [(720., 510.), (1120., 780.)] {
+        let draft = text.clone();
+        let mut rt =
+            crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    crate::questions::preview_chat(&mut s, "Calendar review", "Schedule an event.");
+                    s.snapshot.pending_approvals.push(json!({"approval_id":"external-calendar",
+                "tool":"GOOGLECALENDAR_CREATE_EVENT","args":{
+                    "summary":"Planning meeting","start_datetime":"2026-12-18T14:00:00-06:00",
+                    "end_datetime":"2026-12-18T14:30:00-06:00","calendar_id":"primary",
+                    "timezone":"America/Chicago","attendees":["review@example.invalid"],
+                    "send_updates":"all","create_meeting_room":false,"exclude_organizer":true,
+                    "description":draft
+                }}));
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let key = "event-description-scroll-external-calendar";
+        let [x, y, w, h] = rt.presented(key).unwrap().0;
+        assert!(h <= if size.1 < 600. { 100. } else { 180. });
+        let [_, ay, _, ah] = rt
+            .presented("decision-confirm-external-calendar")
+            .unwrap()
+            .0;
+        assert!(y + h <= ay && ay + ah <= size.1);
+        assert_eq!(rt.scroll_at_bottom(key), Some(false));
+        rt.wheel(x + w / 2., y + h / 2., -20000.);
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.scroll_at_bottom(key), Some(true));
+        assert_eq!(
+            rt.state.snapshot.pending_approvals[0]["args"]["description"],
+            text
+        );
+    }
 }
