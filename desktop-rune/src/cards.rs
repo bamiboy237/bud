@@ -828,7 +828,23 @@ pub(crate) fn reviewable(item: &Value) -> bool {
     exact_fields(item).is_some()
 }
 
-pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
+pub(crate) fn review_details(body: El, item: &Value, t: Theme) -> El {
+    review_details_except(body, item, &[], t)
+}
+
+fn mail_review_details(body: El, item: &Value, t: Theme) -> El {
+    // The native fields already display exact outgoing To, Subject and Message.
+    // A full-preview mail also expands its Cc/Bcc envelope before approval.
+    // Keep every remaining audited field, including any newly supported metadata.
+    review_details_except(
+        body,
+        item,
+        &["To", "Subject", "Exact message", "Cc", "Bcc"],
+        t,
+    )
+}
+
+fn review_details_except(mut body: El, item: &Value, visible: &[&str], t: Theme) -> El {
     let id = string(item, "approval_id");
     if let Some(fields) = exact_fields(item) {
         for key in ["reason", "details"] {
@@ -842,17 +858,16 @@ pub(crate) fn review_details(mut body: El, item: &Value, t: Theme) -> El {
                 );
             }
         }
-        if full_preview(item) {
-            body = body.child(exact_review(id, fields, t));
+        let remaining: Vec<_> = fields
+            .into_iter()
+            .filter(|(name, _)| !visible.contains(name))
+            .collect();
+        if full_preview(item) && !remaining.is_empty() {
+            body = body.child(exact_review(id, remaining, t));
         } else if is_mail(string(item, "tool")) {
-            body = body.children(
-                fields
-                    .into_iter()
-                    .filter(|(name, _)| matches!(*name, "Account" | "Thread" | "HTML formatting"))
-                    .map(|(name, value)| {
-                        paragraph(format!("{name}: {value}"), t.secondary).selectable(true)
-                    }),
-            );
+            body = body.children(remaining.into_iter().map(|(name, value)| {
+                paragraph(format!("{name}: {value}"), t.secondary).selectable(true)
+            }));
         }
     } else if item["tool"] != "ask_user" {
         body = body.child(
@@ -1585,25 +1600,36 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                     ),
             );
         }
+        let mut has_copy_fields = false;
         for (name, key) in [("Cc", "cc"), ("Bcc", "bcc")] {
             let value = addresses(&item["args"][key]);
-            if !value.is_empty() {
+            if !value.is_empty() || (full_preview(item) && item["args"].get(key).is_some()) {
+                has_copy_fields = true;
                 addresses_panel = addresses_panel.child(
                     row()
+                        .key(format!("envelope-{key}-full-{id}"))
                         .w_full()
                         .gap(8.0)
                         .child(label(name, META, t.secondary).w(36.0).shrink_by(0.0))
                         .child(
-                            label(value, META, t.ink)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap_anywhere()
-                                .selectable(true),
+                            label(
+                                if value.is_empty() {
+                                    "None".to_owned()
+                                } else {
+                                    value
+                                },
+                                META,
+                                t.ink,
+                            )
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .selectable(true),
                         ),
                 );
             }
         }
-        if long_to || cc_label.is_some() {
+        if long_to || has_copy_fields {
             recipients = recipients.child(addresses_panel);
         }
     }
@@ -1645,9 +1671,9 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         .as_ref()
         .and_then(|edit| effective_mail(item, edit))
     {
-        body_col = review_details(body_col, &effective, t);
+        body_col = mail_review_details(body_col, &effective, t);
     } else if !edited {
-        body_col = review_details(body_col, item, t);
+        body_col = mail_review_details(body_col, item, t);
     } else {
         body_col = body_col.child(
             label(
@@ -2300,11 +2326,167 @@ mod tests {
         rt.frame(0.0);
         for key in [
             "full-preview-html1",
+            "field-html1-HTML formatting",
             "review-details-html1",
             "review-reason-html1",
+            "draft-html1-body",
         ] {
             assert!(rt.find(key).is_some(), "{key}");
         }
+        assert!(rt.find("field-html1-Exact message").is_none());
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label() == Some("Message") && node.value() == Some(html) && node.is_read_only()
+        }));
+    }
+
+    #[test]
+    fn production_full_preview_mail_does_not_repeat_exact_fields_or_push_footer_offscreen() {
+        for (width, height) in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt=crate::app().init(move || {
+                    let mut s=State::default();
+                    crate::chat::preview(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]=serde_json::json!({"theme":"studio","mode":mode});
+                    s.snapshot.pending_approvals[0]["require_full_preview"]=serde_json::json!(true);
+                    s.snapshot.pending_approvals[0]["review"]=serde_json::json!({"require_full_preview":true,"reason":"Review outgoing mail before sending."});
+                    s
+                }).headless_runtime((width,height),rune::Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                assert!(rt.find("review-reason-preview").is_some());
+                assert!(rt.find("draft-preview-body").is_some());
+                for name in ["To", "Subject", "Cc", "Bcc", "Exact message"] {
+                    assert!(
+                        rt.find(&format!("field-preview-{name}")).is_none(),
+                        "duplicate {name}"
+                    );
+                }
+                let [_, hy, _, hh] = rt.presented("email-header-preview").unwrap().0;
+                let [_, by, _, bh] = rt.presented("draft-preview-body-viewport").unwrap().0;
+                let [_, sy, _, sh] = rt.presented("email-send-preview").unwrap().0;
+                let [_, cy, _, _] = rt.presented("draft-viewport").unwrap().0;
+                assert!(
+                    hy >= 0. && hy + hh < by && by + bh <= sy && sy + sh < cy,
+                    "production card header/body/send must fit at {width}×{height}"
+                );
+                if let Ok(dir) = std::env::var("BUD_FULL_PREVIEW_PROOF_DIR") {
+                    rt.set_viewport((width, height), 2.0);
+                    let dims = (width as u32 * 2, height as u32 * 2);
+                    let pixels = crate::cpu_frame(&mut rt, dims).unwrap();
+                    rune::render::write_png(
+                        &std::path::Path::new(&dir)
+                            .join(format!("full-preview-mail-{mode}-{width}.png")),
+                        dims.0,
+                        dims.1,
+                        &pixels,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_preview_mail_keeps_authoritative_envelope_risk_and_effective_edits() {
+        let recipient =
+            "bartholomew.fitzgerald+international-research@northwind-industries.example.com";
+        let item = json!({
+            "approval_id":"production-mail","tool":"GMAIL_SEND_EMAIL",
+            "args":{"recipient_email":recipient,"subject":"Original","body":"Original message",
+                "cc":["copy@example.org"],"bcc":[],"user_id":"account@example.org","is_html":false},
+            "review":{"risk":"high","require_full_preview":true,"reason":"Check recipient.","details":"Verify the correct account."}
+        });
+        let edit_item = item.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                crate::questions::preview_chat(&mut s, "Mail review", "Review draft.");
+                s.snapshot.pending_approvals = vec![item.clone()];
+                s
+            })
+            .headless_runtime((1120., 780.), rune::Env::default());
+        rt.frame(0.0);
+        for key in [
+            "envelope-to-full-production-mail",
+            "envelope-cc-full-production-mail",
+            "envelope-bcc-full-production-mail",
+            "field-production-mail-Account",
+            "field-production-mail-HTML formatting",
+            "review-reason-production-mail",
+            "review-details-production-mail",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        let a11y = rt.accessibility_tree();
+        for value in [
+            recipient,
+            "copy@example.org",
+            "None",
+            "account@example.org",
+            "No",
+            "Check recipient.",
+            "Verify the correct account.",
+        ] {
+            assert!(
+                a11y.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(value) || node.value() == Some(value)),
+                "missing exact {value}"
+            );
+        }
+        rt.update(|s, _| {
+            s.fields.insert(
+                "draft-production-mail-to".into(),
+                TextEdit::new("new@example.org"),
+            );
+            s.fields.insert(
+                "draft-production-mail-subject".into(),
+                TextEdit::new("Final"),
+            );
+            s.fields.insert(
+                "draft-production-mail-body".into(),
+                TextEdit::new("Exact owner revision"),
+            );
+        });
+        rt.frame(0.0);
+        let edit = mail_edit(&rt.state, &edit_item).unwrap();
+        let effective = effective_mail(&edit_item, &edit).unwrap();
+        assert_eq!(effective["args"]["recipient_email"], "new@example.org");
+        assert_eq!(effective["args"]["subject"], "Final");
+        assert_eq!(effective["args"]["body"], "Exact owner revision");
+        for unchanged in ["cc", "bcc", "user_id", "is_html"] {
+            assert_eq!(effective["args"][unchanged], edit_item["args"][unchanged]);
+        }
+        assert!(can_approve_with_edit(&rt.state, &edit_item, Some(&edit)));
+        for key in [
+            "envelope-cc-full-production-mail",
+            "envelope-bcc-full-production-mail",
+            "field-production-mail-Account",
+            "field-production-mail-HTML formatting",
+            "review-reason-production-mail",
+        ] {
+            assert!(rt.find(key).is_some(), "lost after editing: {key}");
+        }
+        for name in ["To", "Cc", "Bcc", "Subject", "Exact message"] {
+            assert!(
+                rt.find(&format!("field-production-mail-{name}")).is_none(),
+                "duplicate {name}"
+            );
+        }
+        let reply = json!({"approval_id":"thread-proof","tool":"GMAIL_REPLY_TO_THREAD",
+            "args":{"thread_id":"thread-123","body":"Reply body","user_id":"account@example.org","is_html":false},
+            "review":{"require_full_preview":true}});
+        rt.update(|s, _| s.snapshot.pending_approvals = vec![reply.clone()]);
+        rt.frame(0.0);
+        assert!(rt.find("field-thread-proof-Thread").is_some());
+        assert!(rt.find("field-thread-proof-Account").is_some());
+        assert!(rt.find("field-thread-proof-Exact message").is_none());
+        assert!(
+            editable_mail_arg(&reply, "to").is_none()
+                && editable_mail_arg(&reply, "subject").is_none()
+        );
     }
 
     #[test]
