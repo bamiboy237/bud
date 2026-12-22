@@ -1241,16 +1241,21 @@ fn toggle_note(s: &mut State, tx: &mut Tx, flag: &str, input: &str) {
     }
 }
 
+struct ApprovalIntent {
+    remember: bool,
+    edit: Option<Value>,
+}
+
 fn directly_approve(
     s: &State,
     item: &Value,
     key: String,
     title: &str,
     send_icon: bool,
-    remember: bool,
-    edit: Option<Value>,
+    intent: ApprovalIntent,
     t: Theme,
 ) -> El {
+    let ApprovalIntent { remember, edit } = intent;
     let session = s.session.clone();
     let item = item.clone();
     let enabled = can_approve_with_edit(s, &item, edit.as_ref());
@@ -1289,10 +1294,10 @@ fn confirmed_action(
     key: String,
     title: &str,
     hold_title: &str,
-    remember: bool,
-    edit: Option<Value>,
+    intent: ApprovalIntent,
     t: Theme,
 ) -> El {
+    let ApprovalIntent { remember, edit } = intent;
     let session = s.session.clone();
     let item = item.clone();
     let enabled = can_approve_with_edit(s, &item, edit.as_ref());
@@ -1640,8 +1645,10 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 } else {
                     "Hold to save"
                 },
-                false,
-                direct_edit.clone(),
+                ApprovalIntent {
+                    remember: false,
+                    edit: direct_edit.clone(),
+                },
                 t,
             )
         } else {
@@ -1651,8 +1658,10 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 send_key,
                 title,
                 title == "Send email",
-                false,
-                direct_edit,
+                ApprovalIntent {
+                    remember: false,
+                    edit: direct_edit,
+                },
                 t,
             )
         };
@@ -2055,12 +2064,25 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
             key,
             primary_lbl,
             "Hold to approve",
-            remember,
-            None,
+            ApprovalIntent {
+                remember,
+                edit: None,
+            },
             t,
         )
     } else {
-        directly_approve(s, item, key, primary_lbl, false, remember, None, t)
+        directly_approve(
+            s,
+            item,
+            key,
+            primary_lbl,
+            false,
+            ApprovalIntent {
+                remember,
+                edit: None,
+            },
+            t,
+        )
     };
     body = body.child(
         row()

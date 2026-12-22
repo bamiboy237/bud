@@ -70,7 +70,7 @@ pub(crate) fn cue_rail_motion(s: &mut State, tx: &mut Tx, page: Page) {
 fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
     let active = s.page == page && (page != Page::Chat || !s.in_activity());
     let mut control = if page == Page::Settings {
-        let el = settings::icon_control(s, t, title, title, "sliders-horizontal", glyph)
+        settings::icon_control(s, t, title, title, "sliders-horizontal", glyph)
             .size(36.0, 36.0)
             .radius(8.0)
             .a11y_selected(active)
@@ -78,8 +78,7 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
                 t.fill
             } else {
                 rune::Color::TRANSPARENT
-            });
-        el
+            })
     } else {
         let color = if active { t.ink } else { t.rail_icon };
         let mark = if let Some((key, clip)) = rail_clip(page) {

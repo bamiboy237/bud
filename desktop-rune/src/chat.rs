@@ -2226,7 +2226,7 @@ fn long_send_error_wraps_without_moving_the_draft() {
         rt.settle_all();
         rt.frame(0.7);
         let [_, _, _, text_height] = rt.presented("chat-send-error-text").unwrap().0;
-        assert!(text_height >= 36.0 && text_height <= 70.0, "{text_height}");
+        assert!((36.0..=70.0).contains(&text_height), "{text_height}");
         assert!((rt.presented("composer").unwrap().0[1] - baseline).abs() < 0.5);
         assert_eq!(rt.presented_focus_key(), Some("draft"));
         assert_eq!(rt.state.draft.text, "Retain this draft.");

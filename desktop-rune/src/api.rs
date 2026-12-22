@@ -130,14 +130,11 @@ impl Api {
             request = request.json(&body);
         }
         let response = request.send().await;
-        if path == "tool-sources" {
-            if let Ok(ref response) = response
-                && response.status().is_client_error()
-            {
-                return Err(
-                    "Couldn’t verify this tool source. Check its URL and access token.".into(),
-                );
-            }
+        if path == "tool-sources"
+            && let Ok(ref response) = response
+            && response.status().is_client_error()
+        {
+            return Err("Couldn’t verify this tool source. Check its URL and access token.".into());
         }
         let key_edit = path == "onboarding/keys";
         let app_link = path.starts_with("connections/") && path.ends_with("/connect");

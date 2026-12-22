@@ -210,14 +210,14 @@ pub(crate) fn load(s: &mut State, catalog: &Value) {
         {
             continue;
         }
-        if entries.len() >= LIMIT && !entries.contains_key(&key) {
-            if let Some(oldest) = entries
+        if entries.len() >= LIMIT
+            && !entries.contains_key(&key)
+            && let Some(oldest) = entries
                 .iter()
                 .min_by_key(|(_, e)| e.started)
                 .map(|(k, _)| k.clone())
-            {
-                entries.remove(&oldest);
-            }
+        {
+            entries.remove(&oldest);
         }
         entries.insert(
             key.clone(),
@@ -237,10 +237,11 @@ pub(crate) fn load(s: &mut State, catalog: &Value) {
                 },
             };
             handle.update(move |s, _| {
-                if let Some(entry) = s.tool_logos.0.get_mut(&key) {
-                    if entry.started == now && entry.url == url.as_str() {
-                        entry.pixels = result;
-                    }
+                if let Some(entry) = s.tool_logos.0.get_mut(&key)
+                    && entry.started == now
+                    && entry.url == url.as_str()
+                {
+                    entry.pixels = result;
                 }
             });
         });

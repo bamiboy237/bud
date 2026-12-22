@@ -483,7 +483,9 @@ fn native_stitch_program_renders_all_four_effects_in_each_palette() {
                     "native effect not rendered: {kind:?}"
                 );
                 assert!(
-                    rgba.chunks_exact(4)
+                    rgba.as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|p| p[0])
                         .collect::<HashSet<_>>()
                         .len()

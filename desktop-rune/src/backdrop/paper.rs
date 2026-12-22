@@ -135,7 +135,7 @@ mod tests {
             rt.frame(0.);
             renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
             let rgba = target.read(&gpu.device);
-            let mask: Vec<u8> = rgba.chunks_exact(4).map(|px| px[0]).collect();
+            let mask: Vec<u8> = rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect();
             let low = *mask.iter().min().unwrap();
             let high = *mask.iter().max().unwrap();
             eprintln!("{id}: alpha {low}..{high}");

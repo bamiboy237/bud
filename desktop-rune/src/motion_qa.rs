@@ -235,8 +235,10 @@ fn icon_pixels(rt: &mut Runtime<State>) -> Vec<u8> {
 
 fn changed_pixels(before: &[u8], after: &[u8]) -> usize {
     before
-        .chunks_exact(4)
-        .zip(after.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count()
 }

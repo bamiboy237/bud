@@ -1725,8 +1725,10 @@ mod tests {
 
     #[test]
     fn revised_or_resolved_approval_does_not_resurrect_an_armed_confirmation() {
-        let mut state = State::default();
-        state.session = "primary".into();
+        let mut state = State {
+            session: "primary".into(),
+            ..Default::default()
+        };
         let original = json!({"approval_id":"first","args":{"body":"A"}});
         let other = json!({"approval_id":"second","args":{"body":"Keep"}});
         state.snapshot.pending_approvals = vec![original.clone(), other.clone()];
@@ -1736,8 +1738,10 @@ mod tests {
             .flags
             .extend([first.into(), second.into(), "unrelated".into()]);
         let apply = |state: &mut State, approvals| {
-            let mut snap = Snapshot::default();
-            snap.pending_approvals = approvals;
+            let snap = Snapshot {
+                pending_approvals: approvals,
+                ..Default::default()
+            };
             state.apply_event(
                 Event {
                     kind: "run.waiting".into(),

@@ -509,7 +509,7 @@ pub fn capture_backdrops(path: &Path) -> Result<(), Box<dyn Error>> {
             Some("theme-next")
         } else if frame == HOLD * 2 {
             Some("theme-previous")
-        } else if frame >= HOLD * 3 && frame <= HOLD * LAST && frame % HOLD == 0 {
+        } else if (HOLD * 3..=HOLD * LAST).contains(&frame) && frame % HOLD == 0 {
             Some("backdrop-next")
         } else if frame == HOLD * (LAST + 1) {
             Some("backdrop-previous")
@@ -790,10 +790,8 @@ pub fn capture_nitpick_pass(path: &Path) -> Result<(), Box<dyn Error>> {
                     return Err("Expected an acknowledged clipboard write".into());
                 }
             }
-            238 => {
-                if !rt.state.copied_blocks.is_empty() {
-                    return Err("Expected expired copy feedback".into());
-                }
+            238 if !rt.state.copied_blocks.is_empty() => {
+                return Err("Expected expired copy feedback".into());
             }
             _ => {}
         }

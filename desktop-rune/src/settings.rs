@@ -280,9 +280,7 @@ pub(crate) fn refresh(s: &State, resource: &'static str, t: Theme) -> El {
 
 pub fn loading(s: &State, resource: &'static str, t: Theme) -> El {
     let error = s.settings_errors.get(resource);
-    let title = if resource == "runtime" && s.settings_errors.get("runtime").is_some() {
-        "Unavailable"
-    } else if error.is_some() {
+    let title = if error.is_some() {
         "Unavailable"
     } else {
         "Loading…"
@@ -1231,6 +1229,42 @@ pub fn preview_memory(s: &mut State) {
     .expect("sample settings memory");
 }
 
+pub fn gate_preview(s: &mut State, scene: &str, dark: bool) {
+    match scene {
+        "general" => preview(s),
+        "appearance" => preview_appearance(s),
+        "accounts" => {
+            crate::onboarding::preview(s, "accounts");
+            s.setup_step = crate::onboarding::SetupStep::Key("MISTRAL_API_KEY".into());
+            s.fields.insert(
+                "MISTRAL_API_KEY".into(),
+                rune::TextEdit::new("synthetic-demo-only").secure(),
+            );
+            s.settings_errors.insert(
+                "MISTRAL_API_KEY".into(),
+                "Bud couldn’t verify this key. Check it and try again.".into(),
+            );
+        }
+        "integrations" => {
+            preview_integrations(s);
+            #[cfg(debug_assertions)]
+            if std::env::var_os("BUD_PREVIEW_LOGOS").is_some() {
+                s.store("connections/catalog", json!({"apps":[
+                    {"toolkit":"gmail","name":"Gmail","logo_url":"https://logos.composio.dev/api/gmail"},
+                    {"toolkit":"googlecalendar","name":"Google Calendar","logo_url":"https://logos.composio.dev/api/googlecalendar"}
+                ],"query":""}));
+            }
+            s.settings_errors.insert(
+                "connection-gmail".into(),
+                "Couldn’t connect Gmail. Try again.".into(),
+            );
+        }
+        _ => unreachable!(),
+    }
+    s.docs.entry("settings").or_insert_with(|| json!({}))["appearance"]["mode"] =
+        json!(if dark { "dark" } else { "light" });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1897,40 +1931,4 @@ mod tests {
         assert!(rt.find("memory-one").is_some());
         assert!(rt.find("memory-note").is_none());
     }
-}
-
-pub fn gate_preview(s: &mut State, scene: &str, dark: bool) {
-    match scene {
-        "general" => preview(s),
-        "appearance" => preview_appearance(s),
-        "accounts" => {
-            crate::onboarding::preview(s, "accounts");
-            s.setup_step = crate::onboarding::SetupStep::Key("MISTRAL_API_KEY".into());
-            s.fields.insert(
-                "MISTRAL_API_KEY".into(),
-                rune::TextEdit::new("synthetic-demo-only").secure(),
-            );
-            s.settings_errors.insert(
-                "MISTRAL_API_KEY".into(),
-                "Bud couldn’t verify this key. Check it and try again.".into(),
-            );
-        }
-        "integrations" => {
-            preview_integrations(s);
-            #[cfg(debug_assertions)]
-            if std::env::var_os("BUD_PREVIEW_LOGOS").is_some() {
-                s.store("connections/catalog", json!({"apps":[
-                    {"toolkit":"gmail","name":"Gmail","logo_url":"https://logos.composio.dev/api/gmail"},
-                    {"toolkit":"googlecalendar","name":"Google Calendar","logo_url":"https://logos.composio.dev/api/googlecalendar"}
-                ],"query":""}));
-            }
-            s.settings_errors.insert(
-                "connection-gmail".into(),
-                "Couldn’t connect Gmail. Try again.".into(),
-            );
-        }
-        _ => unreachable!(),
-    }
-    s.docs.entry("settings").or_insert_with(|| json!({}))["appearance"]["mode"] =
-        json!(if dark { "dark" } else { "light" });
 }
