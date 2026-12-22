@@ -711,9 +711,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
         12..18 => "Good afternoon",
         _ => "Good evening",
     };
-    let owner = string(s.doc("settings"), "owner_name")
-        .split_whitespace()
-        .next();
+    let owner = string(s.doc("settings"), "owner_name").trim();
+    let owner = (!owner.is_empty()).then_some(owner);
     let greeting = field(home, "greeting")
         .map(str::to_owned)
         .unwrap_or_else(|| {
@@ -2727,4 +2726,23 @@ fn malformed_queue_items_never_offer_unaddressable_or_duplicate_review_controls(
         queue.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
         vec!["approval:file", "setup:mail", "routine:actual"]
     );
+}
+
+#[test]
+fn home_uses_the_full_name_the_owner_chose() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.docs.get_mut("settings").unwrap()["owner_name"] = json!("  Guy Robert  ");
+            s.docs.insert("home", json!({}));
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    assert!(rt.elements().iter().any(|el| {
+        el.text
+            .as_deref()
+            .is_some_and(|text| text.ends_with(", Guy Robert"))
+    }));
 }
