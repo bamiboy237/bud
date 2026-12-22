@@ -109,6 +109,11 @@ fn nav_icon(
         icon_button(title, mark, t, active)
     }
     .press_on_return()
+    // The selected route is a no-op; its pointer press must not blur a field
+    // (including a secure key or private takeover input) either.
+    .preserve_focus_on_press(
+        s.page == page && (page == Page::Settings || page == Page::Browser && !s.onboarding_open),
+    )
     .on_press(move |s: &mut State, tx: &mut Tx| {
         // Reselecting Browser or Settings is not Refresh or Back. Keep
         // unsent fields and the current surface until an explicit departure.
@@ -977,6 +982,9 @@ mod tests {
                 rt.frame(0.0);
                 assert!(rt.presented("browser-preview").is_some());
                 let preview = rt.presented("browser-preview").unwrap().0;
+                rt.update(|_, tx| tx.focus("browser-address", true));
+                rt.frame(0.0);
+                assert_eq!(rt.presented_focus_key(), Some("browser-address"));
                 for _ in 0..4 {
                     rt.click("Browser");
                     rt.frame(0.016);
@@ -986,6 +994,7 @@ mod tests {
                         "https://example.com/unfinished"
                     );
                     assert_eq!(rt.state.field("browser-input"), "Synthetic unsent input");
+                    assert_eq!(rt.presented_focus_key(), Some("browser-address"));
                     assert_eq!(rt.presented("browser-preview").unwrap().0, preview);
                     assert!(rt.find("Resume").is_some());
                 }
@@ -1017,6 +1026,8 @@ mod tests {
             assert!(!original.is_empty());
             assert!(rt.find(key).is_some());
             let error = rt.state.settings_errors[key].clone();
+            rt.click(key);
+            assert_eq!(rt.presented_focus_key(), Some(key));
             for _ in 0..3 {
                 rt.click("Settings");
                 rt.frame(0.016);
@@ -1024,7 +1035,19 @@ mod tests {
                 assert_eq!(rt.state.field(key), original);
                 assert_eq!(rt.state.settings_errors[key], error);
                 assert!(rt.find(key).is_some());
+                assert_eq!(rt.presented_focus_key(), Some(key));
             }
+            // The selected rail never stole the secure editor's keyboard focus.
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.016);
+            assert!(rt.state.field(key).is_empty());
+            assert!(rt.find(key).is_none());
+            // Restore the fixture to check the independent explicit Back path.
+            rt.update(|s, _| settings::gate_preview(s, "accounts", false));
+            rt.frame(0.016);
             // Explicit Back still discards the secure input and returns to the host page.
             rt.click("account-access-done");
             rt.frame(0.016);
