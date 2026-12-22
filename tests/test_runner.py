@@ -5,12 +5,42 @@ from pydantic_ai.exceptions import ModelServerError
 from pydantic_ai.messages import ModelResponse, ToolCallPart, ToolReturnPart
 
 from bud.core.controls import approval_text
+from bud.core.projection import report_text
 from bud.core.runner import DecisionRejected, UnknownApproval
 from bud.gateway.registry import Registry
 from bud.gateway.router import Gateway
 from bud.harness.ask import AskAnswer
 from bud.photon_ui import action_preview
 from tests.runner_support import create_note, reply, running_bud, scripted_model
+
+
+@pytest.mark.parametrize("summary", ["Saved report.md.", "Saved: report.md", "Saved report.md"])
+def test_report_repeats_exact_saved_artifact_only_once(summary):
+    report = {"outcome": "delivered", "summary": summary, "saved": ["report.md"]}
+    text = report_text(report)
+    assert text == "Delivered (job's own report, not checked).\nSaved: report.md"
+
+
+def test_report_retains_distinct_job_claims_and_tool_recorded_artifacts():
+    text = report_text(
+        {
+            "outcome": "partly_delivered",
+            "summary": "Saved report.md. Still waiting for feedback.",
+            "saved": ["report.md"],
+            "missing": ["Feedback"],
+            "notes": ["Reviewer unavailable"],
+            "checked": True,
+        }
+    )
+    assert text == (
+        "Partly delivered. Saved report.md. Still waiting for feedback.\n"
+        "Missing: Feedback\nJob notes: Reviewer unavailable\nSaved: report.md"
+    )
+    # A model can't make an unsupported saved claim authoritative just by wording it this way.
+    assert report_text(
+        {"outcome": "delivered", "summary": "Saved other.md.", "saved": ["report.md"]}
+    ) == ("Delivered (job's own report, not checked). Saved other.md.\nSaved: report.md")
+
 
 QUESTIONS = {
     "questions": [

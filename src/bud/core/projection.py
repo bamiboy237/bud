@@ -203,13 +203,25 @@ OUTCOME_WORDS = {
 def report_text(report: dict) -> str:
     job = JobReport.model_validate(report)
     label = OUTCOME_WORDS[job.outcome] + ("" if job.checked else " (job's own report, not checked)")
-    lines = [f"{label}. {job.summary}"]
+    # The model's summary and the tool-recorded artifacts are different evidence.
+    # If the entire summary merely repeats the exact saved list, keep the
+    # authoritative saved line once; never drop other claims or the check caveat.
+    summary = job.summary.strip()
+    saved = ", ".join(job.saved)
+    if saved and summary in {
+        f"Saved {saved}",
+        f"Saved {saved}.",
+        f"Saved: {saved}",
+        f"Saved: {saved}.",
+    }:
+        summary = ""
+    lines = [f"{label}." + (f" {summary}" if summary else "")]
     if job.missing:
         lines.append("Missing: " + "; ".join(job.missing))
     if job.notes:
         lines.append("Job notes: " + "; ".join(job.notes))
-    if job.saved:
-        lines.append("Saved: " + ", ".join(job.saved))
+    if saved:
+        lines.append("Saved: " + saved)
     return "\n".join(lines)
 
 
