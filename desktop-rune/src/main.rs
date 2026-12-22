@@ -40,7 +40,7 @@ use rune::render::{cpu_boot, write_png};
 use rune::{App, AppSpec, Cx, El, Env, Key, KeyEvent, Runtime, ScrollSpec, TextEdit, Tx, col, row};
 #[cfg(test)]
 use state::string;
-use state::{Page, State, items};
+use state::{Page, State};
 use theme::{
     BODY, ICON_CLOCK, ICON_SLIDERS, META, TITLE, Theme, button, icon_button, label, space,
 };
@@ -132,11 +132,12 @@ fn nav_icon(
         control = control.border(1.0, t.ink);
     }
     if page == Page::Routines {
-        let list = items(&s.doc("routines")["routines"]);
-        let n = if list.is_empty() {
-            s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
-        } else {
+        // An authoritative empty collection means no reviews. Home's summary
+        // is a fallback only until the routine inventory has been hydrated.
+        let n = if let Some(list) = s.doc("routines")["routines"].as_array() {
             list.iter().filter(|r| routines::needs_review(r)).count() as u64
+        } else {
+            s.doc("home")["routines_badge"].as_u64().unwrap_or(0)
         };
         if n > 0 {
             let status = format!(
@@ -1030,6 +1031,37 @@ mod tests {
                 geometry
             );
         }
+    }
+
+    #[test]
+    fn routine_rail_badge_uses_loaded_inventory_even_when_empty() {
+        let mut rt = app()
+            .init(|| {
+                let mut s = State::default();
+                routines::preview(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        assert!(rt.find("pending-routines").is_some());
+        let rail = rt.presented("Routines").unwrap().0;
+        rt.update(|s, _| {
+            s.docs
+                .insert("routines", serde_json::json!({"routines":[]}));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("pending-routines").is_none());
+        assert_eq!(rt.presented("Routines").unwrap().0, rail);
+        rt.update(|s, _| {
+            s.docs.remove("routines");
+        });
+        rt.frame(0.0);
+        assert!(
+            rt.find("pending-routines").is_some(),
+            "retain the summary fallback before hydration"
+        );
+        assert_eq!(rt.presented("Routines").unwrap().0, rail);
     }
 
     #[test]
