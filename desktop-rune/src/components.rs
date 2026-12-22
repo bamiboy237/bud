@@ -1067,6 +1067,14 @@ impl RenderCtx<'_> {
                         .items_center()
                         .child(
                             inline(if picked { "Selected" } else { "Select" }, t)
+                                .key(format!("{group_key}-select-{idx}"))
+                                .label(format!(
+                                    "{} {}",
+                                    if picked { "Deselect" } else { "Select" },
+                                    photo.path
+                                ))
+                                .checked(picked)
+                                .press_on_return()
                                 .h(24.0)
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
                                     st.choices
@@ -1086,11 +1094,12 @@ impl RenderCtx<'_> {
                         .child(space())
                         .child(
                             crate::theme::catalog_ghost_icon(
-                                "Open",
-                                "Open file",
+                                format!("{group_key}-open-{idx}"),
+                                format!("Open {}", photo.path),
                                 "external-link",
                                 t,
                             )
+                            .press_on_return()
                             .disabled(self.state.busy)
                             .on_press(
                                 move |st: &mut State, tx: &mut Tx| {
@@ -1106,11 +1115,12 @@ impl RenderCtx<'_> {
                         )
                         .child(
                             crate::theme::catalog_ghost_icon(
-                                "Reveal",
-                                "Show in Finder",
+                                format!("{group_key}-reveal-{idx}"),
+                                format!("Show {} in Finder", photo.path),
                                 "folder-open",
                                 t,
                             )
+                            .press_on_return()
                             .disabled(self.state.busy)
                             .on_press(
                                 move |st: &mut State, tx: &mut Tx| {

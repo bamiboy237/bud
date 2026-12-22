@@ -711,6 +711,26 @@ pub(crate) fn photo_review_key(s: &State, group: &str) -> String {
     format!("share-{}-{group}", s.session)
 }
 
+fn photos_back(key: &str, t: Theme) -> El {
+    let handoff = key.to_owned();
+    catalog_ghost_icon(
+        format!("{key}-back"),
+        "Back to selected photos",
+        "chevron-left",
+        t,
+    )
+    .press_on_return()
+    .on_press(move |st: &mut State, tx: &mut Tx| {
+        // Return to the original selection. The exact path selection and
+        // the manual draft remain unchanged unless Cancel was requested.
+        st.flags.remove(&handoff);
+        st.flags.remove(&format!("{handoff}-cancelled"));
+        let review = format!("{handoff}-review");
+        tx.focus(&review, true);
+        tx.scroll_into_view(review);
+    })
+}
+
 pub fn photo_handoff(
     s: &State,
     group: &str,
@@ -734,20 +754,35 @@ pub fn photo_handoff(
         let review = button(format!("Review {count}"), t, false)
             .key(format!("{key}-review"))
             .disabled(paths.is_empty())
-            .on_press(move |st: &mut State| {
+            .press_on_return()
+            .on_press(move |st: &mut State, tx: &mut Tx| {
+                st.flags.remove(&format!("{open}-cancelled"));
                 st.flags.insert(open.clone());
+                let back = format!("{open}-back");
+                tx.focus(&back, true);
+                tx.scroll_into_view(back);
             });
         if s.flags.contains(&format!("{key}-cancelled")) {
             return card(t)
-                .max_w(432.0)
-                .padding(10.0)
+                .key(format!("{key}-cancelled-card"))
+                .w_full()
+                .max_w(520.0)
+                .padding(12.0)
                 .gap(8.0)
-                .child(heading(
-                    catalog_icon("image", t.icon.md, t.secondary),
-                    "Nothing was sent",
-                    t,
-                ))
-                .child(review);
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(photos_back(&key, t))
+                        .child(
+                            label("Nothing was sent", CARD_HEAD, t.ink)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
+                        ),
+                )
+                .child(row().w_full().justify_end().child(review));
         }
         return review;
     }
@@ -757,79 +792,185 @@ pub fn photo_handoff(
     let mut body = card(t)
         .key(key.clone())
         .w_full()
-        .max_w(432.0)
-        .radius(13.0)
-        .padding(10.0)
-        .gap(7.0)
-        .child(heading(
-            icon(ICON_USER, t.secondary),
-            &format!("Share {count} manually"),
-            t,
-        ))
+        .max_w(520.0)
+        .padding(12.0)
+        .gap(8.0)
         .child(
-            input(s, recipient.clone(), "Recipient", t)
-                .single_line()
-                .max_len(160)
-                .w_full(),
+            row()
+                .key(format!("{key}-heading"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(photos_back(&key, t))
+                .child(
+                    label(format!("Share {count} manually"), CARD_HEAD, t.ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                ),
         )
         .child(
-            input(s, channel.clone(), "Email or messaging app", t)
-                .single_line()
-                .max_len(100)
-                .w_full(),
+            row()
+                .key(format!("{key}-envelope"))
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(label("Recipient", META, t.secondary))
+                        .child(
+                            input(s, recipient.clone(), "Recipient", t)
+                                .single_line()
+                                .max_len(160)
+                                .w_full(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(label("Channel", META, t.secondary))
+                        .child(
+                            input(s, channel.clone(), "Email or messaging app", t)
+                                .single_line()
+                                .max_len(100)
+                                .w_full(),
+                        ),
+                ),
         );
-    for files in paths.chunks(3) {
-        let mut grid = row().w_full().gap(6.0);
-        for path in files {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            grid = grid.child(
-                col()
-                    .grow(1.0)
-                    .w(0.0)
-                    .min_w(0.0)
-                    .h(90.0)
-                    .center()
-                    .gap(6.0)
-                    .radius(6.0)
-                    .fill(t.well)
-                    .child(catalog_icon("image", t.icon.md, t.secondary))
-                    .child(label(name, META, t.secondary).max_w(110.0).truncate_fade()),
-            );
-        }
-        for _ in files.len()..3 {
-            grid = grid.child(col().grow(1.0).w(0.0));
-        }
-        body = body.child(grid);
+    // These are exact workspace paths, not rendered images. Present a real
+    // file list and allow the person to inspect them in their chosen apps.
+    let mut files = col()
+        .key(format!("{key}-file-list"))
+        .w_full()
+        .max_h(if t.short_viewport { 132.0 } else { 224.0 })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_edge_fade(16.0)
+        .gap(4.0);
+    if paths.is_empty() {
+        files = files.child(label("No photos selected", META, t.secondary));
+    }
+    for (index, path) in paths.iter().enumerate() {
+        let open_path = path.clone();
+        let reveal_path = path.clone();
+        let locked = s.busy || s.approval_in_flight.is_some();
+        files = files.child(
+            row()
+                .key(format!("{key}-file-{index}"))
+                .w_full()
+                .min_h(36.0)
+                .items_center()
+                .gap(4.0)
+                .radius(t.radius.sm)
+                .fill(t.well)
+                .px(8.0)
+                .py(2.0)
+                .child(
+                    label(path, META, t.ink)
+                        .key(format!("{key}-path-{index}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .selectable(true),
+                )
+                .child(
+                    catalog_ghost_icon(
+                        format!("{key}-open-{index}"),
+                        format!("Open {path}"),
+                        "external-link",
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(locked)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::OpenWorkspaceFile {
+                                path: open_path.clone(),
+                            },
+                        );
+                    }),
+                )
+                .child(
+                    catalog_ghost_icon(
+                        format!("{key}-reveal-{index}"),
+                        format!("Show {path} in Finder"),
+                        "folder-open",
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(locked)
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::RevealInFinder {
+                                path: reveal_path.clone(),
+                            },
+                        );
+                    }),
+                ),
+        );
     }
     body = body
-        .child(rune::auto_grow(
-            input(s, caption.clone(), "Caption", t)
-                .max_len(2000)
-                .w_full(),
-            2,
-            6,
-        ))
-        .child(hairline(t));
+        .child(
+            col()
+                .key(format!("{key}-files"))
+                .w_full()
+                .gap(4.0)
+                .child(label("Selected files", META, t.secondary))
+                .child(files),
+        )
+        .child(
+            col()
+                .key(format!("{key}-caption-field"))
+                .w_full()
+                .gap(4.0)
+                .child(label("Caption", META, t.secondary))
+                .child(
+                    rune::auto_grow(
+                        input(s, caption.clone(), "Caption", t)
+                            .max_len(2000)
+                            .wrap_anywhere()
+                            .w_full(),
+                        1,
+                        if t.short_viewport { 3 } else { 6 },
+                    )
+                    .key(format!("{key}-caption-viewport"))
+                    .scroll_edge_fade(16.0),
+                ),
+        );
     let copied = format!("{key}-copy");
     let cancel_copy = copied.clone();
     let fields = [recipient, channel, caption.clone()];
     body.child(
         row()
+            .key(format!("{key}-actions"))
             .w_full()
-            .flex_wrap()
-            .justify_end()
+            .items_center()
             .gap(8.0)
             .child(
                 catalog_ghost_icon(format!("{key}-cancel"), "Cancel photo handoff", "x", t)
-                    .on_press(move |st: &mut State| {
+                    .press_on_return()
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
                         st.flags.remove(&open);
                         st.flags.insert(format!("{open}-cancelled"));
                         for field in &fields {
                             st.fields.remove(field);
                         }
                         st.clear_copied(&cancel_copy);
+                        tx.focus(format!("{open}-back"), true);
                     }),
             )
+            .child(crate::theme::space())
             .child(
                 copy_icon(s, &copied, "Copy caption", t)
                     .key(copied.clone())
@@ -1037,5 +1178,164 @@ fn calendar_review_keeps_exact_description_scrollable_and_decisions_visible() {
             rt.state.snapshot.pending_approvals[0]["args"]["description"],
             text
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_photo_handoff_returns_to_selection_without_inventing_a_send() {
+    let group = "saturday-photos-1";
+    let key = "share-preview-saturday-photos-1";
+    let long_path = "Saturday/International research event/".to_owned() + &"x".repeat(100) + ".jpg";
+    for size in [(720., 510.), (1120., 780.)] {
+        for mode in ["light", "dark"] {
+            let long = long_path.clone();
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_photo_review(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"] =
+                        json!({"theme":"studio","mode":mode});
+                    s.snapshot.surfaces[0]["root"]["items"][0]["path"] = json!(long);
+                    s.choices.insert(
+                        "saturday-photos-1".into(),
+                        vec![
+                            s.snapshot.surfaces[0]["root"]["items"][0]["path"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                            "Saturday/IMG_0006.jpg".into(),
+                        ],
+                    );
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let selected = rt.state.choices[group].clone();
+            let caption = rt.state.field(&format!("{key}-caption")).to_owned();
+            assert!(rt.find(&format!("{key}-path-0")).is_some());
+            let nodes = rt.accessibility_tree();
+            assert!(
+                nodes
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(format!("Open {long_path}").as_str()))
+            );
+            assert!(nodes.nodes.iter().any(|(_,n)|n.label()==Some(format!("Show {long_path} in Finder").as_str())));
+            let [_, hy, _, hh] = rt.presented(&format!("{key}-heading")).unwrap().0;
+            let [_, cy, _, ch] = rt.presented(&format!("{key}-copy")).unwrap().0;
+            assert!(hy >= 0. && hy + hh < cy && cy + ch <= size.1);
+            if let Ok(dir) = std::env::var("BUD_PHOTO_PROOF_DIR") {
+                rt.set_viewport(size, 2.0);
+                let pixels =
+                    crate::cpu_frame(&mut rt, (size.0 as u32 * 2, size.1 as u32 * 2)).unwrap();
+                rune::render::write_png(
+                    &std::path::Path::new(&dir).join(format!("photo-review-{mode}-{}.png", size.0)),
+                    size.0 as u32 * 2,
+                    size.1 as u32 * 2,
+                    &pixels,
+                )
+                .unwrap();
+                rt.set_viewport(size, 1.0);
+                rt.frame(0.0);
+            }
+            rt.window_focus(true);
+            rt.update(|_, tx| tx.focus(format!("{key}-back"), true));
+            rt.frame(0.0);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(!rt.state.flags.contains(key));
+            assert!(rt.find(&format!("{group}-select-2")).is_some());
+            assert_eq!(rt.state.choices[group], selected);
+            assert_eq!(rt.state.field(&format!("{key}-caption")), caption);
+            assert_eq!(
+                rt.presented_focus_key(),
+                Some(format!("{key}-review").as_str())
+            );
+            rt.update(|_, tx| {
+                tx.scroll_into_view(format!("{group}-select-2"));
+                tx.focus(format!("{group}-select-2"), true);
+            });
+            rt.frame(0.0);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+            assert!(rt.state.choices[group].contains(&"Saturday/IMG_0003.jpg".to_owned()));
+            assert_eq!(rt.state.choices[group].len(), 3);
+            rt.update(|_, tx| tx.scroll_into_view(format!("{key}-review")));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.click(&format!("{key}-review"));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.state.flags.contains(key));
+            assert!(rt.find(&format!("{key}-path-2")).is_some());
+            assert_eq!(rt.state.field(&format!("{key}-caption")), caption);
+            let selected = rt.state.choices[group].clone();
+            rt.click(&format!("{key}-cancel"));
+            rt.frame(0.0);
+            assert!(rt.state.flags.contains(&format!("{key}-cancelled")));
+            assert_eq!(rt.state.choices[group], selected);
+            assert!(rt.state.field(&format!("{key}-caption")).is_empty());
+            rt.click(&format!("{key}-back"));
+            rt.frame(0.0);
+            assert!(!rt.state.flags.contains(&format!("{key}-cancelled")));
+            assert!(rt.find(&format!("{group}-select-2")).is_some());
+            assert_eq!(rt.state.choices[group], selected);
+            assert!(!rt.state.sending && rt.state.snapshot.pending_approvals.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn selected_photo_list_scrolls_in_short_windows_and_preserves_each_exact_path() {
+    let key = "share-preview-saturday-photos-1";
+    for mode in ["light", "dark"] {
+        for theme in ["studio", "paper", "stone"] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_photo_review(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"] =
+                        json!({"theme":theme,"mode":mode});
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let list = format!("{key}-file-list");
+            let [x, y, w, h] = rt.presented(&list).unwrap().0;
+            assert!(h <= 132.);
+            assert_eq!(rt.scroll_at_bottom(&list), Some(false));
+            rt.wheel(x + w / 2., y + h / 2., -20000.);
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.scroll_at_bottom(&list), Some(true));
+            let [_, py, _, ph] = rt.presented(&format!("{key}-path-5")).unwrap().0;
+            assert!(py + ph <= y + h + 1.);
+            let [_, hy, _, hh] = rt.presented(&format!("{key}-heading")).unwrap().0;
+            let [_, cy, _, ch] = rt.presented(&format!("{key}-copy")).unwrap().0;
+            assert!(hy >= 0. && hy + hh < cy && cy + ch <= 510.);
+            assert_eq!(
+                rt.state.snapshot.surfaces[0]["root"]["items"][5]["path"],
+                "Saturday/IMG_0006.jpg"
+            );
+            assert!(!rt.state.sending && rt.state.snapshot.pending_approvals.is_empty());
+        }
     }
 }
