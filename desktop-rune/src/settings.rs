@@ -290,7 +290,14 @@ pub fn loading(s: &State, resource: &'static str, t: Theme) -> El {
         title,
         error.map_or("", String::as_str),
         refresh(s, resource, t),
-        t,
+        Theme {
+            secondary: if error.is_some() {
+                t.error
+            } else {
+                t.secondary
+            },
+            ..t
+        },
     )
 }
 
@@ -543,7 +550,14 @@ fn general(s: &State, t: Theme) -> El {
                 .get("runtime")
                 .map_or("Loading…", String::as_str),
             refresh(s, "runtime", t),
-            t,
+            Theme {
+                secondary: if s.settings_errors.contains_key("runtime") {
+                    t.error
+                } else {
+                    t.secondary
+                },
+                ..t
+            },
         )
     };
     col()
