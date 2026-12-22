@@ -95,11 +95,11 @@ fn composer_send(
 }
 
 // A pointer release belongs to the control that was pressed down. A
-// disabled Send pressed during preedit must not inherit the ready-to-send
-// handler if the native input method commits on focus loss before release.
-fn composer_send_intent(button: El, composing: bool) -> El {
+// disabled action must not inherit the ready handler if the native input
+// method commits on focus loss (or a request settles) before release.
+fn committed_input_intent(button: El, blocked: bool) -> El {
     let shell = row()
-        .key(if composing {
+        .key(if blocked {
             "send-ime-composing"
         } else {
             "send-ime-ready"
@@ -107,7 +107,7 @@ fn composer_send_intent(button: El, composing: bool) -> El {
         .size(32.0, 32.0)
         .shrink_by(0.0)
         .child(button);
-    if composing {
+    if blocked {
         // The unavailable control should keep the editing field focused, too.
         shell
             .preserve_focus_on_press(true)
@@ -523,7 +523,7 @@ pub fn view(s: &State, t: Theme, viewport_width: f32, viewport_height: f32) -> E
         let id = format!("approval:{approval}");
         if s.snoozed.contains(&id) {
             timeline = timeline
-                .child(restore(id, "Review snoozed request", t).key(format!("review-{approval}")));
+                .child(restore(id, "snoozed review request", t).key(format!("review-{approval}")));
         } else if !ReviewLane::accepts(card) {
             timeline = timeline.child(
                 col()
@@ -560,6 +560,7 @@ pub fn view(s: &State, t: Theme, viewport_width: f32, viewport_height: f32) -> E
         timeline = timeline.child(frame);
     }
     if s.snapshot.run_active
+        && s.stream_error.is_none()
         && s.review_execution.is_empty()
         && !crate::file_flow::has_active_surface(s)
         && s.stream.is_empty()
@@ -596,7 +597,9 @@ pub fn view(s: &State, t: Theme, viewport_width: f32, viewport_height: f32) -> E
     }
     if s.stream_error.is_some() {
         timeline = timeline.child(
-            label("Reconnecting to this conversation…", META, t.secondary).key("chat-reconnecting"),
+            label("Reconnecting…", META, t.secondary)
+                .key("chat-reconnecting")
+                .role("status"),
         );
     }
     let mut root = col().w_full().min_h(0.0).grow(1.0).items_center();
@@ -782,22 +785,32 @@ fn attachment(file: &Value, t: Theme) -> El {
         .help(format!("Open {name}"))
         .press_on_return()
         .child(icon(ICON_FILE, t.secondary).shrink_by(0.0))
-        .child(label(&name, META, t.prose).min_w(0.0).truncate_fade())
+        .child(label(&name, META, t.prose).min_w(0.0).truncate_middle())
         .on_press(move |s: &mut State| s.open_attachment(&id, &name))
 }
 
 fn restore(id: String, title: &str, t: Theme) -> El {
-    inline(&format!("Restore · {title}"), t)
-        .key(format!("chat-restore-{id}"))
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            dispatch(
-                s,
-                tx,
-                ComponentAction::RestoreItem {
-                    item_id: id.clone(),
-                },
-            );
-        })
+    inline(
+        &format!(
+            "Restore {}",
+            if title.trim().is_empty() {
+                "item"
+            } else {
+                title
+            }
+        ),
+        t,
+    )
+    .key(format!("chat-restore-{id}"))
+    .on_press(move |s: &mut State, tx: &mut Tx| {
+        dispatch(
+            s,
+            tx,
+            ComponentAction::RestoreItem {
+                item_id: id.clone(),
+            },
+        );
+    })
 }
 
 const TASK_FETCH_ERROR: &str = "Couldn’t load this task.";
@@ -968,7 +981,7 @@ fn update_queue(s: &mut State, session: &str, id: &str, field: &str, remove: boo
         return;
     }
     let text = s.field(field).trim().to_owned();
-    if !remove && text.is_empty() {
+    if !remove && (text.is_empty() || s.field_is_composing(field)) {
         return;
     }
     let (method, body, confirmed) = if remove {
@@ -977,16 +990,36 @@ fn update_queue(s: &mut State, session: &str, id: &str, field: &str, remove: boo
         (Method::PATCH, Some(json!({"text": text})), "edited")
     };
     let key = field.to_owned();
+    let session = session.to_owned();
+    let id = id.to_owned();
     s.mutate(
         method,
         format!("sessions/{session}/queue/{id}"),
         body,
         None,
-        move |s, result, _| {
+        move |s, result, tx| {
             if result[confirmed] != true {
                 s.error = Some("This message is no longer queued.".into());
-            } else if remove || s.field(&key).trim() == text {
+            } else if remove || (s.field(&key).trim() == text && !s.field_is_composing(&key)) {
+                // An acknowledgement may close the exact editor, but cannot
+                // steal focus from new input or a view opened in the meantime.
+                let still_in_row = s.session == session
+                    && s.page == Page::Chat
+                    && tx.focus_within(&format!("queue-message-{id}"));
                 s.fields.remove(&key);
+                if still_in_row {
+                    let row_exists = s
+                        .snapshot
+                        .queued_messages
+                        .iter()
+                        .any(|item| string(item, "message_id") == id);
+                    let ring = tx.focus_visible();
+                    if remove || !row_exists {
+                        tx.focus("draft", ring);
+                    } else {
+                        tx.focus(format!("queue-edit-{id}"), ring);
+                    }
+                }
             }
         },
     );
@@ -1007,10 +1040,35 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
         let escape_key = key.clone();
         let edit_button = format!("queue-edit-{id}");
         let escape_button = edit_button.clone();
-        let field = crate::theme::input(s, &key, "Edit queued message", t).max_len(100_000);
+        let field = crate::theme::input(s, &key, "Edit queued message", t)
+            .wrap_anywhere()
+            .max_len(100_000);
+        let composing = s.field_is_composing(&key);
+        let enabled =
+            !s.busy && !composing && !s.field(&key).trim().is_empty() && s.field(&key) != original;
+        let save = crate::theme::catalog_ghost_icon(
+            format!("queue-save-{id}"),
+            "Save queued message",
+            "check",
+            Theme {
+                secondary: if enabled { t.secondary } else { t.disabled_ink },
+                ..t
+            },
+        )
+        .press_on_return()
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
+        .disabled(!enabled);
+        let save = if enabled {
+            save.on_press(move |s: &mut State| update_queue(s, &session, &id, &save_key, false))
+        } else {
+            save.help("")
+                .hover_fill(rune::Color::TRANSPARENT)
+                .press_fill(rune::Color::TRANSPARENT)
+        };
         bar = bar
             .on_key_preview(move |s: &mut State, event, tx| {
-                if event.key == Key::Escape && !s.busy {
+                if event.key == Key::Escape && !s.busy && !s.field_is_composing(&escape_key) {
                     s.fields.remove(&escape_key);
                     tx.focus(&escape_button, true);
                     return true;
@@ -1018,17 +1076,7 @@ fn queued_message(s: &State, item: &Value, t: Theme) -> El {
                 false
             })
             .child(auto_grow(field, 1, 3).w(0.0).grow(1.0).min_w(0.0))
-            .child(
-                crate::theme::catalog_ghost_icon(
-                    format!("queue-save-{id}"),
-                    "Save queued message",
-                    "check",
-                    t,
-                )
-                .press_on_return()
-                .disabled(s.busy || s.field(&key).trim().is_empty() || s.field(&key) == original)
-                .on_press(move |s: &mut State| update_queue(s, &session, &id, &save_key, false)),
-            )
+            .child(committed_input_intent(save, !enabled))
             .child(
                 crate::theme::catalog_ghost_icon(
                     format!("queue-cancel-{key}"),
@@ -1174,7 +1222,7 @@ fn receipt_group(s: &State, turn: &str, receipts: &[&Value], t: Theme) -> El {
         .max()
         .map(|when| {
             when.with_timezone(&chrono::Local)
-                .format("%b %-d · %-I:%M %p")
+                .format("%b %-d, %-I:%M %p")
                 .to_string()
         });
     let title = format!("{} actions confirmed", receipts.len());
@@ -1375,7 +1423,6 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
         ),
     };
     let needs_account = needs_account && !s.needs_onboarding;
-    let paused = s.snapshot.queue_paused && !s.snapshot.queued_messages.is_empty();
     let action = needs_account.then(|| {
         inline("Model access", t)
             .key("run-failure-recovery")
@@ -1386,7 +1433,7 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
                 tx.focus("manage-accounts", true);
             })
     });
-    let mut card = col()
+    let card = col()
         .key("run-failure")
         .label(title)
         .w_full()
@@ -1396,16 +1443,6 @@ fn failed_run(s: &State, t: Theme) -> Option<El> {
         .fill(t.rose_bg)
         .child(label(title, LABEL, t.error).wrap_anywhere())
         .child(label(advice, META, t.secondary).wrap_anywhere());
-    if paused {
-        card = card.child(
-            label(
-                "Later messages are paused. Resume when you’re ready.",
-                META,
-                t.secondary,
-            )
-            .wrap_anywhere(),
-        );
-    }
     Some(card.children(action.map(|action| row().child(action))))
 }
 
@@ -1444,7 +1481,7 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
         s.send_motion_until.map(|_| s.send_motion_token),
         t,
     );
-    let send = composer_send_intent(
+    let send = committed_input_intent(
         if enabled {
             button.on_press(State::send_message)
         } else {
@@ -1467,7 +1504,15 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                 .key("queued-messages")
                 .w_full()
                 .gap(4.0)
-                .child(label("Queued", META, t.secondary).key("queued-heading"))
+                .child(
+                    label(
+                        if paused { "Queue paused" } else { "Queued" },
+                        META,
+                        t.secondary,
+                    )
+                    .key("queued-heading")
+                    .role("status"),
+                )
                 .children(queue.iter().map(|item| queued_message(s, item, t))),
         );
     }
@@ -1788,7 +1833,7 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(controls.child(composer_send_intent(
+        .child(controls.child(committed_input_intent(
             {
                 let button =
                     composer_send("send-custom-answer", "Send answer", enabled, false, None, t);
@@ -1808,6 +1853,7 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
 struct MarkdownInline {
     text: String,
     spans: Vec<Span>,
+    strikes: Vec<(usize, usize, Option<rune::Color>)>,
     links: Vec<Link>,
 }
 
@@ -1817,6 +1863,7 @@ impl MarkdownInline {
             .min_w(0.0)
             .wrap_anywhere()
             .spans(self.spans)
+            .strikes(self.strikes)
             .selectable(true);
         if !self.links.is_empty() {
             let mut targets = Vec::with_capacity(self.links.len());
@@ -1899,18 +1946,26 @@ fn flush_markdown(
         let marker = list.marker.take().unwrap_or_default();
         // Wrapped lines and additional paragraphs stay aligned with their
         // own content, never with the bullet or outer list.
+        // Checklist markers are facts supplied by the message, not controls.
+        let state = match marker.as_str() {
+            "☑" => Some("Completed task"),
+            "☐" => Some("Incomplete task"),
+            _ => None,
+        };
+        let mut marker = label(marker, BODY, t.secondary)
+            .w(list.marker_width)
+            .shrink_by(0.0)
+            .align(rune::Align::End)
+            .selectable(true);
+        if let Some(state) = state {
+            marker = marker.label(state);
+        }
         text = row()
             .w_full()
             .items_start()
             .pl(indent)
             .gap(4.0)
-            .child(
-                label(marker, BODY, t.secondary)
-                    .w(list.marker_width)
-                    .shrink_by(0.0)
-                    .align(rune::Align::End)
-                    .selectable(true),
-            )
+            .child(marker)
             .child(text.w(0.0).grow(1.0));
     }
     if quote_depth > 0 {
@@ -1943,7 +1998,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
     let mut table: Option<MarkdownTable> = None;
     for event in Parser::new_ext(
         source,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     ) {
         match event {
             Event::Start(Tag::Table(alignments)) => {
@@ -2031,14 +2086,26 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
             Event::End(TagEnd::Paragraph | TagEnd::Item) => {
                 flush_markdown(&mut blocks, &mut block, heading, &mut lists, quote_depth, t);
             }
-            Event::Start(Tag::Strong | Tag::Emphasis) => styles.push(block.text.len()),
-            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis)) => {
+            Event::TaskListMarker(checked) => {
+                if let Some(list) = lists.last_mut() {
+                    list.marker = Some(if checked { "☑" } else { "☐" }.into());
+                }
+            }
+            Event::Start(Tag::Strong | Tag::Emphasis | Tag::Strikethrough) => {
+                styles.push(block.text.len())
+            }
+            Event::End(kind @ (TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough)) => {
                 if let Some(start) = styles.pop() {
-                    let span = Span::new(start, block.text.len());
-                    block.spans.push(match kind {
-                        TagEnd::Strong => span.weight(MARKDOWN_WEIGHT).color(t.emphasis),
-                        _ => span.italic(),
-                    });
+                    let end = block.text.len();
+                    match kind {
+                        TagEnd::Strong => block.spans.push(
+                            Span::new(start, end)
+                                .weight(MARKDOWN_WEIGHT)
+                                .color(t.emphasis),
+                        ),
+                        TagEnd::Emphasis => block.spans.push(Span::new(start, end).italic()),
+                        _ => block.strikes.push((start, end, None)),
+                    }
                 }
             }
             Event::Start(Tag::Link { dest_url, .. }) => {
@@ -2566,8 +2633,13 @@ fn code_block(s: &State, id: String, language: &str, source: String, t: Theme) -
                 .pl(12.0)
                 .pr(5.0)
                 .h(29.0)
-                .child(label(lang, META.mono(), t.muted))
-                .child(space())
+                .child(
+                    label(lang, META.mono(), t.muted)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .truncate_fade()
+                        .help(lang),
+                )
                 .child(
                     crate::theme::copy_icon(s, &id, "Copy code", t)
                         .key("copy")
@@ -3168,6 +3240,258 @@ fn queued_editor_escape_restores_edit_focus_without_discarding_main_draft() {
         assert_eq!(rt.presented_focus_key(), Some("queue-edit-queued-1"));
         assert_eq!(rt.state.draft.text, "Keep the main follow-up.");
     }
+}
+
+#[test]
+fn markdown_checklist_strike_and_code_header_keep_meaning_and_bounds() {
+    let mut missing_strike = false;
+    let mut missing_tasks = false;
+    let mut control_clipped = false;
+    for mode in ["light", "dark"] {
+        for (width, height) in [(720., 510.), (1120., 780.)] {
+            let filename = "Northwind_Q4_2026_Operational_Readiness_International_Research_Milestones_Signed_Final_Report_"
+                .repeat(2) + ".pdf";
+            let language = "international-research-configuration-format-".repeat(12);
+            let source = format!(
+                "## Release checklist\n\n~~Tuesday, Dec 8~~ **Friday, Dec 11**\n\n- [x] Confirm scope\n- [ ] Send final notes\n\n| Area | Status |\n|---|---|\n| Launch | ~~Blocked~~ Ready |\n\n\x60\x60\x60{language}\nversion = 2\n\x60\x60\x60"
+            );
+            let comparable = source.replace("~~", "");
+            let id = "12345678901234567890123456789012";
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.docs.insert(
+                        "settings",
+                        json!({"appearance":{"theme":"studio","mode":mode}}),
+                    );
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"user","seq":1,"text":"","attachments":[{"id":id,"name":filename}]},
+                        {"role":"assistant","seq":2,"text":source}
+                    ]))
+                    .unwrap();
+                    s
+                })
+                .headless_runtime((width, height), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let size = (width as u32, height as u32);
+            let initial = crate::cpu_frame(&mut rt, size).unwrap();
+            if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+                let file = std::path::PathBuf::from(folder)
+                    .join(format!("rich-{mode}-{}.png", width as u32));
+                rune::render::write_png(&file, size.0, size.1, &initial).unwrap();
+            }
+            let region = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some("Tuesday, Dec 8 Friday, Dec 11"))
+                .unwrap()
+                .rect;
+            let tree = rt.accessibility_tree();
+            let done = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Completed task"));
+            let pending = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Incomplete task"));
+            missing_tasks |= !(done && pending);
+            let [x, y, w, h] = rt.presented("copy").unwrap().0;
+            let [left, _, dock_w, _] = rt.presented("composer-dock").unwrap().0;
+            control_clipped |=
+                w < 24.0 || h < 24.0 || x < left || x + w > left + dock_w + 0.5 || y + h > height;
+            // Native pixels, not parser tokens, prove the retired due date is struck.
+            rt.update(move |s, _| s.snapshot.transcript[1].text = comparable);
+            rt.frame(0.);
+            let without = crate::cpu_frame(&mut rt, size).unwrap();
+            let [x, y, w, h] = region;
+            let mut changed = 0;
+            for row in (y.max(0.) as usize)..((y + h).min(height) as usize) {
+                for col in (x.max(0.) as usize)..((x + w).min(width) as usize) {
+                    let start = (row * size.0 as usize + col) * 4;
+                    if initial[start..start + 4] != without[start..start + 4] {
+                        changed += 1;
+                    }
+                }
+            }
+            missing_strike |= changed < 8;
+        }
+    }
+    assert!(
+        !missing_strike,
+        "GFM strikethrough must paint on native prose"
+    );
+    assert!(
+        !missing_tasks,
+        "task checklist state must be available to accessibility"
+    );
+    assert!(
+        !control_clipped,
+        "long language metadata must not shrink the Copy control"
+    );
+}
+
+#[test]
+fn chat_connection_status_does_not_claim_activity_when_disconnected() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_composer_state(&mut s, "queue");
+            s.snapshot.queue_paused = true;
+            s.stream_error = Some("Synthetic disconnected stream".into());
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+        let file = std::path::PathBuf::from(folder).join("disconnected-paused-720.png");
+        let rgba = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(&file, 720, 510, &rgba).unwrap();
+    }
+    assert!(
+        rt.find("working").is_none(),
+        "stale working status during reconnection"
+    );
+    assert!(rt.find("chat-reconnecting").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|node| node.text.as_deref() == Some("Queue paused"))
+    );
+    assert_eq!(rt.presented("queue-playback").unwrap().0[2], 32.0);
+}
+
+#[test]
+fn queued_edit_waits_for_committed_native_input_and_keeps_focus_local() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            preview_empty(&mut s);
+            s.api = Some(api);
+            s.snapshot.run_active = true;
+            s.snapshot.queued_messages = vec![json!({
+                "message_id":"queued-1",
+                "text":"Send the original report."
+            })];
+            s.draft = TextEdit::new("Do not change this follow-up.");
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.);
+    rt.click("queue-edit-queued-1");
+    let key = "queued:empty-conversation:queued-1";
+    rt.paste(" Revised.");
+    rt.ime(rune::Ime::Preedit("候補".into(), None, Vec::new()));
+    rt.frame(0.);
+    if let Some(folder) = std::env::var_os("BUD_CHAT_QA_DIR") {
+        let file = std::path::PathBuf::from(folder).join("queue-ime-720.png");
+        let rgba = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+        rune::render::write_png(&file, 720, 510, &rgba).unwrap();
+    }
+    assert!(rt.state.field_is_composing(key));
+    assert!(
+        rt.accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("Save queued message") && node.is_disabled() }),
+        "an active native candidate must not be savable"
+    );
+    let [x, y, w, h] = rt.presented("queue-save-queued-1").unwrap().0;
+    rt.pointer_down(x + w / 2., y + h / 2.);
+    rt.ime(rune::Ime::Commit("確定".into()));
+    rt.frame(0.);
+    rt.pointer_up(x + w / 2., y + h / 2.);
+    rt.frame(0.);
+    assert!(!rt.state.busy, "a release after preedit must not save");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    rt.ime(rune::Ime::Preedit("保留".into(), None, Vec::new()));
+    rt.frame(0.);
+    rt.key(rune::KeyEvent {
+        key: Key::Escape,
+        mods: Default::default(),
+    });
+    rt.frame(0.);
+    assert!(
+        rt.state.fields.contains_key(key),
+        "first Escape belongs to native input"
+    );
+    // Commit a revised text and send only on a fresh, deliberate press.
+    rt.ime(rune::Ime::Preedit(String::new(), None, Vec::new()));
+    rt.frame(0.);
+    let final_text = rt.state.field(key).to_owned();
+    assert_ne!(final_text, "Send the original report.");
+    rt.click("queue-save-queued-1");
+    assert!(rt.state.busy);
+    let path = "PATCH /sessions/empty-conversation/queue/queued-1 HTTP/1.1";
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, path);
+    assert_eq!(payload["text"], final_text);
+    // A later candidate is not part of committed text and cannot be cleared
+    // by acknowledgement of the earlier edit.
+    rt.update(|_, tx| tx.focus(key, true));
+    rt.frame(0.);
+    rt.ime(rune::Ime::Preedit("次".into(), None, Vec::new()));
+    rt.frame(0.);
+    assert!(rt.state.field_is_composing(key));
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"edited\":true}",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.busy {
+        assert!(Instant::now() < deadline);
+        rt.frame(0.01);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.frame(0.);
+    assert!(
+        rt.state.field_is_composing(key),
+        "late save discarded a live candidate"
+    );
+    assert_eq!(rt.presented_focus_key(), Some(key));
+    assert_eq!(rt.state.draft.text, "Do not change this follow-up.");
+
+    // Complete the second edit explicitly and return keyboard focus to the row.
+    rt.ime(rune::Ime::Commit("次".into()));
+    rt.frame(0.);
+    let edited_text = rt.state.field(key).to_owned();
+    rt.click("queue-save-queued-1");
+    let (mut conn, payload) = crate::actions::take_test_post(&listener, path);
+    assert_eq!(payload["text"], edited_text);
+    conn.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"edited\":true}",
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while rt.state.busy {
+        assert!(Instant::now() < deadline);
+        rt.frame(0.01);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.frame(0.);
+    assert!(!rt.state.fields.contains_key(key));
+    assert_eq!(rt.presented_focus_key(), Some("queue-edit-queued-1"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]
