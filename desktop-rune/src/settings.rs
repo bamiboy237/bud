@@ -391,6 +391,36 @@ fn appearance_row(s: &State, title: &str, key: &str, control: El, t: Theme) -> E
         )
 }
 
+// Use only the saved identity here: typing or a failed save must not change
+// the avatar. Letter/number initials keep the fixed-size mark readable for
+// short, multilingual and emoji-only names without duplicating the field label.
+fn owner_initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|part| part.chars().find(|c| c.is_alphanumeric()))
+        .take(2)
+        .filter_map(|c| c.to_uppercase().next())
+        .collect()
+}
+
+fn owner_avatar(name: &str, t: Theme) -> El {
+    let initials = owner_initials(name);
+    row()
+        .key("owner-avatar")
+        .size(32.0, 32.0)
+        .shrink_by(0.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .center()
+        .fill(t.fill)
+        .a11y_hidden()
+        .child(if initials.is_empty() {
+            crate::theme::icon_sized(crate::theme::ICON_USER, 16.0, 1.5, t.row_ink)
+                .key("owner-unknown")
+        } else {
+            label(initials, LABEL, t.row_ink).key("owner-initials")
+        })
+}
+
 fn general(s: &State, t: Theme) -> El {
     let doc = s.doc("settings");
     let name = string(doc, "owner_name");
@@ -406,28 +436,43 @@ fn general(s: &State, t: Theme) -> El {
         if name == string(s.doc("settings"), "owner_name") {
             return;
         }
-        let previous = s.doc("settings").clone();
-        s.docs.entry("settings").or_insert_with(|| json!({}))["owner_name"] = json!(name);
-        if s.try_save_ui_state() {
+        if s.patch_preferences(json!({"owner_name":name})) {
             s.clear_fields(&["owner-name"]);
             s.settings_errors.remove("owner-name");
             cue(s, tx, "save-owner", "check");
             tx.focus("owner-name", tx.focus_visible());
         } else {
-            s.docs.insert("settings", previous);
             s.settings_errors.insert(
                 "owner-name".into(),
                 "Couldn’t save your name. Try again.".into(),
             );
+            tx.focus("owner-name", tx.focus_visible());
         }
     };
     let name_control = row()
         .key("name-group")
         .w_full()
         .px(16.0)
-        .py(6.0)
-        .gap(4.0)
+        .py(8.0)
+        .min_h(56.0)
+        .gap(8.0)
         .items_center()
+        .on_key_preview(|s: &mut State, event, tx| {
+            if event.key != rune::Key::Escape
+                || event.mods.cmd
+                || event.mods.ctrl
+                || event.mods.alt
+                || event.mods.shift
+                || !s.fields.contains_key("owner-name")
+            {
+                return false;
+            }
+            s.clear_fields(&["owner-name"]);
+            s.settings_errors.remove("owner-name");
+            tx.focus("owner-name", tx.focus_visible());
+            true
+        })
+        .child(owner_avatar(name, t))
         .child(
             rune::text_input(edited, ROW)
                 .key("owner-name")
@@ -438,7 +483,8 @@ fn general(s: &State, t: Theme) -> El {
                 .caret(t.ink, t.accent.alpha(0.24))
                 .grow(1.0)
                 .min_w(0.0)
-                .px(0.0)
+                .px(4.0)
+                .py(6.0)
                 .focus_ring(1.0, 0.0, t.interaction.focus_ring)
                 .on_edit(move |s: &mut State| {
                     s.fields
@@ -448,6 +494,7 @@ fn general(s: &State, t: Theme) -> El {
                 .h(32.0)
                 .radius(6.0)
                 .fill(t.card)
+                .hover_fill(t.hover)
                 .single_line()
                 .on_submit(save_name),
         )
@@ -489,11 +536,18 @@ fn general(s: &State, t: Theme) -> El {
         .w_full()
         .gap(24.0)
         .child(group(
-            [col().w_full().child(name_control).children(
-                s.settings_errors
-                    .get("owner-name")
-                    .map(|error| label(error, DETAIL, t.error).px(16.0).pb(12.0)),
-            )],
+            [col()
+                .w_full()
+                .child(name_control)
+                .children(s.settings_errors.get("owner-name").map(|error| {
+                    label(error, DETAIL, t.error)
+                        .key("owner-name-error")
+                        .w_full()
+                        .pl(56.0)
+                        .pr(16.0)
+                        .pb(12.0)
+                        .wrap_anywhere()
+                }))],
             t,
         ))
         .child(section(
@@ -1788,6 +1842,132 @@ mod tests {
                     assert!(body_x + body_w <= row_x + row_w - 15.);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn profile_avatar_uses_bounded_unicode_initials_and_has_a_blank_fallback() {
+        for (name, expected) in [
+            ("", ""),
+            ("  ", ""),
+            ("  Sam   Lee ", "SL"),
+            ("Jo", "J"),
+            ("Aleksandra Wiśniewska-Kowalczyk", "AW"),
+            ("Ólafur Darri Ólafsson", "ÓD"),
+            ("王秀英", "王"),
+            ("نور الهدى عبد الرحمن", "نا"),
+            ("👩🏽‍💻 Priya", "P"),
+            ("🦊", ""),
+            ("ß", "S"),
+        ] {
+            assert_eq!(owner_initials(name), expected, "{name}");
+        }
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        let doc = s.docs.get_mut("settings").unwrap();
+                        doc["appearance"]["mode"] = json!(mode);
+                        doc["owner_name"] = json!("");
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                assert!(rt.find("owner-unknown").is_some());
+                let avatar = rt.presented("owner-avatar").unwrap().0;
+                let input = rt.presented("owner-name").unwrap().0;
+                assert_eq!((avatar[2], avatar[3]), (32., 32.));
+                assert!((avatar[1] - input[1]).abs() < 0.5);
+                assert!((input[0] - avatar[0] - avatar[2] - 8.).abs() < 0.5);
+                assert!(rt.find("save-owner").is_none());
+                for name in [
+                    "Jo",
+                    "Aleksandra Wiśniewska-Kowalczyk",
+                    "王秀英",
+                    "نور الهدى عبد الرحمن",
+                    "👩🏽‍💻 Priya",
+                ] {
+                    rt.update(|s, _| {
+                        s.docs.get_mut("settings").unwrap()["owner_name"] = json!(name);
+                    });
+                    rt.frame(0.);
+                    assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+                    assert_eq!(rt.presented("owner-name").unwrap().0, input);
+                    assert!(rt.find("owner-initials").is_some());
+                    assert!(rt.find("manage-accounts").is_some());
+                    assert!(rt.duplicate_keys().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn profile_failure_keeps_saved_identity_and_escape_discards_only_the_draft() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let path = std::env::temp_dir()
+                .join(format!("bud-profile-save-failure-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            let broken_path = path.clone();
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s);
+                    s.load_ui_state(broken_path);
+                    s.docs.get_mut("settings").unwrap()["owner_name"] = json!("Alex");
+                    s
+                })
+                .headless_runtime(size, Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let avatar = rt.presented("owner-avatar").unwrap().0;
+            let name = rt.presented("owner-name").unwrap().0;
+            rt.update(|s, tx| {
+                s.fields.insert(
+                    "owner-name".into(),
+                    rune::TextEdit::new("Aleksandra Wiśniewska-Kowalczyk"),
+                );
+                tx.focus("save-owner", true);
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented("owner-name").unwrap().0, name);
+            rt.click("save-owner");
+            rt.frame(0.);
+            assert!(rt.find("owner-name-error").is_some());
+            assert_eq!(string(rt.state.doc("settings"), "owner_name"), "Alex");
+            assert_eq!(
+                rt.state.field("owner-name"),
+                "Aleksandra Wiśniewska-Kowalczyk"
+            );
+            assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+            let error = rt.presented("owner-name-error").unwrap().0;
+            let error_element = rt
+                .elements()
+                .into_iter()
+                .find(|part| part.key.as_deref() == Some("owner-name-error"))
+                .unwrap();
+            assert!((error_element.rect[0] + error_element.inset[0] - name[0]).abs() < 1.);
+            assert!(error[1] >= name[1] + name[3]);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            // Rune may seed the restored field when focus returns; the
+            // important invariant is that the unsaved name is discarded.
+            assert!(
+                rt.state
+                    .fields
+                    .get("owner-name")
+                    .is_none_or(|edit| edit.text == "Alex")
+            );
+            assert!(rt.find("owner-name-error").is_none());
+            assert!(rt.find("save-owner").is_none());
+            assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+            assert_eq!(string(rt.state.doc("settings"), "owner_name"), "Alex");
+            std::fs::remove_dir(&path).unwrap();
         }
     }
 

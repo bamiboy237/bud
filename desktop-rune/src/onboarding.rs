@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::{
     review_motion::reveal_without_exit,
     settings::{self, DETAIL, HEADER, ROW},
-    state::{Page, State, string},
+    state::{Page, State, Tab, string},
     theme::{
         CHECK, ICON_BACK, ICON_CLOSE, ICON_EDIT, ICON_OPEN, ICON_PLUS, ICON_REFRESH, LABEL, META,
         ROW_TITLE, TITLE, Theme, WORKSPACE_TOP, action, button, content, input, label, paragraph,
@@ -13,6 +13,7 @@ use crate::{
 };
 
 const CONFIRM_SIGN_OUT: &str = "account-sign-out-confirming";
+const CONFIRM_REMOVE_KEY: &str = "account-key-removal-confirming";
 const ICON_SIGN_IN: &str = "M11 4h5v12h-5 M3 10h9 M9 7l3 3-3 3";
 const ICON_SIGN_OUT: &str = "M9 4H4v12h5 M7 10h10 M14 7l3 3-3 3";
 const ICON_REMOVE: &str = "M4 6h12 M8 6V4h4v2 M6 6l1 10h6l1-10 M9 9v4 M11 9v4";
@@ -65,22 +66,53 @@ fn focus_help(el: El, s: &State, key: &str) -> El {
         })
 }
 
-fn setup_icon(s: &State, t: Theme, key: &str, title: &str, clip: &str, primary: bool) -> El {
-    let el = if primary {
+fn control_theme(t: Theme, enabled: bool) -> Theme {
+    if enabled {
+        t
+    } else {
+        Theme {
+            secondary: t.disabled_ink,
+            ..t
+        }
+    }
+}
+
+fn setup_icon(
+    s: &State,
+    t: Theme,
+    key: &str,
+    title: &str,
+    clip: &str,
+    primary: bool,
+    enabled: bool,
+) -> El {
+    let el = if primary && enabled {
         crate::theme::catalog_primary_icon(key, title, clip, t)
     } else {
-        crate::theme::catalog_ghost_icon(key, title, clip, t)
+        let el = crate::theme::catalog_ghost_icon(key, title, clip, control_theme(t, enabled));
+        if primary { el.fill(t.send_idle) } else { el }
     };
-    focus_help(el.size(40.0, 36.0).press_on_return(), s, key)
+    focus_help(
+        el.size(40.0, 36.0).press_on_return().disabled(!enabled),
+        s,
+        key,
+    )
 }
 
 fn key_choice(s: &State, t: Theme) -> El {
-    setup_icon(s, t, "Use an API key", "Use an API key", "key", false)
-        .radius(t.radius.md)
-        .fill(t.card)
-        .border(1.0, t.rule)
-        .disabled(s.busy)
-        .on_press(open_providers)
+    setup_icon(
+        s,
+        t,
+        "Use an API key",
+        "Use an API key",
+        "key",
+        false,
+        !s.busy,
+    )
+    .radius(t.radius.md)
+    .fill(t.card)
+    .border(1.0, t.rule)
+    .on_press(open_providers)
 }
 
 #[derive(Default)]
@@ -342,6 +374,9 @@ fn accounts(s: &State, t: Theme, doc: &Value) -> El {
                 if event.key != rune::Key::Escape || s.busy {
                     return false;
                 }
+                if cancel_key_removal(s, tx) {
+                    return true;
+                }
                 if s.flags.remove(CONFIRM_SIGN_OUT) {
                     tx.focus("account-sign-out", true);
                 } else if let SetupStep::Key(key) = &s.setup_step {
@@ -359,6 +394,7 @@ fn accounts(s: &State, t: Theme, doc: &Value) -> El {
 
 pub fn reset_step(s: &mut State) {
     s.flags.remove(CONFIRM_SIGN_OUT);
+    s.flags.remove(CONFIRM_REMOVE_KEY);
     if let SetupStep::Key(key) = std::mem::take(&mut s.setup_step) {
         s.clear_fields(&[&key]);
         s.settings_errors.remove(&key);
@@ -377,8 +413,7 @@ fn choose_provider(s: &mut State) {
 
 fn setup_login_actions(s: &State, t: Theme, login: &Value) -> El {
     let cancel = || {
-        setup_icon(s, t, "setup-cancel", "Cancel sign-in", "x", false)
-            .disabled(s.busy)
+        setup_icon(s, t, "setup-cancel", "Cancel sign-in", "x", false, !s.busy)
             .on_press(|s: &mut State| login_action(s, "cancel"))
     };
     let actions = row().key("setup-login-actions").gap(6.0).items_center();
@@ -394,8 +429,8 @@ fn setup_login_actions(s: &State, t: Theme, login: &Value) -> El {
                         "Reopen sign-in",
                         "external-link",
                         true,
+                        !url.is_empty() && !s.busy,
                     )
-                    .disabled(url.is_empty() || s.busy)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         if !s.busy && !url.is_empty() {
                             open_link(s, tx, &url);
@@ -414,11 +449,9 @@ fn setup_login_actions(s: &State, t: Theme, login: &Value) -> El {
             };
             actions
                 .child(
-                    setup_icon(s, t, "setup-retry", label, "rotate-ccw", true)
-                        .disabled(s.busy)
-                        .on_press(move |s: &mut State| {
-                            login_action(s, if retry { "retry" } else { "start" })
-                        }),
+                    setup_icon(s, t, "setup-retry", label, "rotate-ccw", true, !s.busy).on_press(
+                        move |s: &mut State| login_action(s, if retry { "retry" } else { "start" }),
+                    ),
                 )
                 .child(key_choice(s, t))
                 .child(cancel())
@@ -432,20 +465,36 @@ fn account_connect_syncing(s: &State) -> bool {
 
 fn account_row(s: &State, t: Theme, login: &Value) -> El {
     let status = string(login, "status");
-    let connected = status == "connected" || login["connected"] == true;
-    let detail = match status {
-        "waiting" => "Finish sign-in in your browser.",
-        "connecting" => "Connecting your models…",
-        "connected" => "Connected",
-        "error" => string(login, "error"),
-        _ => "Not connected",
+    // Prefer the backend's explicit credential/readiness boolean over an old
+    // transient OAuth status. A stale "connected" status cannot prove readiness.
+    let connected = login["connected"]
+        .as_bool()
+        .unwrap_or(status == "connected");
+    let can_disconnect = connected || status == "connected";
+    let syncing = account_connect_syncing(s);
+    let detail = if syncing {
+        if login["retry_available"] == true {
+            "Connecting your models…"
+        } else {
+            "Opening sign-in…"
+        }
+    } else {
+        match status {
+            "waiting" => "Finish sign-in in your browser.",
+            "connecting" => "Connecting your models…",
+            "error" if !string(login, "error").trim().is_empty() => string(login, "error"),
+            "error" => "Couldn’t connect to ChatGPT.",
+            _ if connected => "Connected",
+            "connected" => "Connection unavailable",
+            _ => "Not connected",
+        }
     };
     let mut actions = row().key("account-actions").gap(4.0).shrink_by(0.0);
     let action_icon = |key: &'static str, title, glyph, clip: &'static str, operation| {
         let syncing = key == "account-connect" && account_connect_syncing(s);
         settings::icon_control(
             s,
-            t,
+            control_theme(t, !s.busy || syncing),
             key,
             title,
             if syncing { "refresh-cw" } else { clip },
@@ -486,7 +535,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 .child(
                     settings::icon_control(
                         s,
-                        t,
+                        control_theme(t, !url.is_empty() && !s.busy),
                         "account-reopen",
                         "Reopen ChatGPT sign-in",
                         "external-link",
@@ -528,7 +577,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 )
             } else if status == "error" {
                 ("Reconnect ChatGPT", ICON_REFRESH, "rotate-ccw", "start")
-            } else if connected {
+            } else if can_disconnect {
                 ("Reconnect ChatGPT", ICON_SIGN_IN, "log-in", "start")
             } else {
                 ("Sign in to ChatGPT", ICON_SIGN_IN, "log-in", "start")
@@ -540,11 +589,11 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 clip,
                 operation,
             ));
-            if connected {
+            if can_disconnect {
                 actions = actions.child(
                     settings::icon_control(
                         s,
-                        t,
+                        control_theme(t, !s.busy && !s.flags.contains(CONFIRM_SIGN_OUT)),
                         "account-sign-out",
                         "Sign out of ChatGPT",
                         "log-out",
@@ -553,6 +602,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                     .press_on_return()
                     .disabled(s.busy || s.flags.contains(CONFIRM_SIGN_OUT))
                     .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.flags.remove(CONFIRM_REMOVE_KEY);
                         s.flags.insert(CONFIRM_SIGN_OUT.into());
                         tx.focus("account-sign-out-cancel", true);
                     }),
@@ -570,12 +620,17 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
             .gap(8.0)
             .items_center()
             .child(
-                col()
+                row()
+                    .key("chatgpt-account-identity")
                     .grow(1.0)
                     .min_w(0.0)
+                    .gap(12.0)
+                    .items_center()
                     .child(
                         rune::icon(&OPENAI, 20.0)
+                            .key("chatgpt-account-mark")
                             .color(t.ink)
+                            .shrink_by(0.0)
                             .label("ChatGPT")
                             .help("ChatGPT"),
                     )
@@ -583,23 +638,25 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                         label(
                             detail,
                             DETAIL,
-                            if status == "error" {
+                            if (status == "error" || (can_disconnect && !connected)) && !syncing {
                                 t.error
                             } else {
                                 t.secondary
                             },
                         )
                         .key(format!("account-status-{status}"))
-                        .w_full()
-                        .wrap(),
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
                         t,
                     )),
             )
             .child(actions),
     );
     if let Some(error) = s.settings_errors.get("chatgpt").filter(|error| {
-        status != "error"
-            || error.trim().trim_end_matches('.') != detail.trim().trim_end_matches('.')
+        !syncing
+            && (status != "error"
+                || error.trim().trim_end_matches('.') != detail.trim().trim_end_matches('.'))
     }) {
         account = account.child(
             label(error, DETAIL, t.error)
@@ -609,7 +666,7 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
                 .wrap_anywhere(),
         );
     }
-    if connected && s.flags.contains(CONFIRM_SIGN_OUT) {
+    if can_disconnect && s.flags.contains(CONFIRM_SIGN_OUT) {
         account = account.child(
             col()
                 .key("account-confirm-sign-out")
@@ -704,10 +761,11 @@ fn provider_choices(s: &State, t: Theme) -> El {
             let name = string(spec, "label");
             let id = format!("choose-{key}");
             let key = (*key).clone();
+            let ink = if s.busy { t.disabled_ink } else { t.ink };
             let display = if let Some(mark) = provider_mark(&key) {
-                rune::icon(mark, 20.0).color(t.ink).a11y_hidden()
+                rune::icon(mark, 20.0).color(ink).a11y_hidden()
             } else {
-                label(name, LABEL, t.ink).wrap_anywhere()
+                label(name, LABEL, ink).wrap_anywhere()
             };
             let control = focus_help(
                 action(name, t)
@@ -790,7 +848,7 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                     } else {
                         settings::icon_control(
                             s,
-                            t,
+                            control_theme(t, !s.busy),
                             format!("select-{key}"),
                             if configured {
                                 format!("Replace {name} key")
@@ -843,11 +901,43 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
     .key(format!("{group}-key-list"))
 }
 
+fn can_remove_key(s: &State, key: &str) -> bool {
+    !s.needs_onboarding
+        && matches!(&s.setup_step, SetupStep::Key(selected) if selected == key)
+        && s.doc("onboarding")["keys"][key]["configured"] == true
+}
+
+fn cancel_key_removal(s: &mut State, tx: &mut Tx) -> bool {
+    if s.busy || !s.flags.remove(CONFIRM_REMOVE_KEY) {
+        return false;
+    }
+    if let SetupStep::Key(key) = &s.setup_step {
+        let focus = if can_remove_key(s, key) {
+            format!("remove-{key}")
+        } else {
+            key.clone()
+        };
+        tx.focus(&focus, tx.focus_visible());
+    }
+    true
+}
+
 fn save_key(s: &mut State, key: &str, remove: bool) {
-    if s.busy {
+    if s.busy || !matches!(&s.setup_step, SetupStep::Key(selected) if selected == key) {
         return;
     }
-    if !remove && s.field(key).trim().is_empty() {
+    let confirming = s.flags.contains(CONFIRM_REMOVE_KEY);
+    let can_remove = can_remove_key(s, key);
+    if confirming && !can_remove {
+        s.flags.remove(CONFIRM_REMOVE_KEY);
+    }
+    if remove {
+        // The icon only arms a provider-scoped confirmation. An old event or
+        // duplicate click cannot remove credentials directly.
+        if !confirming || !can_remove {
+            return;
+        }
+    } else if (confirming && can_remove) || s.field(key).trim().is_empty() {
         return;
     }
     let first_run = s.needs_onboarding;
@@ -877,13 +967,23 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
                 );
                 return;
             }
-            reset_step(s);
-            tx.focus(&focus, true);
-            if !remove {
-                settings::cue(s, tx, focus.clone(), "check");
+            // An async save may complete after the user leaves the editor.
+            // Update the verified resource, but only close/focus the active form.
+            if matches!(&s.setup_step, SetupStep::Key(selected) if selected == key) {
+                reset_step(s);
+                tx.focus(&focus, true);
+                if !remove {
+                    settings::cue(s, tx, focus.clone(), "check");
+                }
             }
-            if integration {
+            if integration && s.page == Page::Settings && s.tab == Tab::Integrations {
                 s.load("connections");
+                // Saving the catalog credential changes its actual availability.
+                // Refresh the current query/list immediately instead of requiring
+                // the user to rediscover the manual refresh action.
+                if key == "COMPOSIO_API_KEY" {
+                    crate::tool_connections::load_catalog(s);
+                }
             }
         },
     );
@@ -905,10 +1005,13 @@ fn finish_first_run_key(s: &mut State, doc: Value, key: &str, tx: &mut Tx) {
 
 fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool>) -> El {
     let name = string(spec, "label");
+    let confirming = settings == Some(true) && s.flags.contains(CONFIRM_REMOVE_KEY);
+    let editor_enabled = !s.busy && !confirming;
     let submit = key.to_owned();
     let save = key.to_owned();
     let save_first_run = key.to_owned();
     let remove = key.to_owned();
+    let confirm_remove = key.to_owned();
     let cancel_focus = format!("select-{key}");
     let cancel = move |s: &mut State, tx: &mut Tx| {
         if !s.busy {
@@ -923,7 +1026,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         .single_line()
         .secure()
         .max_len(1024)
-        .disabled(s.busy)
+        .disabled(!editor_enabled)
         .on_submit(move |s: &mut State, _| save_key(s, &submit, false));
     let field = if let Some(configured) = settings {
         row()
@@ -955,47 +1058,53 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                     .child(if configured {
                         settings::icon_control(
                             s,
-                            t,
+                            control_theme(t, editor_enabled),
                             format!("remove-{key}"),
                             format!("Remove {name} key"),
                             "trash-2",
                             ICON_REMOVE,
                         )
                         .press_on_return()
-                        .disabled(s.busy)
-                        .on_press(move |s: &mut State| save_key(s, &remove, true))
+                        .disabled(!editor_enabled)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            if !s.busy && can_remove_key(s, &remove) {
+                                s.flags.remove(CONFIRM_SIGN_OUT);
+                                s.flags.insert(CONFIRM_REMOVE_KEY.into());
+                                tx.focus(format!("cancel-remove-{remove}"), true);
+                            }
+                        })
                     } else {
                         rune::el()
                     })
                     .child({
                         let control = settings::icon_control(
                             s,
-                            t,
+                            control_theme(t, editor_enabled),
                             "Cancel",
                             format!("Cancel editing {name} key"),
                             "x",
                             ICON_CLOSE,
                         );
-                        if s.busy {
-                            control
-                        } else {
+                        if editor_enabled {
                             settings::hover_icon(control, "Cancel", "x")
+                        } else {
+                            control
                         }
                         .press_on_return()
-                        .disabled(s.busy)
+                        .disabled(!editor_enabled)
                         .on_press(cancel)
                     })
                     .child(
                         settings::icon_control(
                             s,
-                            t,
+                            control_theme(t, editor_enabled && !s.field(key).trim().is_empty()),
                             format!("save-{key}"),
                             format!("Save {name} key"),
                             "check",
                             CHECK,
                         )
                         .press_on_return()
-                        .disabled(s.busy || s.field(key).trim().is_empty())
+                        .disabled(!editor_enabled || s.field(key).trim().is_empty())
                         .on_press(move |s: &mut State| save_key(s, &save, false)),
                     ),
             )
@@ -1015,8 +1124,8 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                     &format!("Save {name} key"),
                     "check",
                     true,
+                    !s.busy && !s.field(key).trim().is_empty(),
                 )
-                .disabled(s.busy || s.field(key).trim().is_empty())
                 .on_press(move |s: &mut State| save_key(s, &save_first_run, false)),
             )
     };
@@ -1024,7 +1133,9 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         .key(format!("key-form-{key}"))
         .on_key_preview(move |s: &mut State, event, tx| {
             if settings.is_some() && !s.busy && event.key == rune::Key::Escape {
-                cancel_on_escape(s, tx);
+                if !cancel_key_removal(s, tx) {
+                    cancel_on_escape(s, tx);
+                }
                 return true;
             }
             false
@@ -1035,6 +1146,52 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         .min_w(0.0)
         .gap(4.0)
         .child(field)
+        .children(confirming.then(|| {
+            row()
+                .key("key-removal-confirmation")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .py(6.0)
+                .child(
+                    label(format!("Remove the saved {name} key?"), DETAIL, t.row_ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    settings::icon_control(
+                        s,
+                        control_theme(t, !s.busy),
+                        format!("cancel-remove-{key}"),
+                        format!("Cancel removing {name} key"),
+                        "x",
+                        ICON_CLOSE,
+                    )
+                    .disabled(s.busy)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        cancel_key_removal(s, tx);
+                    }),
+                )
+                .child(
+                    action("Remove key", t)
+                        .key(format!("confirm-remove-{key}"))
+                        .label(format!("Confirm removal of {name} key"))
+                        .press_on_return()
+                        .shrink_by(0.0)
+                        .h(32.0)
+                        .px(10.0)
+                        .center()
+                        .fill(t.error.alpha(0.10))
+                        .disabled(s.busy)
+                        .child(label(
+                            "Remove key",
+                            LABEL,
+                            if s.busy { t.disabled_ink } else { t.error },
+                        ))
+                        .on_press(move |s: &mut State| save_key(s, &confirm_remove, true)),
+                )
+        }))
         .child(if key == "COMPOSIO_API_KEY" {
             paragraph(
                 "Copy a project API key from Composio’s Project Settings.",
@@ -1067,7 +1224,16 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
         )
         .child(
             if s.busy && (settings.is_none() || s.settings_pending.contains(key)) {
-                label("Saving…", DETAIL, t.secondary).key("api-key-pending")
+                label(
+                    if confirming {
+                        "Removing…"
+                    } else {
+                        "Saving…"
+                    },
+                    DETAIL,
+                    t.secondary,
+                )
+                .key("api-key-pending")
             } else {
                 rune::el().key("api-key-pending")
             },
@@ -1175,6 +1341,48 @@ mod motion_tests {
             assert_eq!((cancel_w, cancel_h), (40., 36.));
             assert!((retry_y - key_y).abs() < 1. && (key_y - cancel_y).abs() < 1.);
             assert!(retry_x + retry_w <= key_x && key_x + key_w <= cancel_x);
+        }
+    }
+
+    #[test]
+    fn an_empty_setup_key_has_a_visibly_disabled_check_until_edited() {
+        for mode in ["light", "dark"] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s, "key");
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                    s.clear_fields(&["OPENAI_API_KEY"]);
+                    s.error = None;
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            let t = Theme::new(&rt.state.doc("settings")["appearance"], false).compact_workspace();
+            let check = |rt: &rune::Runtime<State>| {
+                rt.elements()
+                    .into_iter()
+                    .find(|el| el.key.as_deref() == Some("save-OPENAI_API_KEY"))
+                    .unwrap()
+            };
+            assert_eq!(check(&rt).fill, t.send_idle);
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.label() == Some("Save OpenAI key") && node.is_disabled()
+            }));
+            let rect = check(&rt).rect;
+            rt.click("OPENAI_API_KEY");
+            rt.paste("synthetic-fixture");
+            rt.frame(0.);
+            assert_eq!(check(&rt).fill, t.primary);
+            assert_eq!(check(&rt).rect, rect);
+            assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+                node.label() == Some("Save OpenAI key") && !node.is_disabled()
+            }));
+            rt.update(|s, _| s.busy = true);
+            rt.frame(0.);
+            assert_eq!(check(&rt).fill, t.send_idle);
+            assert_eq!(check(&rt).rect, rect);
         }
     }
 
@@ -1480,6 +1688,233 @@ mod tests {
             rt.click("account-access-done");
             assert!(!rt.state.flags.contains(CONFIRM_SIGN_OUT));
             assert!(rt.find("manage-accounts").is_some());
+        }
+    }
+
+    #[test]
+    fn removing_a_key_requires_explicit_current_confirmation_and_posts_only_that_key() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let key = "OPENAI_API_KEY";
+        let select = format!("select-{key}");
+        let remove = format!("remove-{key}");
+        let cancel = format!("cancel-remove-{key}");
+        let confirm = format!("confirm-remove-{key}");
+        let mut rt = app
+            .init(move || {
+                let mut s = State::with_handle(handle);
+                preview(&mut s, "accounts");
+                s.api = Some(api);
+                s
+            })
+            .headless_runtime((720., 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        rt.click(&select);
+        // The configured key is never put into the field. An unsaved replacement
+        // must remain intact if removal is cancelled.
+        rt.click(key);
+        rt.paste("synthetic-replacement");
+        rt.frame(0.);
+        assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+        rt.update(move |s, _| save_key(s, key, true));
+        assert!(!rt.state.busy, "an unconfirmed removal must not send");
+        rt.click(&remove);
+        assert!(rt.find(&confirm).is_some());
+        assert_eq!(rt.presented_focus_key(), Some(cancel.as_str()));
+        assert!(!rt.state.busy);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.);
+        assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+        assert_eq!(rt.state.field(key), "synthetic-replacement");
+        assert!(rt.find(&confirm).is_none());
+        assert_eq!(rt.presented_focus_key(), Some(remove.as_str()));
+        rt.click(&remove);
+        // A stale event from a different provider cannot use this consent
+        // or even clear the active provider's confirmation.
+        rt.update(|s, _| save_key(s, "MISTRAL_API_KEY", true));
+        assert!(!rt.state.busy);
+        assert!(rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+        rt.update(move |s, _| save_key(s, key, false));
+        assert!(
+            !rt.state.busy,
+            "replacement must not run while removal is armed"
+        );
+        rt.click(&confirm);
+        assert!(rt.state.busy);
+        rt.click(&confirm);
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.label() == Some("Confirm removal of OpenAI key") && node.is_disabled()
+        }));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("No confirmed key-removal POST: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "POST /onboarding/keys HTTP/1.1");
+        let mut len = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"keys":{"OPENAI_API_KEY":null}})
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut response = rt.state.doc("onboarding").clone();
+        response["keys"][key]["configured"] = json!(false);
+        let payload = response.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.state.busy {
+            assert!(
+                Instant::now() < deadline,
+                "key removal acknowledgement never arrived"
+            );
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.doc("onboarding")["keys"][key]["configured"], false);
+        assert!(rt.find(&select).is_some());
+        assert!(rt.find(&confirm).is_none());
+        assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+        assert_eq!(rt.presented_focus_key(), Some(select.as_str()));
+        assert!(rt.state.field(key).is_empty());
+    }
+
+    #[test]
+    fn key_removal_confirmation_is_discarded_when_the_editor_changes() {
+        for size in [(720., 510.), (1120., 780.)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview(&mut s, "accounts");
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            rt.click("select-OPENAI_API_KEY");
+            rt.click("remove-OPENAI_API_KEY");
+            assert!(rt.find("confirm-remove-OPENAI_API_KEY").is_some());
+            rt.click("select-MISTRAL_API_KEY");
+            assert!(rt.find("save-MISTRAL_API_KEY").is_some());
+            assert!(rt.find("confirm-remove-OPENAI_API_KEY").is_none());
+            assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+            rt.click("select-OPENAI_API_KEY");
+            assert!(rt.find("confirm-remove-OPENAI_API_KEY").is_none());
+        }
+    }
+
+    #[test]
+    fn account_identity_status_shares_the_row_and_never_claims_stale_connection() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s, "accounts");
+                        s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                        s.docs.get_mut("onboarding").unwrap()["chatgpt"] =
+                            json!({"status":"connected","connected":false});
+                        s
+                    })
+                    .headless_runtime(size, rune::Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                assert!(rt.find("account-sign-out").is_some());
+                let text = |rt: &rune::Runtime<State>, text: &str| {
+                    rt.elements()
+                        .iter()
+                        .any(|el| el.text.as_deref() == Some(text))
+                };
+                assert!(text(&rt, "Connection unavailable"));
+                assert!(!text(&rt, "Connected"));
+                let mark = rt.presented("chatgpt-account-mark").unwrap().0;
+                let status = rt.presented("account-status-connected").unwrap().0;
+                let action = rt.presented("account-connect").unwrap().0;
+                assert!((mark[0] + mark[2] + 12.0 - status[0]).abs() < 1.);
+                assert!(status[0] + status[2] <= action[0] - 7.);
+                assert!((mark[1] + mark[3] * 0.5 - (status[1] + status[3] * 0.5)).abs() < 1.);
+                rt.update(|s, _| {
+                    s.docs.get_mut("onboarding").unwrap()["chatgpt"] =
+                        json!({"status":"error","retry_available":true,"error":""});
+                });
+                rt.frame(0.);
+                assert!(text(&rt, "Couldn’t connect to ChatGPT."));
+                rt.update(|s, _| {
+                    s.flags.insert("account-connect-pending".into());
+                    s.settings_pending.insert("chatgpt".into());
+                    s.busy = true;
+                });
+                rt.frame(0.);
+                assert!(text(&rt, "Connecting your models…"));
+                assert!(!text(&rt, "Couldn’t connect to ChatGPT."));
+                rt.update(|s, _| {
+                    s.flags.remove("account-connect-pending");
+                    s.settings_pending.remove("chatgpt");
+                    s.busy = false;
+                    let detail = "oauth.example.test/authorization/session/".repeat(8);
+                    s.docs.get_mut("onboarding").unwrap()["chatgpt"] =
+                        json!({"status":"error","error":detail});
+                });
+                rt.frame(0.);
+                let status = rt.presented("account-status-error").unwrap().0;
+                let action = rt.presented("account-connect").unwrap().0;
+                assert!(status[0] + status[2] <= action[0] - 7.);
+                assert!(status[3] > 16., "long unbroken failure should wrap");
+                assert!((action[2] - 32.).abs() < 0.5 && (action[3] - 32.).abs() < 0.5);
+                assert!(rt.duplicate_keys().is_empty());
+            }
         }
     }
 
