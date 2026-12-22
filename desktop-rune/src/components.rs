@@ -1486,8 +1486,12 @@ pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
 pub(crate) fn task_status(task: &Value, t: Theme) -> (&'static str, Color) {
     match string(task, "status") {
         "completed" => match string(task, "outcome") {
-            "delivered" => ("Delivered", t.good),
-            "partly_delivered" => ("Partly delivered", t.warn),
+            "delivered" if task["outcome_checked"].as_bool() == Some(true) => ("Delivered", t.good),
+            "delivered" => ("Reported delivered", t.secondary),
+            "partly_delivered" if task["outcome_checked"].as_bool() == Some(true) => {
+                ("Partly delivered", t.warn)
+            }
+            "partly_delivered" => ("Reported partial delivery", t.warn),
             "not_delivered" => ("Not delivered", t.warn),
             _ => ("Finished", t.secondary),
         },
@@ -1619,8 +1623,27 @@ mod tests {
                     ("", "delivered", "Status unavailable", t.secondary),
                 ] {
                     assert_eq!(
-                        super::task_status(&json!({"status":status,"outcome":outcome}), t),
+                        super::task_status(
+                            &json!({"status":status,"outcome":outcome,"outcome_checked":true}),
+                            t
+                        ),
                         (expected, color)
+                    );
+                }
+                for checked in [serde_json::Value::Bool(false), serde_json::Value::Null] {
+                    assert_eq!(
+                        super::task_status(
+                            &json!({"status":"completed","outcome":"delivered","outcome_checked":checked}),
+                            t
+                        ),
+                        ("Reported delivered", t.secondary)
+                    );
+                    assert_eq!(
+                        super::task_status(
+                            &json!({"status":"completed","outcome":"partly_delivered","outcome_checked":checked}),
+                            t
+                        ),
+                        ("Reported partial delivery", t.warn)
                     );
                 }
             }

@@ -235,6 +235,8 @@ class TaskView(BaseModel):
     result: str | None = None
     # The job's filed outcome; "completed" alone only means it stopped working.
     outcome: str | None = None
+    # A filed successful outcome may be the job's own unchecked report.
+    outcome_checked: bool | None = None
     # Why a running job looks stuck ("idle" or "overdue"), until it shows activity again.
     stalled: str | None = None
     # The finished job's report in the workspace, as an absolute path a client can open.

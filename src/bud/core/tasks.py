@@ -496,6 +496,8 @@ class WorkItems:
         looping = status == "completed" and self._looping(item.session_id)
         if looping:
             status = "paused"
+        report = _last_report(events) if status == "completed" else {}
+        outcome = report.get("outcome")
         return TaskView(
             task_id=item.task_id,
             session_id=item.session_id,
@@ -513,7 +515,8 @@ class WorkItems:
             and state.transcript
             and state.transcript[-1].role == "assistant"
             else None,
-            outcome=_last_report(events).get("outcome") if status == "completed" else None,
+            outcome=outcome,
+            outcome_checked=report.get("checked") is True if outcome else None,
             report=self._report(item, events) if status == "completed" else None,
             stalled=self._stalled(item, events) if status in WORKING else None,
         )

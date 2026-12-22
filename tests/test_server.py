@@ -429,6 +429,8 @@ def test_revised_workspace_approval_survives_process_restart(tmp_path):
         assert (server.data / "workspace" / FILENAME).read_bytes() == REVISED.encode()
         assert before["tasks"][0]["artifacts"][0]["path"] == FILENAME
         assert before["tasks"][0]["outcome"] == "delivered"
+        # The workspace artifact is real, but no independent job checker ran.
+        assert before["tasks"][0]["outcome_checked"] is False
         assert_claim(server, revised)
         server.kill()
 
