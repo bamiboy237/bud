@@ -1,11 +1,10 @@
 """Deterministically sample the archive's restricted CSS motion vocabulary."""
 
+import importlib
 import math
 import re
 import xml.etree.ElementTree as ET
 from functools import cache
-
-from svgpathtools import parse_path
 
 NUM = r"[+-]?(?:\d*\.\d+|\d+\.?\d*)"
 N = re.compile(NUM)
@@ -53,9 +52,16 @@ def matches(selector, i):
     raise ValueError(f"Unknown part selector {selector}")
 
 
+def _num(text: str) -> float:
+    match = N.search(text)
+    if match is None:
+        raise ValueError(f"Expected numeric value in {text!r}")
+    return float(match[0])
+
+
 def ease(t, mode):
     if mode.startswith("steps("):
-        n = int(N.search(mode)[0])
+        n = int(_num(mode))
         return math.floor(t * n) / n
     if mode == "linear":
         return t
@@ -157,13 +163,14 @@ def geometry(markup):
         return float(el.get(k, fallback))
 
     if el.tag == "path":
+        parse_path = importlib.import_module("svgpathtools").parse_path
         path = parse_path(el.get("d"))
         if not path:
             return (0, 0, 0, 0), 0
         x1, x2, y1, y2 = path.bbox()
         return (x1, y1, x2 - x1, y2 - y1), path.length(error=1e-5)
     if el.tag in {"polyline", "polygon"}:
-        xy = list(map(float, N.findall(el.get("points"))))
+        xy = list(map(float, N.findall(el.get("points", ""))))
         x, y = xy[::2], xy[1::2]
         points = list(zip(x, y, strict=False))
         if el.tag == "polygon":
@@ -192,8 +199,7 @@ def origin(style, markup):
     if raw == ["center"]:
         raw = ["50%", "50%"]
     ox, oy = (
-        float(N.search(v)[0]) * (d / 100 if v.endswith("%") else 1)
-        for v, d in zip(raw, [w, h], strict=True)
+        _num(v) * (d / 100 if v.endswith("%") else 1) for v, d in zip(raw, [w, h], strict=True)
     )
     return x + ox, y + oy
 
@@ -253,7 +259,10 @@ def sample(css, shapes):
                 prop: sorted(points.items()) for prop, points in frame_props.items()
             }
         else:
-            _, target = re.match(r"(#icon-[\w-]+)\s*(.*)", selector).groups()
+            matched = re.match(r"(#icon-[\w-]+)\s*(.*)", selector)
+            if matched is None:
+                raise ValueError(f"Unexpected motion selector {selector!r}")
+            _, target = matched.groups()
             rules.append((target, declarations(body)))
     all_animations, metadata, period = [], [], 1
     for i, shape in enumerate(shapes, 1):
