@@ -289,15 +289,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .px(18.0)
                     .py(6.0)
-                    .child(label(
-                        if *accepted {
-                            "Approval received. Waiting for the result…"
-                        } else {
-                            "Submitting approval…"
-                        },
-                        META,
-                        t.secondary,
-                    )),
+                    .child(
+                        label(
+                            if *accepted {
+                                "Approval received. Waiting for the result…"
+                            } else {
+                                "Submitting approval…"
+                            },
+                            META,
+                            t.secondary,
+                        )
+                        .role("status")
+                        .w_full()
+                        .wrap_anywhere(),
+                    ),
             );
         }
         if let Some(error) = &s.error
@@ -320,7 +325,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .min_w(0.0)
                             .max_h(88.0)
                             .scroll(ScrollSpec::default())
-                            .child(theme::paragraph(error, t.error).wrap_anywhere()),
+                            .child(theme::paragraph(error, t.error).role("alert")),
                     )
                     .child(
                         theme::catalog_ghost_icon("Dismiss", "Dismiss error", "x", t)
@@ -377,6 +382,7 @@ pub(crate) fn chat_shell_feedback(s: &State, t: Theme) -> Vec<El> {
                 .gap(4.0)
                 .child(
                     label(error, META, t.error)
+                        .role("alert")
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap_anywhere()
@@ -1036,6 +1042,58 @@ mod tests {
             rt.click("Settings");
             rt.frame(0.016);
             assert!(rt.find(key).is_none());
+        }
+    }
+
+    #[test]
+    fn shell_feedback_announces_status_and_error_on_every_primary_route() {
+        use rune::accesskit::{Live, Role};
+        for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+            for (page, name) in [
+                (Page::Home, "Home"),
+                (Page::Chat, "Chat"),
+                (Page::Routines, "Routines"),
+                (Page::Settings, "Settings"),
+            ] {
+                let mut rt = app()
+                    .init(move || {
+                        let mut s = State::default();
+                        home::preview(&mut s);
+                        s.page = page;
+                        s.approval_in_flight = Some(("fixture".into(), false));
+                        s
+                    })
+                    .headless_runtime(viewport, Env::default());
+                rt.frame(0.0);
+                let count = rt
+                    .accessibility_tree()
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::Status
+                            && node.live() == Some(Live::Polite)
+                            && node.label() == Some("Submitting approval…")
+                    })
+                    .count();
+                assert_eq!(count, 1, "{name} should announce approval exactly once");
+                rt.update(|s, _| {
+                    s.approval_in_flight = None;
+                    s.error = Some("Synthetic approval failure.".into());
+                });
+                rt.frame(0.0);
+                let count = rt
+                    .accessibility_tree()
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        node.role() == Role::Alert
+                            && node.live() == Some(Live::Assertive)
+                            && node.label() == Some("Synthetic approval failure.")
+                    })
+                    .count();
+                assert_eq!(count, 1, "{name} should announce failure exactly once");
+                assert!(rt.find("Dismiss").is_some());
+            }
         }
     }
 
