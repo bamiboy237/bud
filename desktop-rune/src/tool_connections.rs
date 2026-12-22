@@ -822,6 +822,7 @@ pub fn view(s: &State, t: Theme) -> El {
                             .a11y_selected(value == installed)
                             .press_on_return()
                             .focus_selected(value == installed)
+                            .preserve_focus_on_press(value == installed)
                             .radius(6.0)
                             .h(32.0)
                             .px(12.0)
@@ -841,17 +842,16 @@ pub fn view(s: &State, t: Theme) -> El {
                             ))
                             .disabled(s.busy)
                             .on_press(move |s: &mut State| {
-                                let already_selected = value == s.flags.contains("tools-installed");
+                                // The selected tab is not an implicit Cancel. Keep
+                                // an unsaved editor until explicit dismissal or departure.
+                                if value == s.flags.contains("tools-installed") {
+                                    return;
+                                }
                                 clear_editor(s);
                                 // A key belongs to Browse. Never leave an unsaved secret in a
                                 // hidden editor when navigating to Installed.
                                 if matches!(&s.setup_step, crate::onboarding::SetupStep::Key(_)) {
                                     crate::onboarding::reset_step(s);
-                                }
-                                // Selecting the current tab exits any editor but does not
-                                // duplicate the explicit refresh/search action.
-                                if already_selected {
-                                    return;
                                 }
                                 if value {
                                     s.flags.insert("tools-installed".into());
@@ -1674,6 +1674,11 @@ mod tests {
         rt.paste("unsaved-fixture-only");
         rt.frame(0.);
         assert_eq!(rt.state.field("COMPOSIO_API_KEY"), "unsaved-fixture-only");
+        rt.click("tools-tab-Browse");
+        rt.frame(0.);
+        assert_eq!(rt.state.field("COMPOSIO_API_KEY"), "unsaved-fixture-only");
+        assert!(rt.find("COMPOSIO_API_KEY").is_some());
+        assert_eq!(rt.presented_focus_key(), Some("COMPOSIO_API_KEY"));
         rt.click("tools-tab-Installed");
         rt.frame(0.);
         assert!(rt.find("integration-key-list").is_none());
@@ -1864,6 +1869,11 @@ mod tests {
         rt.paste("fixture-secret-only");
         rt.frame(0.);
         assert_eq!(rt.state.field(FIELDS[2]), "fixture-secret-only");
+        rt.click("tools-tab-Browse");
+        rt.frame(0.);
+        assert!(rt.find("tool-source-form").is_some());
+        assert_eq!(rt.state.field(FIELDS[2]), "fixture-secret-only");
+        assert_eq!(rt.presented_focus_key(), Some(FIELDS[2]));
         assert!(rt.elements().iter().all(|e| {
             !e.text
                 .as_deref()
