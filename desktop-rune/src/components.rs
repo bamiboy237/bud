@@ -1508,7 +1508,10 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
                 .key(format!("queued-task-{tid}"))
                 .help(format!("{text}: {status}"))
                 .press_on_return()
-                .on_press(move |s: &mut State| crate::chat::open_task(s, tid))
+                .disabled(s.task_fetch.is_some_and(|(_, id)| id == tid))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    crate::chat::open_task(s, tid, tx.by_keys())
+                })
         } else {
             row().key(format!("queued-task-missing-{idx}"))
         };

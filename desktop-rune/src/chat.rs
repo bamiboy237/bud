@@ -645,28 +645,55 @@ fn restore(id: String, title: &str, t: Theme) -> El {
         })
 }
 
-pub(crate) fn open_task(s: &mut State, tid: i64) {
-    if tid <= 0 || !s.snapshot.tasks.iter().any(|task| task["task_id"] == tid) {
+const TASK_FETCH_ERROR: &str = "Couldn’t load this task.";
+
+pub(crate) fn open_task(s: &mut State, tid: i64, keyboard: bool) {
+    if s.page != Page::Chat
+        || s.session.is_empty()
+        || tid <= 0
+        || !s.snapshot.tasks.iter().any(|task| task["task_id"] == tid)
+    {
         return;
     }
+    if s.task_fetch.is_some_and(|(_, pending)| pending == tid) {
+        return;
+    }
+    let (Some(api), Some(handle)) = (s.api.clone(), s.handle.clone()) else {
+        return;
+    };
     let session = s.session.clone();
-    s.mutate(
-        Method::GET,
-        format!("sessions/{session}/tasks/{tid}"),
-        None,
-        None,
-        move |s, mut doc, _| {
-            if session != s.session || s.page != Page::Chat {
+    let return_focus = if s.doc("task-detail")["task"]["task_id"] == tid {
+        "task-refresh"
+    } else {
+        "task-back"
+    };
+    s.task_fetch_revision = s.task_fetch_revision.wrapping_add(1);
+    let request = (s.task_fetch_revision, tid);
+    s.task_fetch = Some(request);
+    if s.error.as_deref() == Some(TASK_FETCH_ERROR) {
+        s.error = None;
+    }
+    tokio::spawn(async move {
+        let result = api
+            .get::<Value>(&format!("sessions/{session}/tasks/{tid}"))
+            .await;
+        handle.update(move |s, tx| {
+            if session != s.session || s.page != Page::Chat || s.task_fetch != Some(request) {
                 return;
             }
-            if doc["task"]["task_id"] != tid {
-                s.error = Some("Couldn’t load this task.".into());
-                return;
+            s.task_fetch = None;
+            match result {
+                Ok(mut doc) if doc["task"]["task_id"] == tid => {
+                    doc["parent"] = json!(session);
+                    s.docs.insert("task-detail", doc);
+                    if keyboard {
+                        tx.focus(return_focus, true);
+                    }
+                }
+                _ => s.error = Some(TASK_FETCH_ERROR.into()),
             }
-            doc["parent"] = json!(session);
-            s.docs.insert("task-detail", doc);
-        },
-    );
+        });
+    });
 }
 
 fn task_detail(s: &State, t: Theme) -> Option<El> {
@@ -689,8 +716,12 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                 .child(
                     ghost_icon("task-back", "Back to chat", crate::theme::ICON_BACK, t)
                         .key("task-back")
-                        .on_press(|s: &mut State| {
-                            s.docs.remove("task-detail");
+                        .press_on_return()
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.dismiss_task_detail();
+                            if tx.by_keys() {
+                                tx.focus(format!("queued-task-{tid}"), true);
+                            }
                         }),
                 )
                 .child(space())
@@ -702,8 +733,9 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                         t,
                     )
                     .key("task-refresh")
-                    .disabled(s.busy)
-                    .on_press(move |s: &mut State| open_task(s, tid)),
+                    .press_on_return()
+                    .disabled(s.task_fetch.is_some_and(|(_, id)| id == tid))
+                    .on_press(move |s: &mut State, tx: &mut Tx| open_task(s, tid, tx.by_keys())),
                 ),
         )
         .child(label(string(task, "title"), LABEL, t.ink).wrap_anywhere())
@@ -735,7 +767,7 @@ fn task_detail(s: &State, t: Theme) -> Option<El> {
                 .key("task-conversation")
                 .disabled(s.busy || s.sending)
                 .on_press(move |s: &mut State| {
-                    s.docs.remove("task-detail");
+                    s.dismiss_task_detail();
                     s.open_activity(target.clone());
                 }),
         );
@@ -1612,10 +1644,17 @@ impl MarkdownInline {
             .spans(self.spans)
             .selectable(true);
         if !self.links.is_empty() {
+            let mut targets = Vec::with_capacity(self.links.len());
             for link in self.links {
+                if let Some(href) = &link.href {
+                    targets.push((link.id.clone(), href.clone()));
+                }
                 node = node.link(link);
             }
-            node = node.on_link(|s: &mut State, destination, tx: &mut Tx| {
+            node = node.on_link(move |s: &mut State, id, tx: &mut Tx| {
+                let Some((_, destination)) = targets.iter().find(|(key, _)| key == id) else {
+                    return;
+                };
                 // Never interpret a generated URL as a tool invocation or load
                 // it automatically. Rune only receives it after user activation.
                 if tx
@@ -1724,6 +1763,7 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
     let mut quote_depth: usize = 0;
     let mut styles = Vec::new();
     let mut link_starts = Vec::new();
+    let mut link_index = 0;
     let mut lists: Vec<MarkdownList> = Vec::new();
     let mut table: Option<MarkdownTable> = None;
     for event in Parser::new_ext(
@@ -1838,11 +1878,15 @@ pub(crate) fn markdown(s: &State, key: &str, source: &str, t: Theme) -> El {
                         ..Span::new(start, block.text.len()).color(t.accent)
                     });
                     block.links.push(
-                        Link::new(start..block.text.len(), destination.clone())
-                            .href(destination.clone())
-                            .help(destination)
-                            .hover(LinkPaint::new().underline(t.accent)),
+                        Link::new(
+                            start..block.text.len(),
+                            format!("markdown-{key}-link-{link_index}"),
+                        )
+                        .href(destination.clone())
+                        .help(destination)
+                        .hover(LinkPaint::new().underline(t.accent)),
                     );
+                    link_index += 1;
                 }
             }
             Event::Code(value) => {
@@ -1995,6 +2039,178 @@ fn transcript_jump_resumes_following_without_reflow_or_stealing_the_reader() {
 
 #[cfg(test)]
 #[test]
+fn older_conversation_remains_readable_with_multiline_draft_in_all_palettes() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            for (w, h) in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview_empty(&mut s);
+                        s.docs.insert("settings", json!({"appearance":{"theme":preset,"mode":mode}}));
+                        let mut turns = Vec::new();
+                        for i in 0..48 {
+                            turns.push(json!({"role":"user","seq":i * 2 + 1,"text":format!("Review item {i}: {}", "Quarterly-".repeat(15))}));
+                            turns.push(json!({"role":"assistant","seq":i * 2 + 2,"text":format!("## Review {i}\n\n- First item\n  - Nested note\n\n> Reference quotation\n\nA source detail for the handoff. {}", "More text. ".repeat(8))}));
+                        }
+                        s.snapshot.transcript = serde_json::from_value(json!(turns)).unwrap();
+                        s.draft = TextEdit::new("Current notes for the report.\n".repeat(8));
+                        s.snapshot.tasks = vec![json!({"task_id":1,"title":"Prepare the handoff","status":"running"})];
+                        s
+                    })
+                    .headless_runtime((w,h), rune::Env::default());
+                rt.set_system_reduced_motion(mode == "dark");
+                rt.frame(0.0);
+                rt.frame(1.0 / 60.0);
+                let dock = rt.presented("composer-dock").unwrap().0;
+                let [_, _, _, th] = rt.presented("transcript").unwrap().0;
+                let [_, sy, _, sh] = rt.presented("send").unwrap().0;
+                assert!(
+                    th >= 108.0 && sy + sh <= h - 8.0,
+                    "{preset}/{mode} at {w} x {h}"
+                );
+                assert_eq!(rt.scroll_max_f64("transcript").unwrap().0, 0.0);
+                assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+                let [x, y, tw, th] = rt.presented("transcript").unwrap().0;
+                let max = rt.scroll_max_f64("transcript").unwrap().1;
+                rt.wheel(x + tw / 2.0, y + th / 2.0, 400.0);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let before_scroll = rt.scroll_offset_f64("transcript").unwrap().1;
+                assert!(before_scroll < max - 48.0, "actual wheel did not detach");
+                let [x, y, wi, he] = rt.presented("chat-jump-latest").unwrap().0;
+                rt.wheel(x + wi / 2.0, y + he / 2.0, 48.0);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                let offset = rt.scroll_offset_f64("transcript").unwrap().1;
+                assert!(
+                    offset < before_scroll,
+                    "overlay intercepts the reading scroll: {preset}/{mode}; prior {before_scroll}, now {offset}"
+                );
+                rt.update(|s, _| {
+                    s.stream
+                        .push(("current".into(), "Another update. ".repeat(120)))
+                });
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    (rt.scroll_offset_f64("transcript").unwrap().1 - offset).abs() < 1.0,
+                    "{preset}/{mode}: old {offset}, new {:?}",
+                    rt.scroll_offset_f64("transcript")
+                );
+                rt.update(|_, tx| tx.focus("chat-jump-latest", true));
+                rt.frame(0.0);
+                rt.key(rune::KeyEvent {
+                    key: Key::Enter,
+                    mods: Default::default(),
+                });
+                rt.settle_all();
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                assert_eq!(rt.scroll_at_bottom("transcript"), Some(true));
+                assert!(rt.find("chat-jump-latest").is_none());
+                assert_eq!(rt.presented("composer-dock").unwrap().0, dock);
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|node| node.key.as_deref() == Some("draft") && node.focused),
+                    "keyboard jump should bring focus to composer"
+                );
+                if let Some(base) = std::env::var_os("BUD_TRANSCRIPT_QA_DIR") {
+                    let base = std::path::PathBuf::from(base);
+                    let size = (w as u32, h as u32);
+                    let capture = |rt: &mut rune::Runtime<State>, state: &str| {
+                        let path = base.join(format!("{preset}-{mode}-{}-{state}.png", w as u32));
+                        let rgba = crate::cpu_frame(rt, size).unwrap();
+                        rune::render::write_png(&path, size.0, size.1, &rgba).unwrap();
+                    };
+                    capture(&mut rt, "latest");
+                    let [x, y, w, h] = rt.presented("transcript").unwrap().0;
+                    rt.wheel(x + w / 2.0, y + h / 2.0, 400.0);
+                    rt.frame(1.0 / 60.0);
+                    rt.frame(1.0 / 60.0);
+                    assert!(rt.find("chat-jump-latest").is_some());
+                    capture(&mut rt, "detached");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn code_copy_keyboard_and_selection_stay_local_and_confirmed() {
+    for reduced in [false, true] {
+        let mut rt = crate::app().init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.snapshot.transcript = serde_json::from_value(json!([
+                {"role":"assistant","seq":8,"text":"First snippet:\n\n```python\nanswer = 42\nprint(answer)\n```\n\nSecond snippet:\n\n```python\nvalue = 13\nprint(value)\n```"}
+            ])).unwrap();
+            s
+        }).headless_runtime((1120.0,780.0),rune::Env::default());
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        let copies = rt
+            .elements()
+            .into_iter()
+            .filter(|node| node.key.as_deref() == Some("copy"))
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), 2);
+        rt.update(|_, tx| tx.focus("code-turn-8-1", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.content().unwrap().text(),
+            "answer = 42\nprint(answer)\n"
+        );
+        assert_eq!(rt.state.copied_blocks.len(), 1);
+        assert_eq!(rt.find("copy-feedback-motion").is_some(), !reduced);
+        let text = rt
+            .elements()
+            .into_iter()
+            .find(|node| node.text.as_deref() == Some("value = 13\nprint(value)"))
+            .unwrap();
+        let [x, y, _, _] = text.rect;
+        rt.pointer_down(x + 13.0, y + 12.0);
+        rt.pointer_move(x + 80.0, y + 29.0);
+        rt.pointer_up(x + 80.0, y + 29.0);
+        assert!(
+            rt.selected_text().is_some_and(|s| s.contains("value")),
+            "code text should be selectable"
+        );
+        clipboard.fail_writes(Some("denied"));
+        rt.update(|_, tx| tx.focus("code-turn-8-3", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            clipboard.content().unwrap().text(),
+            "answer = 42\nprint(answer)\n"
+        );
+        assert_eq!(
+            rt.state.copied_blocks.len(),
+            1,
+            "failed clipboard write must not look successful"
+        );
+        assert!(rt.state.error.is_some());
+        rt.frame(2.0);
+        assert!(rt.state.copied_blocks.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn attachment_only_messages_have_no_empty_bubble_and_keep_long_names_accessible() {
     let filename = format!("Quarterly-研究-{}.pdf", "x".repeat(120));
     let expected_title = format!("Open {filename}");
@@ -2042,7 +2258,7 @@ fn markdown_preserves_nested_lists_and_actually_opens_safe_links() {
             preview_empty(&mut s);
             s.snapshot.transcript = serde_json::from_value(json!([
                 {"role":"assistant","text":format!(
-                    "# Project notes\n\nA [report]({URL}) and [unsafe](javascript:alert(1)).\n\n- First item\n  - Nested detail\n- Second item\n\n> Source quotation\n\n| Document | Link |\n|---|---|\n| Handoff | [Table report]({TABLE_URL}) |"
+                    "# Project notes\n\nA [report]({URL}) and [second copy]({URL}) and [unsafe](javascript:alert(1)).\n\n- First item\n  - Nested detail\n- Second item\n\n> Source quotation\n\n| Document | Link |\n|---|---|\n| Handoff | [Table report]({TABLE_URL}) |"
                 )}
             ])).unwrap();
             s
@@ -2075,9 +2291,31 @@ fn markdown_preserves_nested_lists_and_actually_opens_safe_links() {
         rt.take_url_requests().is_empty(),
         "rendering must not open links"
     );
-    rt.click(URL);
+    let link = |index| format!("markdown-turn-local-0-link-{index}");
+    let [x, y, w, h] = paragraph;
+    let start = (0..w as usize)
+        .map(|i| x + i as f32)
+        .find(|px| rt.text_offset_at("markdown-block-1", *px, y + h / 2.0) == Some(3))
+        .unwrap();
+    rt.pointer_down(start, y + h / 2.0);
+    rt.pointer_move(start + 80.0, y + h / 2.0);
+    rt.pointer_up(start + 80.0, y + h / 2.0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "dragging to select text must not activate its link"
+    );
+    rt.click(&link(0));
     assert_eq!(rt.take_url_requests(), [URL]);
-    rt.click(TABLE_URL);
+    rt.update(|_, tx| tx.focus(&link(1), true));
+    rt.frame(0.0);
+    assert_eq!(rt.presented_focus_key(), Some(link(1).as_str()));
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.take_url_requests(), [URL]);
+    rt.click(&link(2));
     assert_eq!(rt.take_url_requests(), [TABLE_URL]);
     for unsafe_url in [
         "file:///etc/passwd",
@@ -3241,4 +3479,156 @@ fn removing_last_attachment_returns_to_the_input_and_keeps_the_draft() {
     assert!(rt.find("staged-files").is_none());
     assert_eq!(rt.presented_focus_key(), Some("draft"));
     assert_eq!(rt.state.draft.text, "Keep the current request.");
+}
+
+#[test]
+fn delayed_task_fetch_does_not_reopen_a_dismissed_detail_or_old_navigation() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            preview_empty(&mut s);
+            s.api = Some(api);
+            s.snapshot.tasks = (1..3).map(|id| json!({
+                "task_id":id,"title":format!("Task {id}"),"status":"running"
+            })).collect();
+            s.docs.insert("task-detail",json!({
+                "parent":"empty-conversation","task":{"task_id":1,"title":"Task 1","status":"running"}
+            }));
+            s
+        })
+        .headless_runtime((720.0,510.0),rune::Env::default());
+    let accept_request = |id: i64| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let conn = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("no task GET: {e}"),
+            }
+        };
+        conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(&conn);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(
+            line.trim(),
+            format!("GET /sessions/empty-conversation/tasks/{id} HTTP/1.1")
+        );
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        conn
+    };
+    let respond = |mut conn: std::net::TcpStream, id: i64| {
+        let body = json!({"task":{"task_id":id,"title":format!("Task {id}"),"status":"completed","outcome":"delivered"}}).to_string();
+        write!(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    };
+    let wait = |rt: &mut rune::Runtime<State>| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.state.task_fetch.is_some() {
+            assert!(Instant::now() < deadline, "task GET did not complete");
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        rt.frame(1.0 / 60.0);
+    };
+    rt.frame(0.0);
+    rt.click("task-refresh");
+    let refresh = accept_request(1);
+    assert!(rt.state.task_fetch.is_some());
+    rt.click("task-back");
+    assert!(rt.find("task-detail").is_none());
+    respond(refresh, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rt.find("task-detail").is_none(),
+        "refresh response reopened dismissed detail"
+    );
+
+    rt.click("queued-task-1");
+    let old_nav = accept_request(1);
+    assert!(rt.state.task_fetch.is_some());
+    rt.click("Settings");
+    rt.click("Chat");
+    respond(old_nav, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        rt.find("task-detail").is_none(),
+        "fetch reopened old navigation"
+    );
+
+    rt.click("queued-task-1");
+    let old = accept_request(1);
+    rt.click("queued-task-2");
+    let current = accept_request(2);
+    respond(current, 2);
+    wait(&mut rt);
+    respond(old, 1);
+    for _ in 0..12 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.doc("task-detail")["task"]["task_id"], 2);
+    assert_eq!(rt.state.doc("task-detail")["task"]["outcome"], "delivered");
+
+    rt.click("task-back");
+    rt.click("queued-task-1");
+    let first = accept_request(1);
+    rt.click("queued-task-2");
+    let middle = accept_request(2);
+    rt.click("queued-task-1");
+    let latest = accept_request(1);
+    respond(latest, 1);
+    wait(&mut rt);
+    respond(middle, 2);
+    let mut stale_failure = first;
+    stale_failure
+        .write_all(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rt.state.doc("task-detail")["task"]["task_id"], 1);
+    assert_eq!(rt.state.doc("task-detail")["task"]["outcome"], "delivered");
+    assert!(
+        rt.state.error.is_none(),
+        "stale fetch failure showed a global error"
+    );
+    rt.update(|_, tx| tx.focus("task-back", true));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.0);
+    assert!(rt.find("task-detail").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("queued-task-1"));
 }

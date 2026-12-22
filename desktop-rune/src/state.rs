@@ -257,6 +257,8 @@ pub struct State {
     pub computer: crate::computer_flow::ComputerFlow,
     pub page: Page,
     navigation_revision: u64,
+    pub(crate) task_fetch: Option<(u64, i64)>,
+    pub(crate) task_fetch_revision: u64,
     pub tab: Tab,
     pub session: String,
     pub primary_session: String,
@@ -513,6 +515,11 @@ impl State {
         });
     }
 
+    pub(crate) fn dismiss_task_detail(&mut self) {
+        self.task_fetch = None;
+        self.docs.remove("task-detail");
+    }
+
     pub fn navigate(&mut self, page: Page) {
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
         self.copy_pending.clear();
@@ -527,7 +534,7 @@ impl State {
         if page != Page::Home {
             self.home_receipt = None;
         }
-        self.docs.remove("task-detail");
+        self.dismiss_task_detail();
         self.artifacts.close();
         if self.page != page {
             self.settings_hovered.clear();
@@ -1005,6 +1012,7 @@ impl State {
         if self.busy || self.sending {
             return;
         }
+        self.task_fetch = None;
         self.busy = true;
         self.error = None;
         let revision = self.navigation_revision;
@@ -1059,6 +1067,7 @@ impl State {
         handle: AppHandle<State>,
     ) {
         crate::motion_hold::disarm(self);
+        self.dismiss_task_detail();
         self.artifacts.close();
         if let Some(follower) = self.follower.take() {
             follower.abort();
