@@ -466,7 +466,10 @@ fn private_preview_width(frame: &Image, window_height: f32) -> Option<f32> {
         // Keep tall captures readable in the existing scroll area.
         return None;
     }
-    let available_height = (window_height - 286.0).max(160.0);
+    // Reserve the final keyboard row and the workspace's bottom inset,
+    // not just its nominal screen rectangle.
+    let chrome = if window_height < 600.0 { 302.0 } else { 286.0 };
+    let available_height = (window_height - chrome).max(160.0);
     Some(available_height * width as f32 / height as f32)
 }
 
@@ -817,7 +820,7 @@ fn tab_title(tab: &Value, include_host: bool) -> String {
     match (title.is_empty(), host.is_empty(), include_host) {
         (true, true, _) => "Browser tab".into(),
         (true, false, _) => host.to_owned(),
-        (false, false, true) => format!("{title} · {host}"),
+        (false, false, true) => format!("{title} ({host})"),
         _ => title.to_owned(),
     }
 }
@@ -870,11 +873,13 @@ fn tab_strip(s: &State, doc: &Value, id: &str, available: f32, t: Theme) -> El {
     let mut strip = row().gap(4.0).items_center();
     for tab in &tabs {
         let key = string(tab, "id").to_owned();
+        let title = tab_title(tab, false);
         let name = tab_title(tab, true);
         let active = key == id;
         let focus_key = format!("tab-{key}");
-        let button = inline(&name, t)
+        let button = inline(&title, t)
             .key(focus_key.clone())
+            .label(name.clone())
             .w(144.0)
             .h(28.0)
             .shrink_by(0.0)

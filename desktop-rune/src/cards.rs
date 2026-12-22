@@ -169,23 +169,24 @@ fn file_search_summary(call: &Activity) -> Option<String> {
     if !matches!(outcome.as_str(), "success" | "ok") {
         return None;
     }
+    let data: Value = serde_json::from_str(result).unwrap_or_default();
+    if data["ok"] == false || data["successful"] == false || !data["error"].is_null() {
+        return None;
+    }
     let scope = ["path", "directory"]
         .into_iter()
         .find_map(|key| call.args[key].as_str().and_then(source_name));
     let mut title = scope.map_or_else(
         || "Searched files".to_owned(),
-        |scope| format!("Search · {scope}"),
+        |scope| format!("Searched {scope}"),
     );
-    if let Some(count) = serde_json::from_str::<Value>(result)
-        .ok()
-        .and_then(|value| value["count"].as_u64())
-    {
-        title.push_str(&format!(" · {count} found"));
+    if let Some(count) = data["count"].as_u64() {
+        title.push_str(&format!(" ({count} found)"));
     }
     Some(title)
 }
 
-fn source_title(sources: &[Evidence]) -> String {
+fn source_title(sources: &[Evidence], search: Option<String>) -> String {
     let files = sources
         .iter()
         .filter(|source| source.kind == "file")
@@ -195,7 +196,7 @@ fn source_title(sources: &[Evidence]) -> String {
         .filter(|source| source.kind == "email")
         .count();
     let calendar = sources.iter().any(|source| source.kind == "calendar");
-    let mut groups = Vec::new();
+    let mut groups: Vec<String> = search.into_iter().collect();
     if files > 0 {
         groups.push(format!(
             "Checked {files} file{}",
@@ -211,7 +212,27 @@ fn source_title(sources: &[Evidence]) -> String {
     if calendar {
         groups.push("Checked Calendar".into());
     }
-    groups.join(" · ")
+    let total = groups.len();
+    let mut title = String::new();
+    for (index, group) in groups.into_iter().enumerate() {
+        if index == 0 {
+            title.push_str(&group);
+        } else {
+            if index + 1 == total {
+                title.push_str(if total == 2 { " and " } else { ", and " });
+            } else {
+                title.push_str(", ");
+            }
+            // Each generated group starts with an ASCII verb. Preserve path,
+            // provider and document casing in the remainder of the sentence.
+            let mut chars = group.chars();
+            if let Some(first) = chars.next() {
+                title.extend(first.to_lowercase());
+                title.push_str(chars.as_str());
+            }
+        }
+    }
+    title
 }
 
 pub fn active_step(tool: &str) -> &'static str {
@@ -234,9 +255,14 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
     if sources.is_empty() && search.is_none() {
         return None;
     }
-    let title = search.unwrap_or_else(|| source_title(&sources));
+    let title = source_title(&sources, search);
     if sources.is_empty() {
-        return Some(label(title, META, t.secondary).key(format!("activity-{seq}")));
+        return Some(
+            label(title, META, t.secondary)
+                .key(format!("activity-{seq}"))
+                .w_full()
+                .wrap_anywhere(),
+        );
     }
     let open = s.disclosed.contains(&seq);
     let heading = action(&title, t)
@@ -246,7 +272,12 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
         .gap(6.0)
         .expanded(open)
         .child(catalog_icon("circle-check", t.icon.sm, t.good))
-        .child(label(title, META, t.secondary).min_w(0.0).truncate_fade())
+        .child(
+            label(&title, META, t.secondary)
+                .min_w(0.0)
+                .truncate_fade()
+                .help_when_truncated(title),
+        )
         .child(
             catalog_icon("chevron-down", 11.0, t.secondary)
                 .rotate(if open { std::f32::consts::PI } else { 0.0 })
@@ -448,7 +479,7 @@ fn pending_review_context(item: &Value) -> Option<String> {
     if start.date_naive() == end.date_naive() && start.offset() == end.offset() {
         Some(format!(
             "{}–{}",
-            start.format("%a, %b %-d · %-I:%M %p"),
+            start.format("%a, %b %-d, %-I:%M %p"),
             end.format("%-I:%M %p")
         ))
     } else {
@@ -496,9 +527,14 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
                     str::to_owned,
                 )
         };
-        let flag = format!("review-row:{}:{id}", s.session);
+        let open_key = format!("review-row-open:{}:{id}", s.session);
+        let closed_key = format!("review-row-closed:{}:{id}", s.session);
         let revising = s.flags.contains(&format!("revise-open-{id}"));
-        let open = revising || ((index == 0) ^ s.flags.contains(&flag));
+        // A row's explicit disclosure survives changes to the queue order.
+        // The first row is only the default when the owner has not chosen.
+        let open = revising
+            || s.flags.contains(&open_key)
+            || (index == 0 && !s.flags.contains(&closed_key));
         let context = if open {
             None
         } else if changed_recipient {
@@ -512,7 +548,9 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
         };
         let accessible = context
             .as_ref()
-            .map_or_else(|| title.clone(), |context| format!("{title} · {context}"));
+            .map_or_else(|| title.clone(), |context| format!("{title}, {context}"));
+        let session = s.session.clone();
+        let request = (**item).clone();
         let toggle = action(&accessible, t)
             .key(format!("review-row-{id}"))
             .disabled(revising)
@@ -559,7 +597,17 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
                 t.secondary,
             ))
             .on_press(move |s: &mut State, tx: &mut Tx| {
-                dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
+                if s.session != session || !s.snapshot.pending_approvals.contains(&request) {
+                    return;
+                }
+                if open {
+                    s.flags.remove(&open_key);
+                    s.flags.insert(closed_key.clone());
+                } else {
+                    s.flags.remove(&closed_key);
+                    s.flags.insert(open_key.clone());
+                }
+                tx.animated();
             });
         queue = queue.child(toggle);
         if open {
@@ -802,8 +850,15 @@ fn exact_fields(item: &Value) -> Option<Vec<ReviewField>> {
                     Value::String(value),
                 ) => chrono::DateTime::parse_from_rfc3339(value)
                     .ok()?
-                    .format("%a, %b %-d, %Y · %-I:%M:%S%.f %p %:z")
+                    .format("%a, %b %-d, %Y, %-I:%M:%S%.f %p %:z")
                     .to_string(),
+                // Slack channels are often expressed as #channel-name. The
+                // leading hash is part of the destination, not a Markdown heading.
+                ("channel", Value::String(value))
+                    if value.strip_prefix('#').and_then(source_name).is_some() =>
+                {
+                    value.clone()
+                }
                 (key, Value::String(value))
                     if !matches!(
                         key,
@@ -895,14 +950,25 @@ fn exact_review(id: &str, mut fields: Vec<ReviewField>, t: Theme) -> El {
         .w_full()
         .gap(8.0)
         .children(fields.into_iter().map(|(name, value)| {
+            // Keep the exact message/description and long recipient lists
+            // reviewable in a local viewport, rather than pushing the fixed
+            // decision controls out of the transcript.
+            let bounded = name == "Exact file content"
+                || value.chars().count() > 220
+                || value.lines().count() > 4;
             let exact = if name == "Exact file content" && value.is_empty() {
                 label("Empty file", META, t.secondary)
             } else {
                 paragraph(value, t.prose).selectable(true)
             };
-            let content = if name == "Exact file content" {
+            let content = if bounded {
+                let key = if name == "Exact file content" {
+                    format!("file-content-{id}")
+                } else {
+                    format!("exact-content-{id}-{name}")
+                };
                 col()
-                    .key(format!("file-content-{id}"))
+                    .key(key)
                     .w_full()
                     .max_h(if t.short_viewport { 128.0 } else { 240.0 })
                     .scroll(ScrollSpec {
@@ -1220,11 +1286,10 @@ pub(crate) fn email_origin(item: &Value) -> (String, String, String, String, Opt
 
 fn is_positive_status(val: &str) -> bool {
     let lower = val.trim().to_ascii_lowercase();
-    lower.contains("ready")
-        || lower.contains("approved")
-        || lower.contains("done")
-        || lower.contains("complete")
-        || lower.contains("in progress")
+    matches!(
+        lower.as_str(),
+        "ready" | "ready for review" | "approved" | "done" | "complete" | "completed"
+    )
 }
 
 /// Keep the native input itself editable (or selectable when bound to the
@@ -1253,7 +1318,7 @@ fn mail_field(
         .key(key.clone())
         .label(name)
         .read_only(read_only)
-        .placeholder(hint, t.muted)
+        .placeholder(hint, t.secondary)
         .color(t.ink)
         .caret(t.ink, t.accent.alpha(0.24))
         .w_full()
@@ -1298,41 +1363,57 @@ fn mail_field(
 
 pub fn previous_draft(s: &State, item: &Value, t: Theme) -> El {
     let (to, subject, body, _, _) = email_origin(item);
-    let key = format!("previous-mail-{}", string(item, "approval_id"));
+    let id = string(item, "approval_id");
+    let key = format!("previous-mail-{id}");
     let open = s.flags.contains(&key);
-    let mut panel = col().w_full().max_w(512.0).items_start().gap(8.0).child(
-        action("Earlier draft", t)
-            .key(key.clone())
-            .min_h(34.0)
-            .px(12.0)
-            .gap(8.0)
-            .radius(10.0)
-            .expanded(open)
-            .fill(t.fill.alpha(0.85))
-            .hover_fill(t.fill)
-            .child(catalog_icon("mail", t.icon.md, t.rose))
-            .child(label("Earlier draft", LABEL, t.ink))
-            .child(label("·", META, t.secondary))
-            .child(label(subject, META, t.secondary).min_w(0.0).truncate_fade())
-            .child(catalog_icon(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                t.icon.md,
-                t.secondary,
-            ))
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                dispatch(s, tx, ComponentAction::ToggleFlag { key: key.clone() })
-            }),
-    );
+    let mut panel = col()
+        .key(format!("{key}-container"))
+        .w_full()
+        .max_w(512.0)
+        .items_start()
+        .gap(8.0)
+        .child(
+            action("Earlier draft", t)
+                .key(key.clone())
+                .min_h(34.0)
+                .px(12.0)
+                .gap(8.0)
+                .radius(10.0)
+                .expanded(open)
+                .fill(t.fill.alpha(0.85))
+                .hover_fill(t.fill)
+                .child(catalog_icon("mail", t.icon.md, t.rose))
+                .child(label("Earlier draft", LABEL, t.ink))
+                .child(
+                    label(&subject, META, t.secondary)
+                        .min_w(0.0)
+                        .truncate_fade()
+                        .help_when_truncated(subject.clone()),
+                )
+                .child(catalog_icon(
+                    if open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    t.icon.md,
+                    t.secondary,
+                ))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    dispatch(s, tx, ComponentAction::ToggleFlag { key: key.clone() })
+                }),
+        );
     if open {
         panel = panel.child(
             card(t)
                 .padding(16.0)
                 .gap(10.0)
-                .key("previous-mail-content")
+                .key(format!("previous-mail-content-{id}"))
+                .max_h(if t.short_viewport { 132.0 } else { 240.0 })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(8.0)
                 .child(paragraph(to, t.secondary).wrap_anywhere().selectable(true))
                 .child(paragraph(body, t.prose).wrap_anywhere().selectable(true)),
         );
@@ -1998,6 +2079,11 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
             col()
                 .key(format!("thread-{id}"))
                 .w_full()
+                .max_h(if t.short_viewport { 100.0 } else { 240.0 })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(8.0)
                 .px(if embedded { 4.0 } else { 14.0 })
                 .py(8.0)
                 .gap(10.0)
@@ -3298,7 +3384,7 @@ fn collapsed_review_describes_edited_destination_not_original_title() {
         rt.accessibility_tree()
             .nodes
             .iter()
-            .any(|(_, node)| { node.label() == Some("Send email · owner-edited@example.test") })
+            .any(|(_, node)| { node.label() == Some("Send email, owner-edited@example.test") })
     );
     assert!(rt.find("email-send-fixture-send").is_none());
     rt.update(|s, _| {
@@ -3312,7 +3398,7 @@ fn collapsed_review_describes_edited_destination_not_original_title() {
         rt.accessibility_tree()
             .nodes
             .iter()
-            .any(|(_, node)| { node.label() == Some("Send email · Check edits") })
+            .any(|(_, node)| { node.label() == Some("Send email, Check edits") })
     );
     rt.click("review-row-fixture-send");
     rt.frame(0.0);
@@ -3655,3 +3741,7 @@ fn email_note_cannot_submit_on_pointer_blur_during_native_ime_preedit() {
         "disabled Send note must not dispatch an earlier draft after preedit blur"
     );
 }
+
+#[cfg(test)]
+#[path = "card_qa.rs"]
+mod card_qa;

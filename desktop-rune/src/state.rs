@@ -317,6 +317,41 @@ pub struct State {
     pub(crate) handle: Option<AppHandle<State>>,
 }
 
+// Draft inputs, local answers and review comments belong to the specific
+// displayed request, not just its reusable UI ID.
+fn approval_input_id(key: &str) -> Option<&str> {
+    key.strip_prefix("answer-")
+        .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+        .or_else(|| {
+            key.strip_prefix("draft-")
+                .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
+        })
+        .or_else(|| key.strip_prefix("revise-open-"))
+        .or_else(|| key.strip_prefix("revise-"))
+        .or_else(|| key.strip_prefix("remember-"))
+        .or_else(|| key.strip_prefix("custom-answer-"))
+        .or_else(|| key.strip_prefix("original-"))
+        .or_else(|| key.strip_prefix("copies-"))
+        .or_else(|| key.strip_prefix("email-options-"))
+}
+
+fn approval_resolved(old: &[Value], next: &[Value], id: &str) -> bool {
+    old.iter().any(|item| string(item, "approval_id") == id)
+        && !next.iter().any(|item| string(item, "approval_id") == id)
+}
+
+fn approval_input_stale(old: &[Value], next: &[Value], id: &str) -> bool {
+    old.iter().any(|previous| {
+        string(previous, "approval_id") == id
+            && !next.iter().any(|current| {
+                string(current, "approval_id") == id
+                    && ["tool", "args", "preview", "review", "require_full_preview"]
+                        .into_iter()
+                        .all(|field| previous[field] == current[field])
+            })
+    })
+}
+
 impl State {
     pub fn with_handle(handle: AppHandle<Self>) -> Self {
         Self {
@@ -1325,6 +1360,22 @@ impl State {
         {
             tx.cancel_pointer();
         }
+        if let Some(next) = &snapshot
+            && let Some(key) = tx.focused().map(str::to_owned)
+            && approval_input_id(&key).is_some_and(|id| {
+                approval_input_stale(
+                    &self.snapshot.pending_approvals,
+                    &next.pending_approvals,
+                    id,
+                )
+            })
+        {
+            // Do not allow a pending IME composition or pointer gesture bound
+            // to an older request to land in the replacement request.
+            self.cancel_field_composition(&key);
+            tx.blur();
+            tx.cancel_pointer();
+        }
         self.apply_event(event, snapshot);
         handled
     }
@@ -1380,32 +1431,37 @@ impl State {
             }) {
                 self.approval_in_flight = None;
             }
-            let resolved = |id: &str| {
-                self.snapshot
-                    .pending_approvals
-                    .iter()
-                    .any(|item| string(item, "approval_id") == id)
-                    && !pending.iter().any(|item| string(item, "approval_id") == id)
-            };
-            let keep_for_approval = |key: &str| {
-                let id = key
-                    .strip_prefix("answer-")
-                    .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
-                    .or_else(|| {
-                        key.strip_prefix("draft-")
-                            .and_then(|rest| rest.rsplit_once('-').map(|(id, _)| id))
-                    })
-                    .or_else(|| key.strip_prefix("revise-open-"))
-                    .or_else(|| key.strip_prefix("revise-"))
-                    .or_else(|| key.strip_prefix("remember-"));
-                match id {
-                    Some(id) => !resolved(id),
-                    None => true,
-                }
-            };
+            let previous = &self.snapshot.pending_approvals;
+            let resolved = |id: &str| approval_resolved(previous, pending, id);
+            let stale = |id: &str| approval_input_stale(previous, pending, id);
+            let keep_for_approval = |key: &str| approval_input_id(key).is_none_or(|id| !stale(id));
+            let custom_mode_stale = self
+                .fields
+                .get("custom-answer-mode")
+                .and_then(|edit| edit.text.strip_prefix(&format!("{}:", self.session)))
+                .is_some_and(stale);
+            if custom_mode_stale {
+                self.fields.remove("custom-answer-mode");
+            }
             self.choices.retain(|key, _| keep_for_approval(key));
             self.fields.retain(|key, _| keep_for_approval(key));
-            self.flags.retain(|key| keep_for_approval(key));
+            self.flags.retain(|key| {
+                if !keep_for_approval(key) {
+                    return false;
+                }
+                if let Some(id) = key.strip_prefix("remember-")
+                    && pending
+                        .iter()
+                        .any(|item| string(item, "approval_id") == id && item["grantable"] != true)
+                {
+                    return false;
+                }
+                let row_id = key
+                    .strip_prefix("review-row-open:")
+                    .or_else(|| key.strip_prefix("review-row-closed:"))
+                    .and_then(|rest| rest.strip_prefix(&format!("{}:", self.session)));
+                row_id.is_none_or(|id| !resolved(id))
+            });
             let keep_item =
                 |key: &str| key.strip_prefix("approval:").is_none_or(|id| !resolved(id));
             self.snooze_until.retain(|key, _| keep_item(key));

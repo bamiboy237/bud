@@ -82,7 +82,6 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
         return preview;
     }
     let status_col = t.lifecycle_color(spec.status.as_str());
-    let status_badge = badge(spec.status.label(), status_col, t);
     let mut ctx = RenderCtx {
         spec: &spec,
         state: s,
@@ -109,12 +108,16 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
 
     let mut header_tail = row().gap(6.0).items_center().shrink_by(0.0);
     if let Some(tid) = spec.task_id {
-        header_tail = header_tail.child(label(format!("Task #{tid}"), MICRO, t.muted));
+        header_tail = header_tail.child(label(format!("Task #{tid}"), MICRO, t.secondary));
     }
     if spec.revision > 1 {
-        header_tail = header_tail.child(label(format!("v{}", spec.revision), MICRO, t.muted));
+        header_tail = header_tail.child(label(format!("v{}", spec.revision), MICRO, t.secondary));
     }
-    header_tail = header_tail.child(status_badge);
+    // A completed result is the surface's resting state, not an exception
+    // that needs a badge. Review / failure states retain their explicit status.
+    if spec.status != LifecycleState::Completed {
+        header_tail = header_tail.child(badge(spec.status.label(), status_col, t));
+    }
 
     let extra_meta = (
         spec.summary.as_deref(),
@@ -301,7 +304,11 @@ impl RenderCtx<'_> {
                     .gap(t.space.xs)
                     .radius(t.radius.lg)
                     .fill(t.well)
-                    .child(label(title, MICRO, t.muted).truncate_fade())
+                    .child(
+                        label(title, MICRO, t.secondary)
+                            .truncate_fade()
+                            .help_when_truncated(title.clone()),
+                    )
                     .child(label(value, KPI, t.ink).truncate_fade());
                 if let Some(d) = delta {
                     out = out.child(row().w_full().child(badge(
@@ -436,7 +443,7 @@ impl RenderCtx<'_> {
             .gap(5.0)
             .children(items.iter().enumerate().map(|(idx, item)| {
                 let val = format!(
-                    "{} · {:.0}%",
+                    "{} ({:.0}%)",
                     fmt_val(item.value, unit),
                     (item.value / total) * 100.0
                 );
@@ -464,11 +471,11 @@ impl RenderCtx<'_> {
                 columns
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.muted)),
+                    .map(|(i, c)| table_cell(&c.to_uppercase(), i, MICRO, t.secondary)),
             );
         let mut tbl = col().w_full().child(hdr);
         if rows.is_empty() {
-            tbl = tbl.child(label("No entries.", META, t.muted).px(10.0).py(10.0));
+            tbl = tbl.child(label("No entries.", META, t.secondary).px(10.0).py(10.0));
         }
         for (idx, cells) in rows.iter().enumerate() {
             if idx > 0 {
@@ -495,7 +502,7 @@ impl RenderCtx<'_> {
                 .w_full()
                 .gap(5.0)
                 .child(tbl)
-                .child(label(c, META, t.muted)),
+                .child(label(c, META, t.secondary)),
             None => tbl,
         }
     }
@@ -551,7 +558,7 @@ impl RenderCtx<'_> {
                 row()
                     .w_full()
                     .items_center()
-                    .child(label(range, META, t.muted).grow(1.0))
+                    .child(label(range, META, t.secondary).grow(1.0))
                     .child(label(format!("Latest {last}"), TABULAR, t.ink)),
             );
         }
@@ -664,7 +671,11 @@ impl RenderCtx<'_> {
                         .min_w(0.0)
                         .gap(1.0)
                         .child(label(title, LABEL, t.ink).truncate_fade())
-                        .child(label(path, MICRO.mono(), t.muted).truncate_fade()),
+                        .child(
+                            label(path, MICRO.mono(), t.secondary)
+                                .truncate_fade()
+                                .help_when_truncated(path.to_owned()),
+                        ),
                 )
                 .child(
                     row()
@@ -818,7 +829,14 @@ impl RenderCtx<'_> {
                 .child(indicator)
                 .child(copy);
             if let Some(detail) = opt.detail.as_deref() {
-                row_el = row_el.child(label(detail, META, t.muted).shrink_by(0.0));
+                row_el = row_el.child(
+                    label(
+                        detail,
+                        META,
+                        if opt.disabled { t.muted } else { t.secondary },
+                    )
+                    .shrink_by(0.0),
+                );
             }
             row_el = row_el.on_press(move |st: &mut State, tx: &mut Tx| {
                 st.flags.remove(&skip_flag);
@@ -898,7 +916,11 @@ impl RenderCtx<'_> {
                     .py(10.0)
                     .radius(t.radius.md)
                     .fill(t.well)
-                    .child(label("Nothing scheduled for this window.", META, t.muted)),
+                    .child(label(
+                        "Nothing scheduled for this window.",
+                        META,
+                        t.secondary,
+                    )),
             );
         }
         for ev in items {
@@ -941,12 +963,12 @@ impl RenderCtx<'_> {
                         .child(badge(status_label, status_color, t)),
                 )
                 .child(
-                    label(meta_parts.join(" · "), META, t.secondary)
+                    label(meta_parts.join(", "), META, t.secondary)
                         .w_full()
                         .wrap_anywhere(),
                 );
             if let Some(summary) = ev.summary.as_deref() {
-                detail = detail.child(label(summary, META, t.muted).w_full().wrap_anywhere());
+                detail = detail.child(label(summary, META, t.secondary).w_full().wrap_anywhere());
             }
             if !self.state.in_activity() && matches!(ev.status.as_str(), "confirmed" | "tentative")
             {
@@ -1018,7 +1040,7 @@ impl RenderCtx<'_> {
                     .py(10.0)
                     .radius(t.radius.md)
                     .fill(t.well)
-                    .child(label("No photos in this set.", META, t.muted)),
+                    .child(label("No photos in this set.", META, t.secondary)),
             );
         }
 
@@ -1259,7 +1281,7 @@ fn receipt_status(decision: &str, status: &str) -> (&'static str, &'static str) 
         ("approved", "confirmed") => ("Confirmed", "shield-check"),
         ("expired", _) => ("Expired", "clock-3"),
         ("denied", _) | (_, "denied") => ("Declined", "circle-x"),
-        ("approved", _) => ("Approved · unconfirmed", "clock-3"),
+        ("approved", _) => ("Approved, unconfirmed", "clock-3"),
         _ => ("Recorded", "clock-3"),
     }
 }
@@ -1295,7 +1317,7 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
         )
         .child(label(status_text, META, tone).shrink_by(0.0));
     let head = if detail.is_some() || timestamp.is_some() {
-        action(&format!("{} · {status_text}", view.title), t)
+        action(&format!("{}, {status_text}", view.title), t)
             .key(format!("{}-details", view.key))
             .w_full()
             .min_h(28.0)
@@ -1331,7 +1353,7 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
         if let Some(at) = timestamp {
             receipt = receipt.child(
                 label(
-                    format!("Decision · {}", at.format("%b %-d, %Y · %-I:%M %p %:z")),
+                    format!("Decision: {}", at.format("%b %-d, %Y, %-I:%M %p %:z")),
                     META,
                     t.secondary,
                 )
@@ -1511,7 +1533,7 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
                     .min_w(0.0)
                     .truncate_fade(),
             )
-            .child(label(Theme::lifecycle_label(status), META, t.muted).shrink_by(0.0));
+            .child(label(Theme::lifecycle_label(status), META, t.secondary).shrink_by(0.0));
         if item_id > 0 {
             bar = bar.child(
                 inline("Cancel task", t)

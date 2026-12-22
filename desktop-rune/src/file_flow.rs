@@ -1,4 +1,4 @@
-use rune::{El, Tx, col, el, row};
+use rune::{El, Tx, col, row};
 use serde_json::{Value, json};
 
 use crate::{
@@ -219,20 +219,27 @@ impl List<'_> {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
-            .join(" · ");
-        let mut text = col()
-            .min_w(0.0)
-            .grow(1.0)
-            .gap(2.0)
-            .child(label(&file.name, LABEL, t.ink).wrap_anywhere());
-        // Keep the exact destination visible during review, even when
-        // optional file actions are collapsed.
-        if self.mode.is_some() && file.path != file.name {
+            .join(", ");
+        // In review the exact path is the identity, not a secondary copy
+        // of the filename. Keep a title only if it conveys distinct info.
+        let review = self.mode.is_some();
+        let titled = !review
+            || (file.path != file.name && file.path.rsplit('/').next() != Some(file.name.as_str()));
+        let mut text = col().min_w(0.0).grow(1.0).gap(2.0);
+        if titled {
+            text = text.child(label(&file.name, LABEL, t.ink).wrap_anywhere());
+        }
+        if review {
             text = text.child(
-                label(&file.path, META, t.secondary)
-                    .key(format!("{key}:review-path"))
-                    .wrap_anywhere()
-                    .selectable(true),
+                label(
+                    &file.path,
+                    if titled { META } else { LABEL },
+                    if titled { t.secondary } else { t.ink },
+                )
+                .key(format!("{key}:review-path"))
+                .w_full()
+                .wrap_anywhere()
+                .selectable(true),
             );
         }
         if !meta.is_empty() {
@@ -364,7 +371,7 @@ impl List<'_> {
             };
             return actions.child(space()).child(
                 crate::cards::approval_button(
-                    &format!("{title} · {count}"),
+                    &format!("{title} ({count})"),
                     t,
                     prompt.is_some() && !s.sending && !s.in_activity(),
                 )
@@ -563,29 +570,7 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         spec.summary.as_deref()
     };
     if let Some(text) = summary {
-        let mut summary = row().w_full().items_center().gap(6.0);
-        if working {
-            summary = summary.child(
-                col()
-                    .size(16.0, 16.0)
-                    .shrink_by(0.0)
-                    .center()
-                    .gap(3.0)
-                    .child(
-                        row()
-                            .gap(3.0)
-                            .child(crate::theme::dot(t.primary, 4.0))
-                            .child(crate::theme::dot(t.muted, 4.0)),
-                    )
-                    .child(
-                        row()
-                            .gap(3.0)
-                            .child(crate::theme::dot(t.muted, 4.0))
-                            .child(crate::theme::dot(t.primary, 4.0)),
-                    ),
-            );
-        }
-        out = out.child(summary.child(paragraph(text, t.ink).min_w(0.0)));
+        out = out.child(paragraph(text, t.ink).w_full().min_w(0.0));
     }
 
     let mut identity = col()
@@ -596,35 +581,12 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
     if let Some(detail) = folder.size_label.as_deref() {
         identity = identity.child(label(detail, META, t.secondary).wrap_anywhere());
     }
-    let mut header = row()
+    let header = row()
         .w_full()
         .items_center()
         .gap(8.0)
         .child(catalog_icon("folder", 22.0, t.secondary))
         .child(identity);
-    if !organized {
-        let page = |tilt, fill, stroke| {
-            el().size(16.0, 21.0)
-                .shrink_by(0.0)
-                .center()
-                .radius(2.0)
-                .fill(fill)
-                .rotate(tilt)
-                .child(catalog_icon("file-text", 11.0, stroke))
-        };
-        header = header.child(
-            row()
-                .w(29.0)
-                .h(28.0)
-                .shrink_by(0.0)
-                .items_center()
-                .justify_end()
-                .gap(-10.0)
-                .child(page(-0.10, t.fill, t.muted))
-                .child(page(0.03, t.well, t.secondary))
-                .child(page(0.10, t.card, t.secondary)),
-        );
-    }
     let mut shell = card(t)
         .key(key.clone())
         .max_w(max_width)
@@ -801,7 +763,7 @@ pub fn preview_work_activity(s: &mut State) {
 }
 
 pub fn preview_completed(s: &mut State) {
-    preview_folder(s, "completed", "12 documents · Downloads", None, false);
+    preview_folder(s, "completed", "12 documents in Downloads", None, false);
 }
 
 pub fn preview_interrupted(s: &mut State) {

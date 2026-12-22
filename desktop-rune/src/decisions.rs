@@ -380,7 +380,7 @@ fn event_time(start: &str, end: &str) -> Option<String> {
     let date = "%a, %b %-d, %Y";
     if start.date_naive() == end.date_naive() && start.offset() == end.offset() {
         Some(format!(
-            "{} · {} – {} {}",
+            "{}, {} – {} {}",
             start.format(date),
             clock(&start),
             clock(&end),
@@ -388,7 +388,7 @@ fn event_time(start: &str, end: &str) -> Option<String> {
         ))
     } else {
         Some(format!(
-            "{} · {} {} – {} · {} {}",
+            "{}, {} {} – {}, {} {}",
             start.format(date),
             clock(&start),
             start.offset(),
@@ -467,7 +467,7 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
             return None;
         }
         format!(
-            "{} · {}",
+            "{} ({})",
             args["calendar_id"].as_str()?,
             args["timezone"].as_str()?
         )
@@ -671,7 +671,7 @@ pub fn receipt(s: &State, receipt: &Value, t: Theme) -> Option<El> {
     if let Ok(at) = DateTime::parse_from_rfc3339(string(receipt, "decided_at")) {
         body = body.child(
             label(
-                format!("Decision · {}", at.format("%b %-d, %Y · %-I:%M %p %:z")),
+                format!("Decision: {}", at.format("%b %-d, %Y, %-I:%M %p %:z")),
                 META,
                 t.secondary,
             )

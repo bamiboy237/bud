@@ -3518,9 +3518,9 @@ fn earlier_drafts_are_read_only_and_more_keeps_decline_available() {
         .init(move || s)
         .headless_runtime((1120.0, 900.0), rune::Env::default());
     rt.frame(0.0);
-    assert!(rt.find("previous-mail-content").is_none());
+    assert!(rt.find("previous-mail-content-earlier").is_none());
     rt.click("previous-mail-earlier");
-    assert!(rt.find("previous-mail-content").is_some());
+    assert!(rt.find("previous-mail-content-earlier").is_some());
     assert!(rt.find("email-send-earlier").is_none());
     assert!(rt.find("email-deny-preview").is_none());
     rt.click("email-more-preview");

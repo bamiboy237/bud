@@ -1253,7 +1253,7 @@ mod tests {
             rt.accessibility_tree()
                 .nodes
                 .iter()
-                .any(|(_, node)| { node.label() == Some("Checked 2 files · Read 1 email") })
+                .any(|(_, node)| { node.label() == Some("Checked 2 files and read 1 email") })
         );
         for key in [
             "activity-source-4-0",
@@ -1285,8 +1285,8 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label().is_some_and(|label| label.contains(value)))
         };
-        assert!(has("Email Alex · alex@example.com"));
-        assert!(has("Northwind follow-up · Fri, Dec 18"));
+        assert!(has("Email Alex, alex@example.com"));
+        assert!(has("Northwind follow-up, Fri, Dec 18"));
         assert!(!has("Confirmed"));
     }
 
@@ -1432,7 +1432,7 @@ mod tests {
         assert_eq!(
             labels
                 .iter()
-                .filter(|text| **text == "Search · Downloads · 12 found")
+                .filter(|text| **text == "Searched Downloads (12 found) and checked 3 files")
                 .count(),
             1
         );

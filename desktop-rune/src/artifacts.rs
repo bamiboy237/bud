@@ -540,7 +540,7 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         }
         body = body.child(
             label(
-                format!("{} · {path}", kind_label.as_deref().unwrap_or("File")),
+                format!("{}: {path}", kind_label.as_deref().unwrap_or("File")),
                 META,
                 t.secondary,
             )
@@ -1261,11 +1261,17 @@ fn comparison(s: &State, g: &Guide, table: &Table, available: f32, t: Theme) -> 
 fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     let retailer = table.field(i, table.column(&["Retailer", "Store"]));
     let mut price = row()
+        .w_full()
+        .flex_wrap()
         .gap(7.0)
         .items_center()
         .child(label(table.field(i, table.price), PRICE, t.ink).wrap_anywhere());
     if !retailer.is_empty() {
-        price = price.child(label(format!("· {retailer}"), META, t.secondary).wrap_anywhere());
+        price = price.child(
+            label(retailer, META, t.secondary)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        );
     }
     let info = col().w(300.0).min_w(0.0).grow(1.0).gap(8.0).child(
         row()
@@ -1530,7 +1536,7 @@ pub fn view(s: &State, t: Theme, viewport_width: f32) -> Option<El> {
         let location = if folder.is_empty() {
             kind.to_owned()
         } else {
-            format!("{kind} · {folder}/")
+            format!("{kind} in {folder}/")
         };
         identity = identity
             .child(
