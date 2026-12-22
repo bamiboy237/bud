@@ -2735,6 +2735,78 @@ mod tests {
     }
 
     #[test]
+    fn reentering_general_refreshes_the_authoritative_approval_setting() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let _guard = tokio.enter();
+        let app = crate::app();
+        let handle = app.handle();
+        let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+        let mut rt = app
+            .init(move || {
+                let mut s = State::with_handle(handle);
+                preview_appearance(&mut s);
+                s.docs.insert("runtime", json!({"approval_mode":"strict"}));
+                s.api = Some(api);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.frame(0.);
+        rt.click("General");
+        rt.frame(0.);
+        assert!(rt.state.settings_pending.contains("runtime"));
+        assert!(rt.find("change-approval-mode").is_none());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("expected GET /runtime: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "GET /runtime HTTP/1.1");
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        drop(reader);
+        let body = r#"{"approval_mode":"auto"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while rt.state.settings_pending.contains("runtime") {
+            assert!(Instant::now() < deadline);
+            rt.frame(0.);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.doc("runtime")["approval_mode"], "auto");
+        rt.frame(0.);
+        assert!(rt.find("change-approval-mode").is_some());
+    }
+
+    #[test]
     fn permission_revoke_scopes_failure_and_requires_exact_confirmed_tool_removal() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;

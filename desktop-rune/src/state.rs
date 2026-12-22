@@ -580,6 +580,7 @@ impl State {
         self.settings_motion.clear();
         self.error = None;
         match tab {
+            Tab::General => self.load_settings_if_idle("runtime"),
             Tab::Permissions => {
                 self.load_settings_if_idle("runtime");
                 self.load_settings_if_idle("grants");
