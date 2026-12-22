@@ -67,7 +67,14 @@ pub(crate) fn cue_rail_motion(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
-fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
+fn nav_icon(
+    s: &State,
+    t: Theme,
+    title: &str,
+    glyph: &str,
+    page: Page,
+    increased_contrast: bool,
+) -> El {
     let active = s.page == page && (page != Page::Chat || !s.in_activity());
     let mut control = if page == Page::Settings {
         settings::icon_control(s, t, title, title, "sliders-horizontal", glyph)
@@ -103,6 +110,11 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
     }
     .press_on_return()
     .on_press(move |s: &mut State, tx: &mut Tx| {
+        // The current Browser route is not a refresh action. Only actual
+        // departure or explicit refresh should discard its transient frame.
+        if page == Page::Browser && s.page == Page::Browser && !s.onboarding_open {
+            return;
+        }
         if matches!(page, Page::Home | Page::Chat) && s.in_activity() {
             s.open_primary_page_from_rail(page);
             return;
@@ -114,6 +126,11 @@ fn nav_icon(s: &State, t: Theme, title: &str, glyph: &str, page: Page) -> El {
             cue_rail_motion(s, tx, page);
         }
     });
+    // Increase Contrast deliberately flattens inactive/active glyph ink.
+    // Retain a visible selected cue without changing the normal rail style.
+    if increased_contrast && active {
+        control = control.border(1.0, t.ink);
+    }
     if page == Page::Routines {
         let list = items(&s.doc("routines")["routines"]);
         let n = if list.is_empty() {
@@ -162,7 +179,7 @@ fn navigate_ui(s: &mut State, tx: &mut Tx, page: Page) {
     }
 }
 
-fn sidebar(s: &State, t: Theme) -> El {
+fn sidebar(s: &State, t: Theme, increased_contrast: bool) -> El {
     let show_browser = state::browser_active(s.doc("browser/view")) || s.page == Page::Browser;
     review_motion::surface(
         col()
@@ -174,16 +191,30 @@ fn sidebar(s: &State, t: Theme) -> El {
             .gap(4.0)
             .items_center()
             .fill(t.rail)
-            .child(nav_icon(s, t, "Home", HOME, Page::Home))
-            .child(nav_icon(s, t, "Chat", CHAT, Page::Chat))
-            .child(nav_icon(s, t, "Routines", ROUTINES, Page::Routines))
+            .child(nav_icon(s, t, "Home", HOME, Page::Home, increased_contrast))
+            .child(nav_icon(s, t, "Chat", CHAT, Page::Chat, increased_contrast))
+            .child(nav_icon(
+                s,
+                t,
+                "Routines",
+                ROUTINES,
+                Page::Routines,
+                increased_contrast,
+            ))
             .child(if show_browser {
-                nav_icon(s, t, "Browser", BROWSER, Page::Browser)
+                nav_icon(s, t, "Browser", BROWSER, Page::Browser, increased_contrast)
             } else {
                 rune::el().key("browser-route-space")
             })
             .child(space().key("sidebar-spacer"))
-            .child(nav_icon(s, t, "Settings", SETTINGS, Page::Settings)),
+            .child(nav_icon(
+                s,
+                t,
+                "Settings",
+                SETTINGS,
+                Page::Settings,
+                increased_contrast,
+            )),
         t,
     )
 }
@@ -299,7 +330,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let mut app = row().w_full().h_full().fill(t.rail);
     app = if !s.session.is_empty() && !s.needs_onboarding && !artifacts::is_open(s) {
-        app.child(sidebar(s, t))
+        app.child(sidebar(s, t, cx.system_increased_contrast()))
     } else {
         app.pl(8.0)
     };
@@ -913,6 +944,92 @@ mod tests {
         let token = rt.state.settings_motion_token;
         rt.click("Chat");
         assert_eq!(rt.state.settings_motion_token, token);
+    }
+
+    #[test]
+    fn reselecting_browser_keeps_takeover_draft_but_departure_clears_it() {
+        for reduced in [false, true] {
+            for viewport in [(720.0, 510.0), (1120.0, 780.0)] {
+                let mut rt = app()
+                    .init(|| {
+                        let mut s = State::default();
+                        computer_flow::preview_user_takeover(&mut s);
+                        s.fields.insert(
+                            "browser-address".into(),
+                            TextEdit::new("https://example.com/unfinished"),
+                        );
+                        s.fields.insert(
+                            "browser-input".into(),
+                            TextEdit::new("Synthetic unsent input"),
+                        );
+                        s
+                    })
+                    .headless_runtime(viewport, Env::default());
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                assert!(rt.presented("browser-preview").is_some());
+                let preview = rt.presented("browser-preview").unwrap().0;
+                for _ in 0..4 {
+                    rt.click("Browser");
+                    rt.frame(0.016);
+                    assert!(rt.state.page == Page::Browser);
+                    assert_eq!(
+                        rt.state.field("browser-address"),
+                        "https://example.com/unfinished"
+                    );
+                    assert_eq!(rt.state.field("browser-input"), "Synthetic unsent input");
+                    assert_eq!(rt.presented("browser-preview").unwrap().0, preview);
+                    assert!(rt.find("Resume").is_some());
+                }
+                rt.click("Chat");
+                rt.frame(0.016);
+                assert!(rt.state.field("browser-address").is_empty());
+                assert!(rt.state.field("browser-input").is_empty());
+                assert!(rt.presented("browser-preview").is_none());
+                rt.click("Browser");
+                rt.frame(0.016);
+                assert!(rt.presented("browser-preview").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn increased_contrast_restores_selected_rail_outline_without_moving_controls() {
+        for mode in ["light", "dark"] {
+            let mut rt = app()
+                .init(move || {
+                    let mut s = State::default();
+                    home::preview(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] =
+                        serde_json::json!(mode);
+                    s
+                })
+                .headless_runtime((720.0, 510.0), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let geometry =
+                ["Home", "Chat", "Routines", "Settings"].map(|key| rt.presented(key).unwrap().0);
+            rt.set_system_increased_contrast(true);
+            rt.frame(0.0);
+            let pixels = cpu_frame(&mut rt, (720, 510)).unwrap();
+            let pixel = |x: usize, y: usize| &pixels[(y * 720 + x) * 4..][..3];
+            // Sample matching edge positions on selected and unselected 36pt controls.
+            let selected = pixel(26, 9);
+            let unselected = pixel(26, 49);
+            let contrast = selected
+                .iter()
+                .zip(unselected)
+                .map(|(a, b)| i16::from(*a).abs_diff(i16::from(*b)) as u32)
+                .sum::<u32>();
+            assert!(
+                contrast > 150,
+                "Selected rail outline is not distinct: {selected:?} vs {unselected:?}"
+            );
+            assert_eq!(
+                ["Home", "Chat", "Routines", "Settings"].map(|key| rt.presented(key).unwrap().0),
+                geometry
+            );
+        }
     }
 
     #[test]

@@ -862,7 +862,7 @@ pub fn icon_button(title: &str, glyph: El, t: Theme, active: bool) -> El {
             .role("button")
             .label(title.to_owned())
             .focusable(true)
-            .focus_ring(1.0, 1.0, t.accent)
+            .focus_ring(1.0, 1.0, t.interaction.focus_ring)
             .cursor(Cursor::Pointer)
             .size(36.0, 36.0)
             .center()
