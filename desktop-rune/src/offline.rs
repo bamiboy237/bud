@@ -250,10 +250,10 @@ fn offline_flow() {
     }
     rt.click("Create routine");
     wait(&mut rt, "invalid schedule", |s| {
-        !s.busy && s.error.is_some()
+        !s.busy && s.settings_errors.contains_key("routine-create")
     });
     assert_eq!(rt.state.field("routine-title"), "Brief");
-    rt.click("Dismiss");
+    assert!(rt.find("routine-create").is_some());
     rt.click("routine-cron");
     rt.key(KeyEvent {
         key: Key::Command('a'),
@@ -268,8 +268,8 @@ fn offline_flow() {
         !s.form_open && !items(&s.doc("routines")["routines"]).is_empty()
     });
     let id = string(&rt.state.doc("routines")["routines"][0], "routine_id").to_owned();
-    for (status, action) in [("paused", "Pause"), ("active", "Resume")] {
-        rt.click(&format!("{id}/{action}"));
+    for status in ["paused", "active"] {
+        rt.click(&format!("{id}/routine-toggle"));
         wait(&mut rt, status, |s| {
             s.doc("routines")["routines"][0]["status"] == status
         });

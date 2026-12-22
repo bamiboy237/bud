@@ -569,6 +569,9 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        if self.page == Page::Routines && page != Page::Routines {
+            crate::routines::dismiss_confirmation_on_leave(self);
+        }
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
         self.copy_pending.clear();
         if self.page != page {
@@ -654,17 +657,18 @@ impl State {
             return;
         };
         let started = std::time::Instant::now();
-        let settings_request = self.page == Page::Settings
-            && matches!(
-                path,
-                "connections"
-                    | "onboarding"
-                    | "grants"
-                    | "macs"
-                    | "runtime"
-                    | "tool-sources"
-                    | "connections/catalog"
-            );
+        let scoped_request = matches!(path, "home" | "routines")
+            || (self.page == Page::Settings
+                && matches!(
+                    path,
+                    "connections"
+                        | "onboarding"
+                        | "grants"
+                        | "macs"
+                        | "runtime"
+                        | "tool-sources"
+                        | "connections/catalog"
+                ));
         tokio::spawn(async move {
             let result = if matches!(path, "home" | "routines") {
                 api.optional_doc(path).await
@@ -685,7 +689,7 @@ impl State {
                         s.settings_errors.remove(path);
                         s.store(path, doc);
                     }
-                    Err(error) if settings_request => {
+                    Err(error) if scoped_request => {
                         s.settings_errors.insert(path.into(), error);
                     }
                     Err(error) => s.error = Some(error),
@@ -1006,7 +1010,13 @@ impl State {
                         if let Some((resource, result)) = updated {
                             match result {
                                 Ok(doc) if resource == "onboarding" => s.apply_onboarding(doc, tx),
-                                Ok(doc) => s.store(resource, doc),
+                                Ok(doc) => {
+                                    s.settings_errors.remove(resource);
+                                    s.store(resource, doc);
+                                }
+                                Err(error) if matches!(resource, "home" | "routines") => {
+                                    s.settings_errors.insert(resource.into(), error);
+                                }
                                 Err(error) => s.error = Some(error),
                             }
                         }

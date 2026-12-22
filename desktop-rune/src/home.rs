@@ -21,8 +21,6 @@ const QUEUE_WIDTH: f32 = 304.0;
 const DETAIL_WIDTH: f32 = 448.0;
 const HOME_DETAIL_TEXT: TextStyle = TextStyle::new(13.5, 400.0).lh(18.0);
 const HOME_META: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0).mono();
-const MONTH: TextStyle = TextStyle::new(10.0, 600.0).tracking(0.6).lh(12.0);
-const DAY: TextStyle = TextStyle::new(15.0, 500.0).lh(17.0).features("tnum");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QueueKind {
@@ -105,11 +103,11 @@ fn is_email_tool(tool: &str) -> bool {
 
 fn greeting_el(greeting: &str, t: Theme) -> El {
     let trimmed = greeting.trim();
-    if let Some((prefix, name)) = trimmed.rsplit_once(' ')
+    if let Some((prefix, name)) = trimmed.split_once(", ")
         && !prefix.is_empty()
         && !name.is_empty()
     {
-        let start = prefix.len() + 1;
+        let start = prefix.len() + 2;
         return label(trimmed, GREETING, t.ink)
             .w_full()
             .wrap_anywhere()
@@ -164,7 +162,7 @@ fn approval_queue_fallback(approval: &Value) -> String {
                     .filter(|path| crate::schema::safe_rel_path(path))
                     .and_then(|path| path.rsplit('/').next())
                     .and_then(cards::source_name);
-                return name.map_or_else(|| title.clone(), |name| format!("{title} · {name}"));
+                return name.map_or_else(|| title.clone(), |name| format!("{title}: {name}"));
             }
             "create_event" | "move_event" | "delete_event" | "GOOGLECALENDAR_CREATE_EVENT" => {
                 let title = match tool {
@@ -175,7 +173,7 @@ fn approval_queue_fallback(approval: &Value) -> String {
                 let name = field(args, "summary")
                     .or_else(|| field(args, "title"))
                     .and_then(cards::source_name);
-                return name.map_or_else(|| title.into(), |name| format!("{title} · {name}"));
+                return name.map_or_else(|| title.into(), |name| format!("{title}: {name}"));
             }
             "SLACK_SEND_MESSAGE" => return "Send Slack message".into(),
             "open_app" => return "Open app".into(),
@@ -202,6 +200,7 @@ pub(crate) struct Receipt {
     completion: Option<(String, String)>,
     visible_at: Option<f64>,
     expires_at: f64,
+    single_lane: bool,
 }
 
 pub(crate) fn review_before_resolution(
@@ -287,6 +286,7 @@ pub(crate) fn begin_resolution(
         .cloned();
     let explicitly_selected = s.home_selected.as_deref() == Some(id);
     let queue = collect_queue(s, s.doc("home"));
+    let single_lane = single_attention(s, &queue);
     let item = queue.iter().find(|item| item.id == id);
     let summary = item.map_or_else(String::new, |item| receipt_summary(item, event));
     let completion = (label == "Approved")
@@ -323,6 +323,7 @@ pub(crate) fn begin_resolution(
         completion,
         visible_at,
         expires_at,
+        single_lane,
     });
     tx.animated();
     tx.wake_after(Duration::from_secs_f64(collapse));
@@ -355,9 +356,9 @@ fn receipt_summary(item: &QueueItem<'_>, event: Option<&crate::api::Event>) -> S
         }
         let (to, subject, _, _, _) = cards::email_origin(edited.as_ref().unwrap_or(item.data));
         return match (to.is_empty(), subject.is_empty()) {
-            (false, false) => format!("Email to {to} · {subject}"),
+            (false, false) => format!("Email to {to}: {subject}"),
             (false, true) => format!("Email to {to}"),
-            (true, false) => format!("Email · {subject}"),
+            (true, false) => format!("Email: {subject}"),
             (true, true) => "Email".into(),
         };
     }
@@ -377,7 +378,7 @@ fn receipt_summary(item: &QueueItem<'_>, event: Option<&crate::api::Event>) -> S
             .flatten()
             .and_then(|path| path.rsplit('/').next())
             .and_then(cards::source_name);
-        return filename.map_or_else(|| title.clone(), |file| format!("{title} · {file}"));
+        return filename.map_or_else(|| title.clone(), |file| format!("{title}: {file}"));
     }
     item.text.clone()
 }
@@ -482,26 +483,42 @@ pub fn snooze_menu(t: Theme) -> El {
         .role("dialog")
         .label("Snooze")
         .modal(true, |s: &mut State| s.snooze_target = None)
-        .child(label("Snooze", CARD_HEAD, t.ink));
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(label("Snooze", CARD_HEAD, t.ink).grow(1.0))
+                .child(
+                    catalog_ghost_icon("Cancel", "Cancel snooze", "x", t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| s.snooze_target = None),
+                ),
+        );
     for (title, seconds) in [
         ("15 minutes", 900),
         ("1 hour", 3600),
         ("1 day", 86400),
         ("Until restored", 0),
     ] {
-        menu = menu.child(button(title, t, false).w_full().press_on_return().on_press(
-            move |s: &mut State, tx: &mut Tx| {
-                if let Some(key) = s.snooze_target.take() {
-                    begin_resolution(s, tx, &key, "Moved to Later", None);
-                    if seconds > 0 {
-                        s.snooze_until
-                            .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
+        menu = menu.child(
+            action(title, t)
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .press_on_return()
+                .child(label(title, LABEL, t.ink))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Some(key) = s.snooze_target.take() {
+                        begin_resolution(s, tx, &key, "Moved to Later", None);
+                        if seconds > 0 {
+                            s.snooze_until
+                                .insert(key.clone(), chrono::Utc::now().timestamp() + seconds);
+                        }
+                        s.snoozed.insert(key);
+                        s.save_ui_state();
                     }
-                    s.snoozed.insert(key);
-                    s.save_ui_state();
-                }
-            },
-        ));
+                }),
+        );
     }
     col()
         .absolute(0.0, 0.0)
@@ -509,13 +526,7 @@ pub fn snooze_menu(t: Theme) -> El {
         .h_full()
         .center()
         .fill(rune::Color::BLACK.alpha(0.28))
-        .child(
-            menu.child(
-                button("Cancel", t, false)
-                    .press_on_return()
-                    .on_press(|s: &mut State| s.snooze_target = None),
-            ),
-        )
+        .child(menu)
 }
 pub fn surface_key(session: &str, surface: &Value) -> String {
     format!(
@@ -532,10 +543,13 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
 
     for approval in &s.snapshot.pending_approvals {
         let aid = string(approval, "approval_id");
-        if aid.is_empty() {
+        if aid.trim().is_empty() {
             continue;
         }
         let id = format!("approval:{aid}");
+        if queue.iter().any(|q: &QueueItem| q.id == id) {
+            continue;
+        }
         let kind = if is_email_tool(string(approval, "tool")) {
             QueueKind::Mail
         } else {
@@ -583,7 +597,14 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
     }
 
     for item in &s.snapshot.pending_setup {
-        let id = format!("setup:{}", string(item, "capability"));
+        let capability = string(item, "capability");
+        if capability.trim().is_empty() {
+            continue;
+        }
+        let id = format!("setup:{capability}");
+        if queue.iter().any(|q| q.id == id) {
+            continue;
+        }
         queue.push(QueueItem {
             data: item,
             card_key: format!("review-{id}"),
@@ -602,7 +623,11 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
         let id = field(item, "id")
             .map(str::to_owned)
             .unwrap_or_else(|| format!("routine:{}", string(item, "routine_id")));
-        if !id.starts_with("routine:") || queue.iter().any(|q| q.id == id) {
+        if id
+            .strip_prefix("routine:")
+            .is_none_or(|id| id.trim().is_empty())
+            || queue.iter().any(|q| q.id == id)
+        {
             continue;
         }
         queue.push(QueueItem {
@@ -661,6 +686,24 @@ fn collect_queue<'a>(s: &'a State, home: &'a Value) -> Vec<QueueItem<'a>> {
     queue
 }
 
+// With one actionable item the review itself is the queue. Keep the normal
+// split lane whenever there is other work to navigate, including Later/Undo.
+fn restorable_dismissal(s: &State, queue: &[QueueItem<'_>]) -> bool {
+    s.last_dismissed
+        .as_ref()
+        .is_some_and(|id| s.dismissed.contains(id) && queue.iter().any(|item| &item.id == id))
+}
+
+fn single_attention(s: &State, queue: &[QueueItem<'_>]) -> bool {
+    if restorable_dismissal(s, queue) {
+        return false;
+    }
+    let mut visible = queue.iter().filter(|item| !s.dismissed.contains(&item.id));
+    visible.next().is_some_and(|item| {
+        item.kind != QueueKind::Routine && !item.is_update() && !s.snoozed.contains(&item.id)
+    }) && visible.next().is_none()
+}
+
 pub fn view(s: &State, t: Theme, compact: bool) -> El {
     let home = s.doc("home");
     let salutation = match chrono::Timelike::hour(&Local::now()) {
@@ -712,9 +755,26 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
     let detail = compact
         && (receipt.is_some()
             || selection.is_some_and(|item| s.home_selected.as_deref() == Some(item.id.as_str())));
-    // Reserve the review column at wide sizes even when nothing needs review.
-    // A new approval must not re-center or narrow the queue under the pointer.
-    let split = !compact;
+    // When there is only one request, showing the same title in a dead queue
+    // and in the actual card adds no navigation. A genuinely empty queue
+    // uses the same centered lane, so its last receipt settles in place.
+    // Multiple items, Later and Undo still occupy the normal wide grid.
+    let wide_single = !compact
+        && if let Some(receipt) = receipt {
+            receipt.single_lane
+                && active_queue.is_empty()
+                && snoozed_queue.is_empty()
+                && !restorable_dismissal(s, &queue)
+        } else {
+            single_attention(s, &queue)
+        };
+    let wide_empty = !compact
+        && receipt.is_none()
+        && active_queue.is_empty()
+        && snoozed_queue.is_empty()
+        && !restorable_dismissal(s, &queue);
+    let split = !compact && !wide_single && !wide_empty;
+    let home_failed = s.settings_errors.contains_key("home");
     let advancing = receipt.is_some();
     let attention_count = active_queue.iter().filter(|item| !item.is_update()).count();
     let mut left_col = col().key("home-left").min_w(0.0).gap(12.0);
@@ -729,16 +789,19 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(label("Up next", HOME_META, t.ink))
-                .child(label(attention_count.to_string(), HOME_META, t.secondary)),
+                .child(label("Up next", HOME_META, t.ink)),
         );
     }
 
     if active_queue.is_empty() {
         let loaded = !home.is_null();
-        let empty_text = if loaded {
+        let empty_text = if loaded && home_failed {
+            "No items in the last update."
+        } else if loaded && !snoozed_queue.is_empty() {
+            "Nothing due now."
+        } else if loaded {
             "You’re caught up."
-        } else if s.error.is_some() {
+        } else if home_failed || s.error.is_some() {
             "Home unavailable."
         } else {
             "Loading…"
@@ -756,10 +819,11 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         .focusable(true)
                         .tab_index(-1),
                 )
-                .child(if !loaded && s.error.is_some() {
+                .child(if !loaded && (home_failed || s.error.is_some()) {
                     catalog_ghost_icon("home-retry", "Retry loading Home", "rotate-ccw", t)
                         .press_on_return()
                         .on_press(|s: &mut State| {
+                            s.settings_errors.remove("home");
                             s.error = None;
                             s.load("home");
                         })
@@ -790,54 +854,58 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             let item_id = item.id.clone();
             let target_key = item.card_key.clone();
             let kind = item.kind;
-            let queued = action(&item.text, t)
-                .key(format!("queue-{}", item.id))
-                .w_full()
-                .min_h(36.0)
-                .px(8.0)
-                .py(5.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(if active {
-                    t.selected.alpha(0.85)
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
-                .a11y_selected(active)
-                .focus_ring(1.0, -1.0, t.interaction.focus_ring)
-                .press_on_return()
-                .child(queue_icon(item, t))
-                .child(
-                    label(
-                        &item.text,
-                        HOME_DETAIL_TEXT,
-                        if active { t.ink } else { t.row_ink },
-                    )
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-                )
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    if kind == QueueKind::Routine {
-                        crate::routines::open(st, item_id.trim_start_matches("routine:"));
-                        tx.focus("routine-back", true);
-                        tx.animated();
-                        return;
-                    }
-                    if st.home_selected.as_deref() != Some(item_id.as_str()) {
-                        disarm_review(st, tx);
-                    }
-                    st.home_receipt = None;
-                    st.home_selected = Some(item_id.clone());
-                    st.save_ui_state();
-                    if compact {
-                        tx.focus("review-back", true);
+            let queued =
+                action(&item.text, t)
+                    .key(format!("queue-{}", item.id))
+                    .w_full()
+                    .min_h(36.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(if active {
+                        t.selected.alpha(0.85)
                     } else {
-                        tx.scroll_key_to(&target_key, 12.0);
-                    }
-                    tx.animated();
-                });
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(t.selected.alpha(if active { 0.85 } else { 0.45 }))
+                    .a11y_selected(active)
+                    .focus_ring(1.0, -1.0, t.interaction.focus_ring)
+                    .press_on_return()
+                    .child(queue_icon(item, t))
+                    .child(
+                        label(
+                            &item.text,
+                            HOME_DETAIL_TEXT,
+                            if active { t.ink } else { t.row_ink },
+                        )
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
+                    )
+                    .children((compact || kind == QueueKind::Routine).then(|| {
+                        catalog_icon("chevron-right", t.icon.sm, t.secondary).a11y_hidden()
+                    }))
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        if kind == QueueKind::Routine {
+                            crate::routines::open(st, item_id.trim_start_matches("routine:"));
+                            tx.focus("routine-back", true);
+                            tx.animated();
+                            return;
+                        }
+                        if st.home_selected.as_deref() != Some(item_id.as_str()) {
+                            disarm_review(st, tx);
+                        }
+                        st.home_receipt = None;
+                        st.home_selected = Some(item_id.clone());
+                        st.save_ui_state();
+                        if compact {
+                            tx.focus("review-back", true);
+                        } else {
+                            tx.scroll_key_to(&target_key, 12.0);
+                        }
+                        tx.animated();
+                    });
             list = list.child(crate::review_motion::home_row(queued, t));
         }
         left_col = left_col.child(list);
@@ -859,7 +927,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .gap(6.0)
                 .radius(6.0)
                 .fill(rune::Color::TRANSPARENT)
-                .child(label(format!("Later · {count}"), LABEL, t.secondary))
+                .child(label("Later", LABEL, t.secondary))
+                .child(label(count.to_string(), META, t.muted))
                 .child(catalog_icon(
                     if s.show_snoozed {
                         "chevron-down"
@@ -885,13 +954,13 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                         .py(6.0)
                         .gap(8.0)
                         .radius(7.0)
-                        .fill(t.fill.alpha(0.55))
                         .items_center()
                         .child(
                             label(&item.text, META, t.secondary)
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .truncate_fade(),
+                                .truncate_fade()
+                                .help(&item.text),
                         )
                         .child(
                             catalog_ghost_icon(
@@ -910,7 +979,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                                             item_id: item_id.clone(),
                                         },
                                     );
-                                    tx.focus(format!("queue-{item_id}"), true);
+                                    if !compact
+                                        && st.home_receipt.is_none()
+                                        && single_attention(st, &collect_queue(st, st.doc("home")))
+                                    {
+                                        tx.focus("home-queue-title", true);
+                                    } else {
+                                        tx.focus(format!("queue-{item_id}"), true);
+                                    }
                                 },
                             ),
                         ),
@@ -933,7 +1009,8 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                     .px(8.0)
                     .radius(t.radius.sm)
                     .fill(t.well)
-                    .child(label("Undo last completed", META, t.secondary))
+                    .child(label("Undo", META, t.secondary))
+                    .help("Restore last item")
                     .press_on_return()
                     .on_press(move |st: &mut State, tx: &mut Tx| {
                         dispatch(
@@ -943,7 +1020,14 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                                 item_id: last.clone(),
                             },
                         );
-                        tx.focus(format!("queue-{last}"), true);
+                        if !compact
+                            && st.home_receipt.is_none()
+                            && single_attention(st, &collect_queue(st, st.doc("home")))
+                        {
+                            tx.focus("home-queue-title", true);
+                        } else {
+                            tx.focus(format!("queue-{last}"), true);
+                        }
                     }),
             ),
         );
@@ -998,13 +1082,13 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
                 .a11y_hidden(),
         );
     }
-    if (detail || split)
+    if (detail || split || wide_single)
         && let Some(receipt) = receipt
         && (receipt.visible_at.is_none() || t.reduced_motion)
     {
         stack = stack.child(review_receipt(receipt, &s.snapshot, t));
     }
-    if let Some(item) = selection.filter(|_| (split || detail) && !advancing) {
+    if let Some(item) = selection.filter(|_| (split || detail || wide_single) && !advancing) {
         let panel = match item.kind {
             QueueKind::Calendar => calendar_card(item.data, t),
             QueueKind::Surface => {
@@ -1066,7 +1150,7 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             _ => cards::approval(s, item.data, t),
         };
         let review = col().key(format!("focus-{}", item.id)).w_full();
-        let review = if compact {
+        let review = if compact || wide_single {
             review.items_center()
         } else {
             review
@@ -1084,8 +1168,47 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             .scroll(rune::ScrollSpec::default())
             .child(body.w_full().pb(24.0))
     };
-    let greeting = greeting_el(&greeting, t).key("home-greeting");
-    let content = if !split {
+    let mut greeting = greeting_el(&greeting, t).key("home-greeting");
+    if home_failed && !home.is_null() {
+        greeting = col().w_full().gap(8.0).child(greeting).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    label("Home couldn’t refresh.", BODY, t.secondary)
+                        .grow(1.0)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    catalog_ghost_icon("home-refresh-retry", "Retry loading Home", "rotate-ccw", t)
+                        .press_on_return()
+                        .on_press(|s: &mut State| {
+                            s.settings_errors.remove("home");
+                            s.load("home");
+                        }),
+                ),
+        );
+    }
+    let content = if wide_single {
+        pane(
+            col()
+                .w_full()
+                .gap(20.0)
+                .child(
+                    col()
+                        .key("home-queue-title")
+                        .focusable(true)
+                        .tab_index(-1)
+                        .label("Home")
+                        .w_full()
+                        .child(greeting),
+                )
+                .child(stack),
+        )
+        .w_full()
+        .max_w(DETAIL_WIDTH)
+    } else if !split {
         let panel = if detail {
             stack
         } else {
@@ -1102,7 +1225,11 @@ pub fn view(s: &State, t: Theme, compact: bool) -> El {
             panel
         })
         .w_full()
-        .max_w(if detail { DETAIL_WIDTH } else { 560.0 })
+        .max_w(if detail || wide_empty {
+            DETAIL_WIDTH
+        } else {
+            560.0
+        })
     } else {
         col()
             .w_full()
@@ -1148,28 +1275,20 @@ fn calendar_card(event: &Value, t: Theme) -> El {
     let start = DateTime::parse_from_rfc3339(string(event, "start_iso"))
         .ok()
         .map(|dt| dt.with_timezone(&Local));
-    let mut stamp = col()
+    // The full date is in the accessible time range below; do not repeat it
+    // in a decorative date tile.
+    let stamp = row()
         .size(30.0, 30.0)
         .shrink_by(0.0)
         .center()
         .radius(7.0)
-        .fill(t.well);
-    if let Some(dt) = start {
-        stamp = stamp
-            .child(label(
-                dt.format("%b").to_string().to_uppercase(),
-                MONTH,
-                t.rose,
-            ))
-            .child(label(dt.format("%-d").to_string(), DAY, t.ink));
-    } else {
-        stamp = stamp.child(catalog_icon("calendar", t.icon.md, t.rose));
-    }
+        .fill(t.well)
+        .child(catalog_icon("calendar", t.icon.md, t.secondary));
     let title = field(event, "title").unwrap_or("Untitled event");
     let when = field(event, "when_label").map_or_else(
         || {
             start.map_or_else(String::new, |dt| {
-                dt.format("%a, %b %-d · %-I:%M %p").to_string()
+                dt.format("%a, %b %-d at %-I:%M %p").to_string()
             })
         },
         str::to_owned,
@@ -1202,7 +1321,8 @@ fn calendar_card(event: &Value, t: Theme) -> El {
                         label(title, ROW_TITLE, t.ink)
                             .w_full()
                             .wrap_anywhere()
-                            .max_lines(2),
+                            .max_lines(2)
+                            .help(title),
                     )
                     .child(meta),
             ),
@@ -2245,14 +2365,14 @@ fn pending_home_queue_uses_verified_tool_identity_without_leaking_arguments() {
     ];
     let queue = collect_queue(&s, s.doc("home"));
     for (id, glyph, title) in [
-        ("create", "file-text", "Create workspace file · report.md"),
-        ("update", "file-text", "Replace workspace file · draft.md"),
+        ("create", "file-text", "Create workspace file: report.md"),
+        ("update", "file-text", "Replace workspace file: draft.md"),
         ("malformed", "file-text", "Action ready for review"),
         ("unknown", "clock-3", "Action ready for review"),
         (
             "calendar",
             "calendar",
-            "Create calendar event · Review meeting",
+            "Create calendar event: Review meeting",
         ),
         ("permission", "lock", "Enable browser access"),
     ] {
@@ -2356,7 +2476,7 @@ fn approved_email_receipt_never_repeats_a_destination_superseded_by_direct_edit(
             Some(
                 json!({"to":["edited@example.test"],"subject":"Updated subject","body":"Owner's exact message."}),
             ),
-            "Sent email to edited@example.test · Updated subject",
+            "Sent email to edited@example.test: Updated subject",
         ),
         ("approval.resolved", None, "Sent email"),
         (
@@ -2403,4 +2523,208 @@ fn approved_email_receipt_never_repeats_a_destination_superseded_by_direct_edit(
             "{kind} must report only authoritative final destination"
         );
     }
+}
+
+#[test]
+fn lone_wide_review_is_the_queue_and_receipt_stays_in_its_lane() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.pending_approvals = vec![json!({
+                "approval_id":"file",
+                "tool":"workspace_create",
+                "args":{"path":"report.md","content":"Draft for approval."}
+            })];
+            s.docs
+                .insert("home", json!({"greeting":"Good afternoon, Alex"}));
+            s
+        })
+        .headless_runtime((1120.0, 780.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let ([wx, _, ww, _], _) = rt.presented("workspace").unwrap();
+    let ([x, y, w, _], _) = rt.presented("approval-file").unwrap();
+    assert!((x + w / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+    assert!(rt.find("queue-approval:file").is_none());
+    assert!(rt.find("review-back").is_none());
+    if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+        let path = std::path::PathBuf::from(dir).join("home-single-wide.png");
+        let pixels = crate::cpu_frame(&mut rt, (1120, 780)).unwrap();
+        rune::render::write_png(&path, 1120, 780, &pixels).unwrap();
+    }
+    rt.update(|s, tx| {
+        assert!(s.apply_live_event(
+            crate::api::Event {
+                kind: "approval.resolved".into(),
+                data: json!({"approval_id":"file","approved":false}),
+                seq: 1,
+                live: false,
+            },
+            Some(Snapshot::default()),
+            tx,
+        ));
+    });
+    rt.frame(0.0);
+    let ([rx, ry, rw, _], _) = rt.presented("home-resolution-receipt").unwrap();
+    assert!((rx + rw / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+    assert!(
+        (ry - y).abs() < 1.0,
+        "single receipt moved from {y} to {ry}"
+    );
+    assert!(rt.find("approval-file").is_none());
+    for _ in 0..150 {
+        rt.frame(0.016);
+    }
+    assert!(rt.find("home-empty").is_some());
+    let ([ex, _, ew, _], _) = rt.presented("home-empty").unwrap();
+    assert!((ex + ew / 2.0 - (wx + ww / 2.0)).abs() < 1.0);
+    assert!((ex - x).abs() < 1.0, "empty lane shifted from {x} to {ex}");
+    if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+        let path = std::path::PathBuf::from(dir).join("home-single-empty-wide.png");
+        let pixels = crate::cpu_frame(&mut rt, (1120, 780)).unwrap();
+        rune::render::write_png(&path, 1120, 780, &pixels).unwrap();
+    }
+}
+
+#[test]
+fn single_review_keeps_queue_when_other_work_arrives_or_is_snoozed() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview(&mut s);
+            s.snapshot.pending_approvals.truncate(1);
+            s.docs.insert("home", json!({}));
+            s
+        })
+        .headless_runtime((1120.0, 780.0), rune::Env::default());
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    assert!(rt.find("queue-approval:email-jordan").is_none());
+    rt.set_viewport((720.0, 510.0), 1.0);
+    rt.frame(0.0);
+    assert!(rt.find("queue-approval:email-jordan").is_some());
+    assert!(rt.find("approval-email-jordan").is_none());
+    rt.set_viewport((1120.0, 780.0), 1.0);
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.docs.insert(
+            "home",
+            json!({"needs_you":[{"id":"routine:daily-digest","title":"Daily inbox digest ready"}]}),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("home-later-toggle").is_some());
+    assert!(rt.find("queue-approval:email-jordan").is_some());
+    assert!(rt.find("approval-email-jordan").is_some());
+    rt.update(|s, _| {
+        s.snapshot
+            .pending_approvals
+            .push(json!({"approval_id":"other","tool":"enable_browser","args":{}}));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("queue-approval:other").is_some());
+    assert!(rt.find("approval-other").is_none());
+}
+
+#[test]
+fn delayed_home_and_routines_load_failures_stay_on_their_own_pages() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::time::{Duration, Instant};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tokio = tokio::runtime::Runtime::new().unwrap();
+    let _guard = tokio.enter();
+    let app = crate::app();
+    let handle = app.handle();
+    let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+    let mut rt = app
+        .init(move || {
+            let mut s = State::with_handle(handle);
+            crate::routines::preview(&mut s);
+            s.page = Page::Home;
+            s.api = Some(api);
+            s
+        })
+        .headless_runtime((720.0, 510.0), rune::Env::default());
+    rt.frame(0.0);
+    rt.state.load("home");
+    rt.state.load("routines");
+    rt.click("Chat");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for _ in 0..2 {
+        let mut connection = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("no refresh GET: {e}"),
+            }
+        };
+        connection
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&connection);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            line.starts_with("GET /home ") || line.starts_with("GET /routines "),
+            "unexpected request: {line}"
+        );
+        while line != "\r\n" {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        connection.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+    }
+    while !rt.state.settings_errors.contains_key("home")
+        || !rt.state.settings_errors.contains_key("routines")
+    {
+        assert!(Instant::now() < deadline, "refresh failure did not arrive");
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rt.state.page == Page::Chat);
+    assert!(rt.state.error.is_none());
+    assert!(rt.find("home-refresh-retry").is_none());
+    rt.update(|s, _| {
+        s.api = None;
+        s.page = Page::Home;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("home-refresh-retry").is_some());
+    assert!(!rt.state.doc("home").is_null());
+    rt.update(|s, _| s.page = Page::Routines);
+    rt.frame(0.0);
+    assert!(rt.find("routines-refresh-retry").is_some());
+    assert!(!rt.state.doc("routines").is_null());
+    rt.update(|s, _| {
+        s.docs.remove("routines");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("Retry").is_some());
+}
+
+#[test]
+fn malformed_queue_items_never_offer_unaddressable_or_duplicate_review_controls() {
+    let mut state = State::default();
+    state.snapshot.pending_setup = vec![
+        json!({"capability": ""}),
+        json!({"capability":"mail", "label":"Connect mail"}),
+        json!({"capability":"mail", "label":"Connect mail"}),
+    ];
+    state.snapshot.pending_approvals = vec![
+        json!({"approval_id":"  "}),
+        json!({"approval_id":"file", "tool":"workspace_create"}),
+        json!({"approval_id":"file", "tool":"workspace_create"}),
+    ];
+    let home = json!({"needs_you":[{"id":"routine:", "title":"Unknown"},{"id":"routine:  ", "title":"Unknown"},{"id":"routine:actual", "title":"Review routine"}]});
+    let queue = collect_queue(&state, &home);
+    assert_eq!(
+        queue.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+        vec!["approval:file", "setup:mail", "routine:actual"]
+    );
 }

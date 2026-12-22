@@ -1404,44 +1404,22 @@ pub(crate) fn clear_tool_editor(s: &mut State) {
 }
 
 fn memory(s: &State, t: Theme) -> El {
+    const PREVIEW_COUNT: usize = 12;
+    const MORE: &str = "memory-show-all";
     let mut seen = std::collections::HashSet::new();
-    let rows = s
+    let entries: Vec<_> = s
         .snapshot
         .transcript
         .iter()
         .rev()
         .flat_map(|turn| &turn.memory_used)
-        .filter_map(|entry| {
+        .filter(|entry| {
             let id = string(entry, "id");
             let text = string(entry, "text").trim();
-            if id.is_empty() || text.is_empty() || !seen.insert(id) {
-                return None;
-            }
-            let detail = ["scope", "source"]
-                .map(|key| string(entry, key))
-                .into_iter()
-                .filter(|value| !value.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            let mut note = col()
-                .key(format!("memory-{id}"))
-                .w_full()
-                .gap(4.0)
-                .px(16.0)
-                .py(4.0)
-                .child(
-                    paragraph(text, t.ink)
-                        .key(format!("memory-body-{id}"))
-                        .w_full()
-                        .wrap_anywhere(),
-                );
-            if !detail.is_empty() {
-                note = note.child(label(detail, META, t.secondary).w_full().wrap_anywhere());
-            }
-            Some(note)
-        });
-    let notes = group(rows, t);
-    if seen.is_empty() {
+            !id.is_empty() && !text.is_empty() && seen.insert(id)
+        })
+        .collect();
+    if entries.is_empty() {
         return col()
             .w_full()
             .center()
@@ -1449,11 +1427,88 @@ fn memory(s: &State, t: Theme) -> El {
             .py(48.0)
             .child(label("No memories used yet", ROW_TITLE, t.ink).key("memory-empty"));
     }
-    col()
+    let show_all = s.flags.contains(MORE);
+    let count = if show_all {
+        entries.len()
+    } else {
+        PREVIEW_COUNT
+    };
+    let rows = entries.iter().take(count).map(|entry| {
+        let id = string(entry, "id");
+        let text = string(entry, "text").trim();
+        let scope = string(entry, "scope").trim();
+        let source = string(entry, "source").trim();
+        let scope_label = match scope {
+            "" => String::new(),
+            "global" => "All tasks".into(),
+            value if value.starts_with("skill:") => {
+                format!(
+                    "For {}",
+                    value.trim_start_matches("skill:").replace(['-', '_'], " ")
+                )
+            }
+            other => format!("Scope: {other}"),
+        };
+        let source_label = match source {
+            "" => String::new(),
+            "explicit" => "Saved on request".into(),
+            "learned" => "Learned from use".into(),
+            other => format!("Source: {other}"),
+        };
+        let mut note = col()
+            .key(format!("memory-{id}"))
+            .w_full()
+            .gap(4.0)
+            .px(16.0)
+            .py(8.0)
+            .child(
+                paragraph(text, t.ink)
+                    .key(format!("memory-body-{id}"))
+                    .w_full()
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        if !scope_label.is_empty() || !source_label.is_empty() {
+            note = note.child(
+                row()
+                    .key(format!("memory-provenance-{id}"))
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .children(
+                        [
+                            (scope_label, format!("Scope: {scope}")),
+                            (source_label, format!("Source: {source}")),
+                        ]
+                        .into_iter()
+                        .filter(|(value, _)| !value.is_empty())
+                        .map(|(value, hint)| {
+                            label(value, META, t.secondary).wrap_anywhere().help(hint)
+                        }),
+                    ),
+            );
+        }
+        note
+    });
+    let mut view = col()
         .w_full()
         .gap(8.0)
         .child(label("Used in this conversation", ROW_TITLE, t.ink))
-        .child(notes)
+        .child(group(rows, t));
+    if entries.len() > PREVIEW_COUNT {
+        view = view.child(
+            crate::theme::inline(if show_all { "Show less" } else { "Show more" }, t)
+                .key(MORE)
+                .expanded(show_all)
+                .press_on_return()
+                .on_press(|st: &mut State| {
+                    if !st.flags.remove(MORE) {
+                        st.flags.insert(MORE.into());
+                    }
+                }),
+        );
+    }
+    view
 }
 
 fn computers(s: &State, t: Theme) -> El {
@@ -2191,6 +2246,70 @@ mod tests {
             rt.click("Appearance");
             rt.click("Dark");
             assert!(rt.find("settings-tabs").is_some());
+        }
+    }
+
+    #[test]
+    fn memory_progressively_discloses_unique_readable_preferences() {
+        for mode in ["light", "dark"] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_memory(&mut s);
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                    let mut memories: Vec<_> = (0..15).map(|i| {
+                        json!({"id":format!("note-{i}"),"text":format!("Research preference {i}"),
+                            "scope":if i == 0 {"skill:attention-briefing"} else {"global"},
+                            "source":if i == 0 {"explicit"} else {"learned"}})
+                    }).collect();
+                    memories.push(memories[0].clone());
+                    s.snapshot.transcript = serde_json::from_value(json!([
+                        {"role":"assistant","text":"","memory_used":memories}
+                    ]))
+                    .unwrap();
+                    s
+                })
+                .headless_runtime((720.0, 510.0), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-0").is_some());
+            assert!(rt.find("memory-note-11").is_some());
+            assert!(rt.find("memory-note-12").is_none());
+            assert!(rt.find("memory-show-all").is_some());
+            assert!(rt.find("memory-provenance-note-0").is_some());
+            let labels = rt.accessibility_tree().nodes;
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("For attention briefing")
+                        || node.label() == Some("For attention briefing"))
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|(_, node)| node.value() == Some("Saved on request")
+                        || node.label() == Some("Saved on request"))
+            );
+            assert!(!labels.iter().any(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.contains("skill:attention-briefing"))
+            }));
+            if let Some(dir) = std::env::var_os("BUD_HOME_ROUTINES_QA_IMAGES") {
+                let path =
+                    std::path::PathBuf::from(dir).join(format!("memory-provenance-{mode}-720.png"));
+                let pixels = crate::cpu_frame(&mut rt, (720, 510)).unwrap();
+                rune::render::write_png(&path, 720, 510, &pixels).unwrap();
+            }
+            rt.update(|_, tx| tx.scroll_into_view("memory-show-all"));
+            rt.frame(0.0);
+            rt.click("memory-show-all");
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-14").is_some());
+            rt.update(|_, tx| tx.scroll_into_view("memory-show-all"));
+            rt.frame(0.0);
+            rt.click("memory-show-all");
+            rt.frame(0.0);
+            assert!(rt.find("memory-note-12").is_none());
         }
     }
 
