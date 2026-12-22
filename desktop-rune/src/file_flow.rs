@@ -74,6 +74,7 @@ fn draft(s: &State, key: &str, title: &str, prompt: String, t: Theme) -> El {
         .key(format!("{key}:{title}"))
         .help("Add an editable request to Ask Bud")
         .disabled(s.sending || s.in_activity())
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             if !st.sending && st.session == session {
                 dispatch(
@@ -90,7 +91,8 @@ fn draft(s: &State, key: &str, title: &str, prompt: String, t: Theme) -> El {
 fn toggle(key: String, title: &str, on: bool, t: Theme) -> El {
     inline(title, t)
         .key(key.clone())
-        .a11y_selected(on)
+        .checked(on)
+        .press_on_return()
         .on_press(move |st: &mut State, tx: &mut Tx| {
             dispatch(st, tx, ComponentAction::ToggleFlag { key: key.clone() });
         })
@@ -113,7 +115,14 @@ fn finder(s: &State, key: &str, file: &FileEntry, t: Theme) -> El {
         })
 }
 
-fn file_details(s: &State, key: &str, file: &FileEntry, recover: bool, t: Theme) -> El {
+fn file_details(
+    s: &State,
+    key: &str,
+    file: &FileEntry,
+    recover: bool,
+    in_review: bool,
+    t: Theme,
+) -> El {
     let path = file.path.clone();
     let copy_path = path.clone();
     let copy_key = format!("{key}:copy");
@@ -148,6 +157,9 @@ fn file_details(s: &State, key: &str, file: &FileEntry, recover: bool, t: Theme)
                 );
             }),
     );
+    if in_review {
+        actions = actions.child(finder(s, key, file, t));
+    }
     if recover {
         for (title, request) in [
             (
@@ -172,15 +184,18 @@ fn file_details(s: &State, key: &str, file: &FileEntry, recover: bool, t: Theme)
             ));
         }
     }
-    col()
+    let mut detail = col()
+        .key(format!("{key}:expanded-detail"))
         .w_full()
-        .gap(3.0)
-        .child(
+        .gap(4.0);
+    if !in_review {
+        detail = detail.child(
             label(&file.path, META, t.secondary)
                 .wrap_anywhere()
                 .selectable(true),
-        )
-        .child(actions)
+        );
+    }
+    detail.child(actions)
 }
 
 struct List<'a> {
@@ -210,6 +225,16 @@ impl List<'_> {
             .grow(1.0)
             .gap(2.0)
             .child(label(&file.name, LABEL, t.ink).wrap_anywhere());
+        // Keep the exact destination visible during review, even when
+        // optional file actions are collapsed.
+        if self.mode.is_some() && file.path != file.name {
+            text = text.child(
+                label(&file.path, META, t.secondary)
+                    .key(format!("{key}:review-path"))
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
         if !meta.is_empty() {
             text = text.child(label(meta, MICRO, t.secondary).wrap_anywhere());
         }
@@ -228,6 +253,7 @@ impl List<'_> {
             action(&format!("File details: {}", file.path), t)
                 .key(format!("{key}:details"))
                 .expanded(expanded)
+                .press_on_return()
                 .min_w(0.0)
                 .grow(1.0)
                 .py(4.0)
@@ -266,16 +292,15 @@ impl List<'_> {
             };
             let group = self.key.clone();
             let path = file.path.clone();
-            let mut pick = action(&format!("{title}: {path}"), t)
+            let pick = action(&format!("{title}: {path}"), t)
                 .key(format!("{key}:pick"))
-                .a11y_selected(picked)
+                .checked(picked)
+                .press_on_return()
+                .w(88.0)
                 .h(30.0)
-                .px(8.0)
-                .gap(3.0)
+                .shrink_by(0.0)
+                .center()
                 .fill(if picked { t.selected } else { t.well });
-            if picked {
-                pick = pick.child(catalog_icon("check", t.icon.md, t.accent));
-            }
             line = line.child(pick.child(label(title, LABEL, t.ink)).on_press(
                 move |st: &mut State, tx: &mut Tx| {
                     dispatch(
@@ -292,12 +317,16 @@ impl List<'_> {
         } else if !self.proposed_destinations {
             line = line.child(finder(s, &key, file, t));
         }
-        let mut block = col().key(key.clone()).w_full().gap(3.0).child(line);
-        if expanded || self.mode.is_some() {
-            block = block.child(file_details(s, &key, file, self.recover(), t));
-            if self.mode.is_some() {
-                block = block.child(finder(s, &key, file, t));
-            }
+        let mut block = col().key(key.clone()).w_full().gap(4.0).child(line);
+        if expanded {
+            block = block.child(file_details(
+                s,
+                &key,
+                file,
+                self.recover(),
+                self.mode.is_some(),
+                t,
+            ));
         }
         block
     }
@@ -317,6 +346,7 @@ impl List<'_> {
             actions = actions.child(
                 inline("Cancel", t)
                     .key(format!("{cancel}:cancel"))
+                    .press_on_return()
                     .on_press(move |st: &mut State| {
                         st.choices.remove(&cancel);
                         st.flags.remove(&format!("{cancel}:{}", mode.title()));
@@ -332,26 +362,30 @@ impl List<'_> {
             } else {
                 "Draft move request"
             };
-            return actions.child(
-                button(format!("{title} · {count}"), t, true)
-                    .key(format!("{key}:request"))
-                    .disabled(prompt.is_none() || s.sending || s.in_activity())
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        if let Some(prompt) = &prompt
-                            && st.session == session
-                            && !st.sending
-                            && st.choices.get(&key) == Some(&selected)
-                            && st.flags.contains(&format!("{key}:{}", mode.title()))
-                        {
-                            dispatch(
-                                st,
-                                tx,
-                                ComponentAction::AddToDraft {
-                                    prompt: prompt.clone(),
-                                },
-                            );
-                        }
-                    }),
+            return actions.child(space()).child(
+                crate::cards::approval_button(
+                    &format!("{title} · {count}"),
+                    t,
+                    prompt.is_some() && !s.sending && !s.in_activity(),
+                )
+                .key(format!("{key}:request"))
+                .press_on_return()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    if let Some(prompt) = &prompt
+                        && st.session == session
+                        && !st.sending
+                        && st.choices.get(&key) == Some(&selected)
+                        && st.flags.contains(&format!("{key}:{}", mode.title()))
+                    {
+                        dispatch(
+                            st,
+                            tx,
+                            ComponentAction::AddToDraft {
+                                prompt: prompt.clone(),
+                            },
+                        );
+                    }
+                }),
             );
         }
         if matches!(
@@ -1007,5 +1041,61 @@ mod tests {
             }
         }
         assert!(state.draft.text.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn duplicate_review_keeps_exact_path_and_selection_geometry_when_detail_toggles() {
+    let path = "Downloads/2026 International Research/".to_owned() + &"x".repeat(100) + ".jpg";
+    for size in [(720., 510.), (1120., 780.)] {
+        let long_path = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                preview_destructive_action(&mut s);
+                s.snapshot.surfaces[0]["root"]["items"][0]["path"] = json!(long_path);
+                s
+            })
+            .headless_runtime(size, rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let group = "files:preview:copies-files-1:1";
+        let pick = format!("{group}:0:pick");
+        let disclosure = format!("{group}:0:details");
+        let copy = format!("{group}:0:copy");
+        let review_path = format!("{group}:0:review-path");
+        assert!(rt.find(&review_path).is_some());
+        assert!(rt.find(&copy).is_none());
+        let before = rt.presented(&pick).unwrap().0;
+        let name_before = rt.presented(&disclosure).unwrap().0;
+        assert!(before[0] + before[2] <= size.0);
+        rt.window_focus(true);
+        rt.update(|_, tx| tx.focus(&pick, true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        let after = rt.presented(&pick).unwrap().0;
+        let name_after = rt.presented(&disclosure).unwrap().0;
+        assert_eq!(before[0], after[0]);
+        assert_eq!(before[2], after[2]);
+        assert_eq!(name_before[2], name_after[2]);
+        assert!(rt.state.choices[group].contains(&path));
+        assert_eq!(rt.presented_focus_key(), Some(pick.as_str()));
+        rt.click(&disclosure);
+        rt.frame(0.0);
+        assert!(rt.find(&copy).is_some());
+        assert!(rt.find(&format!("{group}:0:finder")).is_some());
+        assert!(rt.find(&review_path).is_some());
+        rt.click(&disclosure);
+        rt.frame(0.0);
+        assert!(rt.find(&copy).is_none());
+        assert!(rt.find(&review_path).is_some());
+        assert!(!rt.state.sending && rt.state.snapshot.pending_approvals.is_empty());
     }
 }
