@@ -641,6 +641,9 @@ impl State {
                 if path == "onboarding" && s.has_newer_onboarding(started) {
                     return;
                 }
+                if path == "connections" && crate::tool_connections::discard_stale_connections(s) {
+                    return;
+                }
                 match result {
                     Ok(doc) => {
                         s.settings_errors.remove(path);
@@ -981,7 +984,7 @@ impl State {
                             crate::onboarding::restore_key_error_focus(s, tx, scope.as_deref());
                         } else if let Some(action) = path.strip_prefix("onboarding/chatgpt/") {
                             crate::onboarding::restore_login_error_focus(s, tx, action);
-                        } else if path == "tool-sources" {
+                        } else if path == "tool-sources" || path.starts_with("tool-sources/") {
                             crate::tool_connections::restore_source_error_focus(
                                 s,
                                 tx,

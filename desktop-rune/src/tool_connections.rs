@@ -38,6 +38,14 @@ pub(crate) fn reload_resource(s: &mut State, resource: &'static str) {
     }
     s.settings_pending.insert(resource.into());
     s.settings_errors.remove(resource);
+    // An inventory refresh can change the identity behind a destructive row.
+    // Never let a previously armed confirmation survive that boundary.
+    let confirmation = if resource == "connections" {
+        "confirm-app-"
+    } else {
+        "confirm-source-"
+    };
+    s.flags.retain(|flag| !flag.starts_with(confirmation));
     s.load(resource);
 }
 
@@ -48,13 +56,36 @@ pub(crate) fn confirm_only(s: &mut State, flag: String) {
 }
 
 pub(crate) fn restore_source_error_focus(s: &State, tx: &mut Tx, scope: Option<&str>) {
-    if !integrations_open(s) || scope != Some("tool-source-form") || !source_editor_open(s) {
+    if !integrations_open(s) {
         return;
     }
-    if matches!(tx.focused(), None | Some("Settings")) || tx.focus_within("tool-source-form") {
-        tx.focus(FIELDS[1], true);
+    if scope == Some("tool-source-form") && source_editor_open(s) {
+        if matches!(
+            tx.focused(),
+            None | Some("Settings" | "settings-subsection-back")
+        ) || tx.focus_within("tool-source-form")
+        {
+            let field = if s.field(FIELDS[2]).is_empty() {
+                FIELDS[1]
+            } else {
+                FIELDS[2]
+            };
+            tx.focus(field, true);
+        }
+    } else if s.flags.contains("tools-installed")
+        && let Some(id) = scope.and_then(|scope| scope.strip_prefix("source-"))
+        && items(&s.doc("tool-sources")["sources"])
+            .iter()
+            .any(|src| src["id"] == id)
+        && (matches!(
+            tx.focused(),
+            None | Some("Settings" | "settings-subsection-back")
+        ) || tx.focus_within(&format!("source-{id}")))
+    {
+        tx.focus(format!("remove-source-{id}"), true);
     }
 }
+
 pub fn clear_editor(s: &mut State) {
     s.clear_fields(&FIELDS);
     for flag in ["add-executor", "add-mcp", "choose-tool-source"] {
@@ -109,6 +140,7 @@ fn save(s: &mut State, tx: &mut Tx) {
         tx.focus(FIELDS[1], true);
         return;
     }
+    s.settings_errors.remove("tool-source-form");
     let body = json!({
         "kind": if s.flags.contains("add-executor") {"executor"} else {"mcp"},
         "name": s.field(FIELDS[0]), "url": s.field(FIELDS[1]),
@@ -125,8 +157,10 @@ fn save(s: &mut State, tx: &mut Tx) {
             clear_editor(s);
             if integrations_open(s) {
                 s.flags.insert("tools-installed".into());
-                if matches!(tx.focused(), None | Some("Settings"))
-                    || tx.focus_within("tool-source-form")
+                if matches!(
+                    tx.focused(),
+                    None | Some("Settings" | "settings-subsection-back")
+                ) || tx.focus_within("tool-source-form")
                 {
                     tx.focus("add-tool-source", true);
                 }
@@ -156,8 +190,10 @@ fn form(s: &State, t: Theme) -> El {
     let submit = button("Connect", t, true)
         .key(if composing {
             "connect-source-composing"
-        } else {
+        } else if ready {
             "connect-source"
+        } else {
+            "connect-source-disabled"
         })
         .radius(6.0)
         .preserve_focus_on_press(true)
@@ -170,15 +206,18 @@ fn form(s: &State, t: Theme) -> El {
         .gap(8.0)
         .px(16.0)
         .py(12.0)
-        .child(label(
-            if executor {
-                "Connect Executor"
-            } else {
-                "Add MCP server"
-            },
-            ROW,
-            t.ink,
-        ))
+        .child(
+            label(
+                if executor {
+                    "Connect Executor"
+                } else {
+                    "Add MCP server"
+                },
+                ROW,
+                t.ink,
+            )
+            .key("tool-source-heading"),
+        )
         .child(
             input(s, FIELDS[0], "Name", t)
                 .single_line()
@@ -200,22 +239,33 @@ fn form(s: &State, t: Theme) -> El {
                 .on_submit(|_: &mut State, tx| tx.focus(FIELDS[2], true)),
         )
         .child(token)
-        .children(
-            s.settings_errors
-                .get("tool-source-form")
-                .map(|error| label(error, DETAIL, t.error).w_full().wrap_anywhere()),
-        )
         .child(
             row()
+                .key("tool-source-footer")
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(if s.settings_pending.contains("tool-source-form") {
-                    label("Checking server…", DETAIL, t.secondary)
-                } else {
-                    rune::el()
-                })
-                .child(space())
+                .child(
+                    col()
+                        .key("tool-source-status")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .children(if s.settings_pending.contains("tool-source-form") {
+                            Some(
+                                label("Checking server…", DETAIL, t.secondary)
+                                    .key("tool-source-progress"),
+                            )
+                        } else {
+                            s.settings_errors.get("tool-source-form").map(|error| {
+                                label(error, DETAIL, t.error)
+                                    .key("tool-source-error")
+                                    .w_full()
+                                    .wrap_anywhere()
+                                    .max_lines(3)
+                                    .help_when_truncated(error)
+                            })
+                        }),
+                )
                 .child(
                     icon_control(s, t, "cancel-tool-source", "Cancel", "x", ICON_CLOSE)
                         .disabled(s.busy)
@@ -256,10 +306,8 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
             let pending = s.settings_pending.contains(&format!("source-{id}"));
             let detail = if pending {
                 "Removing…".into()
-            } else if name.eq_ignore_ascii_case(kind) {
-                count_label
             } else {
-                format!("{kind} · {count_label}")
+                count_label
             };
             let key = format!("source-details-{id}");
             let expand = key.clone();
@@ -307,9 +355,9 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                             .gap(2.0)
                             .child(label(name, ROW, t.row_ink).w_full().truncate().help(
                                 if endpoint.is_empty() {
-                                    name.to_owned()
+                                    format!("{name}\n{kind} source")
                                 } else {
-                                    format!("{name}\n{endpoint}")
+                                    format!("{name}\n{kind} source\n{endpoint}")
                                 },
                             ))
                             .child(
@@ -436,9 +484,21 @@ fn remote_rows(s: &State, t: Theme) -> Vec<El> {
                                         None,
                                         None,
                                         Some(format!("source-{remove}")),
-                                        move |s, doc, _| {
+                                        move |s, doc, tx| {
                                             s.docs.insert("tool-sources", doc);
                                             s.flags.remove(&format!("source-details-{removed}"));
+                                            if integrations_open(s)
+                                                && s.flags.contains("tools-installed")
+                                                && (matches!(
+                                                    tx.focused(),
+                                                    None | Some(
+                                                        "Settings" | "settings-subsection-back"
+                                                    )
+                                                ) || tx
+                                                    .focus_within(&format!("source-{removed}")))
+                                            {
+                                                tx.focus("add-tool-source", true);
+                                            }
                                         },
                                     );
                                 }),
@@ -518,9 +578,38 @@ pub(crate) fn refresh_catalog_after_key_change(s: &mut State) {
     s.settings_errors.remove(CATALOG);
     if s.settings_pending.contains(CATALOG) {
         s.flags.insert(CATALOG_KEY_CHANGED.into());
-    } else {
+    } else if integrations_open(s) && !s.flags.contains("tools-installed") {
         search(s);
     }
+}
+
+const CONNECTIONS_KEY_CHANGED: &str = "connections-key-changed";
+
+pub(crate) fn refresh_connections_after_key_change(s: &mut State) {
+    s.docs.remove("connections");
+    s.settings_errors.retain(|key, _| {
+        key != "connections"
+            && !key.starts_with("connection-")
+            && !key.starts_with("disconnect-connection-")
+    });
+    s.flags.retain(|key| !key.starts_with("confirm-app-"));
+    if s.settings_pending.contains("connections") {
+        s.flags.insert(CONNECTIONS_KEY_CHANGED.into());
+    } else if integrations_open(s) {
+        reload_resource(s, "connections");
+    }
+}
+
+// Called after the old GET's pending flag is removed. It may neither claim a
+// connection under the new credential nor display an error for the old one.
+pub(crate) fn discard_stale_connections(s: &mut State) -> bool {
+    if !s.flags.remove(CONNECTIONS_KEY_CHANGED) {
+        return false;
+    }
+    if integrations_open(s) {
+        reload_resource(s, "connections");
+    }
+    true
 }
 
 const CATALOG_QUEUED: &str = "catalog-search-queued";
@@ -1331,6 +1420,223 @@ mod tests {
         assert!(rt.find("connect-initial").is_none());
         assert_eq!(rt.presented("tool-catalog-search").unwrap().0, rect);
         assert_eq!(rt.presented_focus_key(), Some("tool-catalog-search"));
+    }
+
+    #[test]
+    fn rejected_source_request_keeps_local_focus_and_navigation_clears_the_secret() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        for leave in [false, true] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tokio = tokio::runtime::Runtime::new().unwrap();
+            let _guard = tokio.enter();
+            let app = crate::app();
+            let handle = app.handle();
+            let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+            let mut rt = app
+                .init(move || {
+                    let mut s = State::with_handle(handle);
+                    crate::settings::preview_integrations(&mut s);
+                    s.api = Some(api);
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            rt.click("add-tool-source");
+            rt.frame(0.);
+            rt.click("add-custom-mcp");
+            rt.frame(0.);
+            for (field, sample) in [
+                (FIELDS[0], "Local QA"),
+                (FIELDS[1], "http://127.0.0.1:4312/mcp"),
+                (FIELDS[2], "synthetic-secret-only"),
+            ] {
+                rt.click(field);
+                rt.paste(sample);
+                rt.frame(0.);
+            }
+            rt.click("connect-source");
+            rt.frame(0.);
+            let (mut stream, body) =
+                crate::actions::take_test_post(&listener, "POST /tool-sources HTTP/1.1");
+            assert_eq!(
+                body,
+                json!({"kind":"mcp","name":"Local QA","url":"http://127.0.0.1:4312/mcp","token":"synthetic-secret-only"})
+            );
+            assert!(rt.state.busy);
+            assert!(text_present(&rt, "Checking server…"));
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Cancel") && node.is_disabled())
+            );
+            if leave {
+                rt.click("Home");
+                rt.frame(0.);
+                assert!(rt.state.page == crate::state::Page::Home);
+                assert!(FIELDS.iter().all(|field| rt.state.field(field).is_empty()));
+            }
+            // A refused remote endpoint may include an arbitrary diagnostic. The UI never echoes it.
+            let detail = json!({"detail":"synthetic-secret-only"}).to_string();
+            write!(stream,"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",detail.len(),detail).unwrap();
+            drop(stream);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rt.state.busy {
+                assert!(Instant::now() < deadline);
+                rt.frame(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rt.frame(0.);
+            assert!(rt.elements().iter().all(|e| {
+                !e.text
+                    .as_deref()
+                    .is_some_and(|v| v.contains("synthetic-secret-only"))
+            }));
+            if leave {
+                assert!(rt.state.page == crate::state::Page::Home);
+                assert!(rt.find("tool-source-form").is_none());
+                assert!(FIELDS.iter().all(|field| rt.state.field(field).is_empty()));
+                assert_ne!(rt.presented_focus_key(), Some(FIELDS[2]));
+            } else {
+                assert_eq!(rt.presented_focus_key(), Some(FIELDS[2]));
+                assert_eq!(rt.state.field(FIELDS[2]), "synthetic-secret-only");
+                assert!(text_present(
+                    &rt,
+                    "Couldn’t verify this tool source. Check its URL and access token."
+                ));
+                rt.click("cancel-tool-source");
+                rt.frame(0.);
+                assert!(FIELDS.iter().all(|field| rt.state.field(field).is_empty()));
+                assert_eq!(rt.presented_focus_key(), Some("add-tool-source"));
+            }
+        }
+    }
+
+    #[test]
+    fn verified_key_change_never_restores_an_inventory_from_the_old_credential() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+        fn take_get(listener: &TcpListener) -> TcpStream {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let (stream, _) = loop {
+                match listener.accept() {
+                    Ok(value) => break value,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("Expected local GET: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "GET /connections HTTP/1.1");
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+        }
+        fn response(mut stream: TcpStream, status: &str, body: Value) {
+            let payload = body.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+            .unwrap();
+        }
+        for old_ok in [true, false] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tokio = tokio::runtime::Runtime::new().unwrap();
+            let _guard = tokio.enter();
+            let app = crate::app();
+            let handle = app.handle();
+            let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+            let mut rt = app
+                .init(move || {
+                    let mut s = State::with_handle(handle);
+                    crate::settings::preview_integrations(&mut s);
+                    s.docs.insert(
+                        "tool-sources",
+                        json!({"sources":[{"id":"preserved-mcp","name":"Local"}]}),
+                    );
+                    s.docs.get_mut("connections").unwrap()["statuses"]["gmail"] = json!("ACTIVE");
+                    s.settings_errors
+                        .insert("connection-gmail".into(), "Old-key error".into());
+                    s.api = Some(api);
+                    s
+                })
+                .headless_runtime((720., 510.), Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            rt.update(|s, _| reload_resource(s, "connections"));
+            rt.frame(0.);
+            let first = take_get(&listener);
+            rt.update(|s, _| refresh_connections_after_key_change(s));
+            rt.frame(0.);
+            assert!(rt.state.flags.contains(CONNECTIONS_KEY_CHANGED));
+            assert!(rt.state.doc("connections").is_null());
+            assert!(!rt.state.settings_errors.contains_key("connection-gmail"));
+            assert!(rt.find("loading-apps").is_some());
+            assert!(rt.find("disconnect-gmail").is_none());
+            assert_eq!(
+                rt.state.doc("tool-sources")["sources"][0]["id"],
+                "preserved-mcp"
+            );
+            response(
+                first,
+                if old_ok {
+                    "200 OK"
+                } else {
+                    "503 Service Unavailable"
+                },
+                json!({"statuses":{"gmail":"ACTIVE"}}),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while rt.state.flags.contains(CONNECTIONS_KEY_CHANGED) {
+                assert!(Instant::now() < deadline);
+                rt.frame(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(rt.state.doc("connections").is_null());
+            assert!(!rt.state.settings_errors.contains_key("connections"));
+            let second = take_get(&listener);
+            response(
+                second,
+                "200 OK",
+                json!({"statuses":{"gmail":"DISCONNECTED"}}),
+            );
+            while rt.state.settings_pending.contains("connections") {
+                assert!(Instant::now() < deadline);
+                rt.frame(0.05);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rt.frame(0.);
+            assert_eq!(
+                rt.state.doc("connections")["statuses"]["gmail"],
+                "DISCONNECTED"
+            );
+            assert!(rt.find("connect-gmail").is_some());
+            assert!(rt.find("disconnect-gmail").is_none());
+        }
     }
 
     #[test]

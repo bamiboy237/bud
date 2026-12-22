@@ -1058,14 +1058,9 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
                     settings::cue(s, tx, focus.clone(), "check");
                 }
             }
-            if integration && s.page == Page::Settings && s.tab == Tab::Integrations {
-                s.load("connections");
-                // Saving the catalog credential changes its actual availability.
-                // Refresh the current query/list immediately instead of requiring
-                // the user to rediscover the manual refresh action.
-                if key == "COMPOSIO_API_KEY" {
-                    crate::tool_connections::refresh_catalog_after_key_change(s);
-                }
+            if integration && key == "COMPOSIO_API_KEY" {
+                crate::tool_connections::refresh_connections_after_key_change(s);
+                crate::tool_connections::refresh_catalog_after_key_change(s);
             }
         },
     );
