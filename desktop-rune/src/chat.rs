@@ -9,8 +9,8 @@ use crate::{
     components::{permission_card, receipt_card, render_surface, task_bar},
     state::{Activity, Page, ReviewLane, ReviewStep, State, items, string},
     theme::{
-        EMAIL_BODY as BODY, ICON_CLOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT, META, Theme, action,
-        content, ghost_icon, hairline, icon, inline, label, space,
+        BODY as COMPOSER_BODY, EMAIL_BODY as BODY, ICON_CLOSE, ICON_FILE, LABEL, MARKDOWN_WEIGHT,
+        META, Theme, action, content, ghost_icon, hairline, icon, inline, label, space,
     },
 };
 
@@ -65,9 +65,12 @@ fn composer_send(
             symbol
         }
     };
-    action(title, t)
+    let button = action(title, t)
         .key(key.to_owned())
         .help(title.to_owned())
+        // Keep the editing caret for pointer sends, while preserving Tab / Return.
+        .keyboard_focus_only()
+        .preserve_focus_on_press(true)
         .press_on_return()
         .disabled(!enabled)
         .size(32.0, 32.0)
@@ -78,7 +81,15 @@ fn composer_send(
         .fill(if enabled { t.primary } else { t.send_idle })
         .hover_fill(t.primary.alpha(0.87))
         .press_fill(t.primary.alpha(0.76))
-        .child(glyph)
+        .child(glyph);
+    if enabled && !t.reduced_motion {
+        button.press_scale(0.97).press_motion(
+            rune::tok::motion::INSTANT,
+            rune::Curve::tween(0.12, rune::Easing::EASE_OUT),
+        )
+    } else {
+        button
+    }
 }
 
 #[cfg(test)]
@@ -1122,13 +1133,14 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
     } else {
         "Ask Bud…"
     };
-    let field = text_input(&s.draft, BODY)
+    let field = text_input(&s.draft, COMPOSER_BODY)
         .key("draft")
         .label(hint)
         .w_full()
-        .min_h(23.0)
+        .min_h(20.0)
+        .wrap_anywhere()
         .color(t.prose)
-        .placeholder(hint, t.muted)
+        .placeholder(hint, t.secondary)
         .caret(t.ink, t.accent.alpha(0.22))
         .max_len(100_000)
         .on_edit(|s: &mut State| &mut s.draft)
@@ -1149,16 +1161,23 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
             .gap(6.0),
         t,
     );
-    if has_primary_composer(s) {
-        dock = dock.children(crate::chat_shell_feedback(s, t));
+    let mut context = Vec::new();
+    let queue = &s.snapshot.queued_messages;
+    if !queue.is_empty() {
+        context.push(
+            col()
+                .key("queued-messages")
+                .w_full()
+                .gap(4.0)
+                .child(label("Queued", META, t.secondary).key("queued-heading"))
+                .children(queue.iter().map(|item| queued_message(s, item, t))),
+        );
     }
     if !s.attachments.is_empty() {
-        dock = dock.child(
+        context.push(
             col()
                 .key("staged-files")
                 .w_full()
-                .max_h(if compact { 68.0 } else { 76.0 })
-                .scroll(ScrollSpec::default())
                 .child(
                     row()
                         .w_full()
@@ -1184,7 +1203,7 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                                         .max_w(150.0)
                                         .min_w(0.0)
                                         .shrink_by(1.0)
-                                        .truncate_fade()
+                                        .truncate_middle()
                                         .help(file.name.clone()),
                                 )
                                 .child(
@@ -1195,15 +1214,25 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                                         t,
                                     )
                                     .press_on_return()
+                                    .keyboard_focus_only()
+                                    .preserve_focus_on_press(true)
                                     .disabled(s.sending)
-                                    .on_press(move |s: &mut State| s.remove_attachment(&id)),
+                                    .on_press(
+                                        move |s: &mut State, tx: &mut Tx| {
+                                            s.remove_attachment(&id);
+                                            tx.focus("draft", false);
+                                        },
+                                    ),
                                 )
                         })),
                 ),
         );
     }
+    if has_primary_composer(s) {
+        context.extend(crate::chat_shell_feedback(s, t));
+    }
     if let Some(error) = &s.attachment_error {
-        dock = dock.child(
+        context.push(
             row()
                 .key("chat-attachment-error")
                 .w_full()
@@ -1214,6 +1243,7 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap_anywhere()
+                        .max_lines(3)
                         .help(error.clone()),
                 )
                 .child(
@@ -1224,12 +1254,17 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         t,
                     )
                     .press_on_return()
-                    .on_press(|s: &mut State| s.attachment_error = None),
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.attachment_error = None;
+                        tx.focus("draft", false);
+                    }),
                 ),
         );
     }
     if let Some(error) = &s.send_error {
-        dock = dock.child(
+        context.push(
             row()
                 .key("chat-send-error")
                 .w_full()
@@ -1252,27 +1287,32 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                         t,
                     )
                     .press_on_return()
-                    .on_press(|s: &mut State| s.send_error = None),
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.send_error = None;
+                        tx.focus("draft", false);
+                    }),
                 ),
+        );
+    }
+    if !context.is_empty() {
+        // One bounded scroll for all auxiliary content. Independent caps on each
+        // section can still sum above the window and push the conversation out.
+        dock = dock.child(
+            col()
+                .key("composer-context")
+                .role("region")
+                .label("Queued messages, attachments and composer feedback")
+                .w_full()
+                .max_h(if compact { 156.0 } else { 248.0 })
+                .scroll(ScrollSpec::stick_bottom())
+                .scroll_fade(rune::ScrollFade::feather(10.0))
+                .scroll_margin(10.0)
+                .child(col().w_full().gap(6.0).children(context)),
         );
     }
     let mut controls = row().items_center().gap(4.0).shrink_by(0.0);
-    let queue = &s.snapshot.queued_messages;
-    if !queue.is_empty() {
-        dock = dock.child(
-            col()
-                .w_full()
-                .max_h(if compact { 74.0 } else { 110.0 })
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .w_full()
-                        .gap(6.0)
-                        .child(label("Queued", META, t.secondary).key("queued-heading"))
-                        .children(queue.iter().map(|item| queued_message(s, item, t))),
-                ),
-        );
-    }
     if paused || !queue.is_empty() {
         controls = controls.child(
             crate::theme::catalog_ghost_icon(
@@ -1285,6 +1325,8 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                 if paused { "play" } else { "pause" },
                 t,
             )
+            .keyboard_focus_only()
+            .preserve_focus_on_press(true)
             .press_on_return()
             .disabled(s.busy)
             .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1307,6 +1349,8 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
     if active && !has_review_stop {
         controls = controls.child(
             crate::theme::catalog_ghost_icon("Stop", "Stop current response", "square", t)
+                .keyboard_focus_only()
+                .preserve_focus_on_press(true)
                 .press_on_return()
                 .size(32.0, 32.0)
                 .radius(16.0)
@@ -1317,17 +1361,19 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
         );
     }
     let shell = row()
-        .radius(17.0)
+        .radius(18.5)
         .fill(t.card)
-        .border(1.0, t.card_border)
-        .shadow(2.0, 9.0, t.ink.alpha(if t.dark { 0.02 } else { 0.06 }))
+        .border(0.5, t.card_border)
+        .shadow(1.0, 8.0, t.ink.alpha(if t.dark { 0.0 } else { 0.055 }))
         .key("composer")
+        .role("form")
+        .label("Message composer")
         .w_full()
         .items_end()
-        .min_h(41.0)
-        .px(7.0)
-        .py(4.0)
-        .gap(7.0)
+        .min_h(37.0)
+        .px(5.0)
+        .py(2.0)
+        .gap(6.0)
         .focus_within_ring(1.0, 0.0, t.interaction.focus_ring);
     if let Some(id) = custom {
         return dock.child(custom_composer(s, t, id, shell, controls));
@@ -1340,6 +1386,14 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                     .size(32.0, 32.0)
                     .radius(16.0)
                     .disabled(s.sending || s.attachments.len() >= 5 || s.session.is_empty())
+                    .help(if s.attachments.len() >= 5 {
+                        "Up to five attachments per message"
+                    } else {
+                        "Add attachment"
+                    })
+                    .keyboard_focus_only()
+                    .preserve_focus_on_press(true)
+                    .press_on_return()
                     .on_press(State::pick_attachments),
             )
             .child(
@@ -1348,8 +1402,10 @@ fn composer_with_size(s: &State, t: Theme, compact: bool) -> El {
                     1,
                     if compact { 5 } else { 7 },
                 )
-                .max_h(if compact { 106.0 } else { 160.0 })
-                .mb(4.5)
+                .max_h(if compact { 100.0 } else { 140.0 })
+                .scroll_fade(rune::ScrollFade::feather(8.0))
+                .scroll_margin(8.0)
+                .mb(6.0)
                 .key("draft-viewport")
                 .w(0.0)
                 .grow(1.0)
@@ -1380,21 +1436,26 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             tx.focus("draft", false);
         }
     };
-    let field = text_input(edit, BODY)
+    let field = text_input(edit, COMPOSER_BODY)
         .key(key.clone())
         .label("Your answer")
-        .placeholder("Your answer…", t.muted)
+        .placeholder("Your answer…", t.secondary)
         .color(t.prose)
         .caret(t.ink, t.accent.alpha(0.22))
+        .wrap_anywhere()
         .max_len(2_000)
-        .min_h(23.0)
+        .min_h(20.0)
         .w_full()
         .disabled(s.busy)
         .on_edit(move |s: &mut State| s.fields.entry(key.clone()).or_default())
         .on_submit(submit.clone());
     shell
         .fill(t.card)
-        .min_h(50.0)
+        .radius(18.5)
+        .min_h(37.0)
+        .px(5.0)
+        .py(2.0)
+        .gap(6.0)
         .on_key_preview(move |s: &mut State, event, tx| {
             if event.key == Key::Escape && !s.busy {
                 cancel(s, tx);
@@ -1413,7 +1474,15 @@ fn custom_composer(s: &State, t: Theme, id: &str, shell: El, controls: El) -> El
             .disabled(s.busy)
             .on_press(cancel),
         )
-        .child(auto_grow(field, 1, 5).mb(4.5).w(0.0).grow(1.0).min_w(0.0))
+        .child(
+            auto_grow(field, 1, 5)
+                .scroll_fade(rune::ScrollFade::feather(8.0))
+                .scroll_margin(8.0)
+                .mb(6.0)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(
             controls.child(
                 composer_send("send-custom-answer", "Send answer", enabled, false, None, t)
@@ -2232,6 +2301,7 @@ fn long_send_error_wraps_without_moving_the_draft() {
         assert_eq!(rt.state.draft.text, "Retain this draft.");
         rt.click("dismiss-send-error");
         assert!(rt.state.send_error.is_none());
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
     }
 }
 
@@ -2472,8 +2542,10 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
         })
         .headless_runtime((720., 510.), rune::Env::default());
     rt.frame(0.);
+    rt.click("draft");
     rt.click("send");
     assert!(rt.state.sending);
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
     rt.click("Settings");
     assert!(rt.state.page == Page::Settings);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2530,4 +2602,180 @@ fn delayed_send_acceptance_does_not_pull_user_out_of_settings() {
     assert!(rt.state.send_motion_until.is_none());
     rt.click("Chat");
     assert!(rt.find("composer-send-flight").is_none());
+}
+
+#[test]
+fn composer_wraps_unbroken_tokens_without_clipping_the_controls() {
+    let token = format!(
+        "https://docs.example.com/share?token={}",
+        "C7k3Nd9pQ1".repeat(80)
+    );
+    for width in [720., 1120.] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_empty(&mut s);
+                s
+            })
+            .headless_runtime((width, 510.), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let before = rt.presented("draft-viewport").unwrap().0[3];
+        rt.click("draft");
+        rt.paste(token.clone());
+        rt.frame(0.01);
+        let [x, _, w, h] = rt.presented("draft-viewport").unwrap().0;
+        let [sx, sy, sw, sh] = rt.presented("send").unwrap().0;
+        assert!(
+            h > before + 18.0,
+            "long token left the field at one line: {h}"
+        );
+        assert!(x + w < sx && sx + sw <= width && sy + sh <= 510.);
+        assert_eq!(rt.state.draft.text, token);
+        assert_eq!(rt.presented_focus_key(), Some("draft"));
+    }
+}
+
+#[test]
+fn simultaneous_composer_feedback_is_bounded_in_short_windows() {
+    for (width, height) in [(720., 510.), (1120., 780.)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_empty(&mut s);
+                s.snapshot.transcript = serde_json::from_value(json!([
+                    {"role":"assistant","text":"The handoff is Friday. Here are the next steps."}
+                ])).unwrap();
+                s.draft = TextEdit::new("A long follow-up about our operational handoff.\n".repeat(46));
+                s.snapshot.queued_messages = (0..8).map(|i| json!({
+                    "message_id":format!("queued-{i}"),
+                    "text":"Compare the readiness notes with the earlier draft."
+                })).collect();
+                s.snapshot.queue_paused = true;
+                s.attachments = (0..5).map(|i| {
+                    let mut file = crate::state::preview_attachment(&format!(
+                        "Northwind_Q4_{i}_International_Project_Handoff_計測実験_Final_Report.pdf"
+                    ));
+                    file.id = format!("{i:032x}");
+                    file
+                }).collect();
+                s.attachment_error = Some(format!("Couldn’t read {}.pdf.", "Northwind_project_revision_".repeat(7)));
+                s.send_error = Some("Couldn’t submit. Check whether the model connection has timed out before trying again. ".repeat(12));
+                s.error = Some("Couldn’t complete the action. Check the service and try again. ".repeat(12));
+                s
+            })
+            .headless_runtime((width, height), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let [_, _, _, transcript_height] = rt.presented("transcript").unwrap().0;
+        let [_, y, _, h] = rt.presented("send").unwrap().0;
+        assert!(
+            transcript_height >= 108.0,
+            "{width}x{height}: transcript shrunk to {transcript_height}pt"
+        );
+        assert!(y + h < height && y >= 0.0, "send escaped window: {y}+{h}");
+        let [cx, cy, cw, ch] = rt.presented("composer-context").unwrap().0;
+        assert!(ch <= if height < 620.0 { 156.0 } else { 248.0 });
+        assert_eq!(rt.scroll_at_bottom("composer-context"), Some(true));
+        // The capped stack retains access to both its older queue and its latest failures.
+        let draft = rt.state.draft.text.clone();
+        rt.wheel(cx + cw / 2.0, cy + ch / 2.0, 10_000.0);
+        rt.frame(0.01);
+        rt.settle_all();
+        assert_eq!(rt.scroll_offset_f64("composer-context").unwrap().1, 0.0);
+        let [qx, qy, qw, qh] = rt.presented("queue-edit-queued-0").unwrap().0;
+        assert!(qy >= cy && qy + qh <= cy + ch);
+        rt.pointer_down(qx + qw / 2.0, qy + qh / 2.0);
+        rt.pointer_up(qx + qw / 2.0, qy + qh / 2.0);
+        rt.frame(0.02);
+        assert!(rt.find("queued:empty-conversation:queued-0").is_some());
+        rt.key(rune::KeyEvent {
+            key: Key::Escape,
+            mods: Default::default(),
+        });
+        rt.frame(0.03);
+        assert_eq!(rt.presented_focus_key(), Some("queue-edit-queued-0"));
+        assert_eq!(rt.state.draft.text, draft);
+    }
+}
+
+#[test]
+fn clicking_composer_live_controls_preserves_draft_editing_focus() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("Review the project notes.");
+            s.snapshot.run_active = true;
+            s.snapshot.queue_paused = true;
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("draft");
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+    for key in ["send", "Stop", "queue-playback"] {
+        rt.click(key);
+        rt.frame(0.01);
+        assert_eq!(rt.presented_focus_key(), Some("draft"), "{key} stole focus");
+    }
+}
+
+#[test]
+fn composer_placeholder_contrast_and_compact_geometry_in_every_palette() {
+    for preset in ["studio", "paper", "stone"] {
+        for mode in ["light", "dark"] {
+            let appearance = json!({"theme":preset,"mode":mode});
+            let theme = Theme::new(&appearance, false);
+            let (fg, bg) = (theme.secondary.luminance(), theme.card.luminance());
+            let contrast = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            assert!(
+                contrast >= 4.5,
+                "composer placeholder: {preset} {mode} {contrast}"
+            );
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview_empty(&mut s);
+                    s.docs.insert("settings", json!({"appearance":appearance}));
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.frame(0.);
+            let [_, y, _, h] = rt.presented("composer").unwrap().0;
+            assert!(
+                (36.0..=38.0).contains(&h),
+                "{preset} {mode} input height {h}"
+            );
+            let [_, ay, aw, ah] = rt.presented("attach-files").unwrap().0;
+            let [_, sy, sw, sh] = rt.presented("send").unwrap().0;
+            assert_eq!([aw, ah, sw, sh], [32.0; 4]);
+            assert!((ay - sy).abs() < 0.5);
+            assert!((sy + sh / 2.0 - (y + h / 2.0)).abs() < 1.0);
+        }
+    }
+}
+
+#[test]
+fn removing_last_attachment_returns_to_the_input_and_keeps_the_draft() {
+    let mut rt = crate::app()
+        .init(|| {
+            let mut s = State::default();
+            preview_empty(&mut s);
+            s.draft = TextEdit::new("Keep the current request.");
+            s.attachments.push(crate::state::preview_attachment(
+                "Northwind_handoff_final_revised.pdf",
+            ));
+            s
+        })
+        .headless_runtime((720., 510.), rune::Env::default());
+    rt.frame(0.);
+    rt.click("draft");
+    let id = rt.state.attachments[0].id.clone();
+    rt.click(&format!("remove-{id}"));
+    rt.frame(0.01);
+    assert!(rt.state.attachments.is_empty());
+    assert!(rt.find("staged-files").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("draft"));
+    assert_eq!(rt.state.draft.text, "Keep the current request.");
 }
