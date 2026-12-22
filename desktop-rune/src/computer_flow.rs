@@ -12,9 +12,8 @@ use crate::{
     review_motion::{interaction, reveal_without_exit},
     state::{Page, State, items, string},
     theme::{
-        CARD_HEAD, ICON_BACK, ICON_IMAGE, ICON_LOCK, ICON_REFRESH, LABEL, META, ROW_TITLE, TITLE,
-        Theme, WORKSPACE_TOP, action, button, card, dot, ghost_icon, icon, inline, input, label,
-        paragraph, space,
+        CARD_HEAD, LABEL, META, ROW_TITLE, TITLE, Theme, WORKSPACE_TOP, action, button, card,
+        catalog_ghost_icon, catalog_icon, dot, icon, inline, input, label, paragraph, space,
     },
 };
 
@@ -392,14 +391,14 @@ fn controls(s: &State, t: Theme) -> El {
         );
     }
     for (title, glyph, dy) in [
-        ("Scroll up", crate::theme::ICON_UP, -480),
-        ("Scroll down", crate::theme::ICON_DOWN, 480),
+        ("Scroll up", "arrow-up", -480),
+        ("Scroll down", "arrow-down", 480),
     ] {
-        keys = keys.child(
-            ghost_icon(title, title, glyph, t).on_press(move |s: &mut State| {
+        keys = keys.child(catalog_ghost_icon(title, title, glyph, t).on_press(
+            move |s: &mut State| {
                 control(s, "control/scroll", json!({"dx":0,"dy":dy}));
-            }),
-        );
+            },
+        ));
     }
     col()
         .w_full()
@@ -443,6 +442,17 @@ fn controls(s: &State, t: Theme) -> El {
                 ),
         )
         .child(keys)
+}
+
+/// Leave room for the owner-only address, type and keyboard controls at compact sizes.
+fn private_preview_width(frame: &Image, window_height: f32) -> Option<f32> {
+    let (width, height) = frame.pixels().size();
+    if height == 0 || width < height {
+        // Keep tall captures readable in the existing scroll area.
+        return None;
+    }
+    let available_height = (window_height - 286.0).max(160.0);
+    Some(available_height * width as f32 / height as f32)
 }
 
 fn preview(frame: &Image, interactive: bool, t: Theme) -> El {
@@ -571,13 +581,8 @@ fn captures(s: &State, t: Theme) -> El {
                             .truncate_fade(),
                     )
                     .child(
-                        ghost_icon(
-                            "Close capture",
-                            "Close capture",
-                            crate::theme::ICON_CLOSE,
-                            t,
-                        )
-                        .on_press(refresh),
+                        catalog_ghost_icon("Close capture", "Close capture", "x", t)
+                            .on_press(refresh),
                     ),
             );
             if let Some(frame) = &s.computer.frame {
@@ -595,7 +600,7 @@ fn captures(s: &State, t: Theme) -> El {
                     .gap(8.0)
                     .py(6.0)
                     .disabled(s.computer.posting)
-                    .child(icon(ICON_IMAGE, t.secondary))
+                    .child(catalog_icon("image", t.icon.md, t.secondary))
                     .child(
                         label(title, LABEL, t.ink)
                             .min_w(0.0)
@@ -734,10 +739,10 @@ pub fn chat_preview(s: &State, t: Theme) -> Option<El> {
                         .truncate_fade(),
                 )
                 .child(
-                    ghost_icon(
+                    crate::theme::catalog_ghost_icon(
                         "open-inline-browser",
                         "Open browser capture",
-                        crate::theme::ICON_OPEN,
+                        "maximize-2",
                         t,
                     )
                     .on_press(move |s: &mut State| {
@@ -811,9 +816,14 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(
-                    ghost_icon("browser-back", "Back to chat", ICON_BACK, t)
-                        .press_on_return()
-                        .on_press(|s: &mut State| s.navigate(Page::Chat)),
+                    crate::theme::catalog_ghost_icon(
+                        "browser-back",
+                        "Back to chat",
+                        "chevron-left",
+                        t,
+                    )
+                    .press_on_return()
+                    .on_press(|s: &mut State| s.navigate(Page::Chat)),
                 )
                 .child(reveal_without_exit(
                     label("Browser", TITLE, t.ink).key("browser-title"),
@@ -821,9 +831,15 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
                 ))
                 .child(space())
                 .child(
-                    ghost_icon("refresh-browser", "Refresh browser", ICON_REFRESH, t)
-                        .disabled(flow.posting)
-                        .on_press(refresh),
+                    crate::theme::catalog_ghost_icon(
+                        "refresh-browser",
+                        "Refresh browser",
+                        "refresh-cw",
+                        t,
+                    )
+                    .press_on_return()
+                    .disabled(flow.posting)
+                    .on_press(refresh),
                 ),
         );
     for item in &s.snapshot.pending_setup {
@@ -950,7 +966,20 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
         if flow.archived.is_some() {
             panel = panel.child(inline("Return to preview", t).on_press(refresh));
         } else if let Some(frame) = &flow.frame {
-            panel = panel.child(preview(frame, private && !flow.loading, t));
+            let image = preview(frame, private && !flow.loading, t);
+            panel = panel.child(
+                if private && let Some(max_width) = private_preview_width(frame, cx.window_size().1)
+                {
+                    // Only constrain width: Rune derives the height from the image aspect ratio.
+                    // Do not letterbox or crop; click coordinates are normalized to this rect.
+                    row()
+                        .w_full()
+                        .justify_center()
+                        .child(image.max_w(max_width))
+                } else {
+                    image
+                },
+            );
             if private {
                 panel = panel.child(controls(s, t));
             }
@@ -993,7 +1022,7 @@ pub fn view(s: &State, t: Theme, cx: &mut Cx<State>) -> El {
             row()
                 .items_center()
                 .gap(8.0)
-                .child(icon(ICON_LOCK, t.secondary))
+                .child(catalog_icon("lock", t.icon.md, t.secondary))
                 .child(paragraph(message, t.secondary).min_w(0.0).shrink()),
         );
         if doc["enabled"] == false {
@@ -1221,6 +1250,41 @@ mod tests {
             }
             let hidden = if private { "Take over" } else { "Resume" };
             assert!(rt.find(hidden).is_none());
+        }
+    }
+
+    #[test]
+    fn landscape_takeover_keeps_keyboard_controls_reachable_without_distorting_click_target() {
+        for size in [(720.0, 510.0), (1120.0, 780.0)] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    preview_user_takeover(&mut s);
+                    s
+                })
+                .headless_runtime(size, rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            let ([_, _, w, h], _) = rt.presented("browser-preview").unwrap();
+            let (image_w, image_h) = rt.state.computer.frame.as_ref().unwrap().pixels().size();
+            assert!((w / h - image_w as f32 / image_h as f32).abs() < 0.02);
+            for key in [
+                URL,
+                TEXT,
+                "Tab",
+                "Enter",
+                "Escape",
+                "Backspace",
+                "Go",
+                "Type",
+            ] {
+                let ([x, y, width, height], _) = rt.presented(key).expect(key);
+                assert!(y >= 0.0 && y + height <= size.1, "{key} is clipped");
+                assert!(
+                    x >= 0.0 && x + width <= size.0,
+                    "{key} is outside the window"
+                );
+            }
         }
     }
 

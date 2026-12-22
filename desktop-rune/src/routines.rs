@@ -7,8 +7,8 @@ use crate::{
     review_motion,
     state::{State, items, string},
     theme::{
-        BODY, ICON_BACK, ICON_PLUS, LABEL, META, Theme, WORKSPACE_TOP, action, button, card,
-        ghost_icon, icon, inline, input, label, paragraph, space, toggle,
+        BODY, LABEL, META, Theme, WORKSPACE_TOP, action, button, card, catalog_ghost_icon,
+        catalog_icon, inline, input, label, paragraph, space, toggle,
     },
 };
 
@@ -24,6 +24,7 @@ const FIELDS: [&str; 8] = [
 ];
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const ADVANCED: &str = "routine-advanced";
+const ROUTINE_COLUMN_WIDTH: f32 = 488.0;
 
 pub fn start_form(s: &mut State) {
     s.form_open = true;
@@ -65,6 +66,7 @@ fn choices(s: &State, key: &'static str, options: &[&'static str], t: Theme) -> 
             let active = s.field(key) == option;
             action(option, t)
                 .role("radio")
+                .press_on_return()
                 .checked(active)
                 .a11y_selected(active)
                 .px(11.0)
@@ -209,16 +211,11 @@ fn heading(routine: &Value, detail: bool, t: Theme) -> El {
 fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
     let key = id.to_owned();
     let control = if review {
-        action("Review", t)
+        action(title, t)
             .label(format!("Review {title}"))
             .help("Review run")
-            .h(28.0)
-            .px(8.0)
-            .child(label("Review", LABEL, t.ink))
     } else {
-        action(title, t)
-            .key("details")
-            .label(format!("View {title}"))
+        action(title, t).label(format!("View {title}"))
     };
     control
         .key(format!("routine-open-{id}"))
@@ -232,9 +229,6 @@ fn show_detail(id: &str, title: &str, review: bool, t: Theme) -> El {
 fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
     let id = string(routine, "routine_id");
     let title = string(routine, "title");
-    if needs_review(routine) {
-        return show_detail(id, title, true, t);
-    }
     let running = routine["active_occurrence"].is_object();
     let paused = routine["status"] == "paused";
     let control = if running {
@@ -251,9 +245,12 @@ fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
         "pause"
     };
     let path = format!("routines/{id}/{endpoint}");
-    let control = control.disabled(s.busy).on_press(move |s: &mut State| {
-        s.mutate(Method::POST, &path, None, Some("routines"), |_, _, _| {});
-    });
+    let control = control
+        .press_on_return()
+        .disabled(s.busy)
+        .on_press(move |s: &mut State| {
+            s.mutate(Method::POST, &path, None, Some("routines"), |_, _, _| {});
+        });
     if running {
         return control;
     }
@@ -262,12 +259,13 @@ fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
     row().gap(8.0).items_center().child(control).child(
         action("Run now", t)
             .help("Run now")
+            .press_on_return()
             .size(28.0, 28.0)
             .center()
             .fill(t.card)
             .border(1.0, t.strong_rule)
             .radius(8.0)
-            .child(icon("M6 4l9 6-9 6z", t.primary).size(14.0, 14.0))
+            .child(catalog_icon("play", 14.0, t.primary))
             .label(format!("Run {title} now"))
             .disabled(s.busy)
             .on_press(move |s: &mut State| {
@@ -290,6 +288,10 @@ fn schedule_controls(s: &State, routine: &Value, t: Theme) -> El {
     )
 }
 
+fn scroll_column(body: El) -> El {
+    crate::scroll(crate::theme::workspace_frame().items_center().child(body))
+}
+
 pub fn view(s: &State, t: Theme) -> El {
     let doc = s.doc("routines");
     let records = items(&doc["routines"]);
@@ -302,14 +304,14 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let mut body = col()
         .w_full()
-        .max_w(720.0)
+        .max_w(ROUTINE_COLUMN_WIDTH)
         .pt(WORKSPACE_TOP)
         .pb(16.0)
         .gap(8.0);
     if s.form_open {
-        return crate::scroll_workspace(review_motion::reveal_without_exit(
+        return scroll_column(review_motion::reveal_without_exit(
             body.key("routines-create")
-                .child(label("New routine", crate::theme::HERO, t.ink).key("routine-form-heading"))
+                .child(label("New routine", crate::theme::TITLE, t.ink).key("routine-form-heading"))
                 .child(form(s, t).key("routine-form"))
                 .on_key_preview(|s: &mut State, event, tx| {
                     if event.key != Key::Escape || s.busy {
@@ -323,57 +325,30 @@ pub fn view(s: &State, t: Theme) -> El {
     }
     let empty = records.is_empty() && !doc.is_null();
     let create = |s: &mut State, tx: &mut Tx| {
+        if s.busy {
+            return;
+        }
         start_form(s);
         tx.focus(FIELDS[0], true);
         tx.animated();
     };
-    let mut index_heading = row()
+    let index_heading = row()
         .key("routine-index-heading")
         .w_full()
+        .gap(8.0)
         .items_center()
-        .child(label("Routines", crate::theme::HERO, t.ink));
-    if !empty {
-        index_heading = index_heading.child(space()).child(
-            action("New routine", t)
-                .help("New routine")
+        .child(label("Routines", crate::theme::TITLE, t.ink))
+        .child(
+            catalog_ghost_icon("New routine", "New routine", "plus", t)
                 .press_on_return()
-                .size(28.0, 28.0)
-                .radius(8.0)
-                .center()
-                .fill(t.primary)
-                .hover_fill(t.primary.alpha(0.85))
-                .child(icon(ICON_PLUS, t.on_primary))
                 .disabled(s.busy)
                 .on_press(create),
         );
-    }
     body = body.child(index_heading);
     if empty {
-        body = body.child(
-            col()
-                .key("routines-empty")
-                .w_full()
-                .max_w(340.0)
-                .items_start()
-                .gap(12.0)
-                .pt(4.0)
-                .child(
-                    label(
-                        "Schedule something you do regularly, like a morning inbox recap.",
-                        BODY,
-                        t.secondary,
-                    )
-                    .wrap(),
-                )
-                .child(
-                    button("New routine", t, true)
-                        .press_on_return()
-                        .disabled(s.busy)
-                        .on_press(create),
-                ),
-        );
+        body = body.child(label("No routines yet.", BODY, t.secondary).key("routines-empty"));
     } else if records.is_empty() {
-        body = body.child(
+        let mut status = row().w_full().items_center().gap(8.0).child(
             label(
                 if s.error.is_some() {
                     "Routines unavailable."
@@ -386,44 +361,52 @@ pub fn view(s: &State, t: Theme) -> El {
             .key("routines-empty"),
         );
         if s.error.is_some() {
-            body = body.child(
-                ghost_icon(
-                    "Retry",
-                    "Retry loading routines",
-                    crate::theme::ICON_REFRESH,
-                    t,
-                )
-                .on_press(|s: &mut State| {
-                    s.error = None;
-                    s.load("routines");
-                }),
+            status = status.child(
+                catalog_ghost_icon("Retry", "Retry loading routines", "rotate-ccw", t)
+                    .press_on_return()
+                    .on_press(|s: &mut State| {
+                        s.error = None;
+                        s.load("routines");
+                    }),
             );
         }
+        body = body.child(status.key("routines-load-state"));
     }
     body = body.child(col().key("routine-index-list").w_full().gap(4.0).children(
         records.iter().map(|routine| {
             let id = string(routine, "routine_id");
             let title = string(routine, "title");
-            let info = if needs_review(routine) {
-                heading(routine, false, t)
-            } else {
-                show_detail(id, title, false, t)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(heading(routine, false, t))
-            };
-            row()
+            let review = needs_review(routine);
+            let mut info = show_detail(id, title, review, t)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(heading(routine, false, t));
+            let mut item = row()
                 .w_full()
                 .key(id)
                 .py(4.0)
                 .min_h(32.0)
                 .gap(8.0)
-                .items_center()
-                .child(info)
-                .child(schedule_controls(s, routine, t).shrink_by(0.0))
+                .items_center();
+            if review {
+                info = info.gap(8.0).child(
+                    row()
+                        .size(28.0, 28.0)
+                        .shrink_by(0.0)
+                        .center()
+                        .a11y_hidden()
+                        .child(catalog_icon("chevron-right", t.icon.md, t.secondary)),
+                );
+                item = item.child(info);
+            } else {
+                item = item
+                    .child(info)
+                    .child(schedule_controls(s, routine, t).shrink_by(0.0));
+            }
+            item
         }),
     ));
-    crate::scroll_workspace(review_motion::reveal_without_exit(
+    scroll_column(review_motion::reveal_without_exit(
         body.key("routines-index"),
         t,
     ))
@@ -444,7 +427,7 @@ fn back_interactively(s: &mut State, tx: &mut Tx) {
 fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     let mut body = col()
         .w_full()
-        .max_w(720.0)
+        .max_w(ROUTINE_COLUMN_WIDTH)
         .pt(WORKSPACE_TOP)
         .pb(16.0)
         .gap(8.0)
@@ -455,12 +438,13 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
             back_interactively(s, tx);
             true
         });
-    let back_button = ghost_icon("routine-back", "Back to routines", ICON_BACK, t)
+    let back_button = catalog_ghost_icon("routine-back", "Back to routines", "chevron-left", t)
+        .press_on_return()
         .size(28.0, 28.0)
         .on_press(back_interactively);
     let Some(routine) = routine else {
         body = body.child(back_button);
-        return crate::scroll_workspace(review_motion::reveal_without_exit(
+        return scroll_column(review_motion::reveal_without_exit(
             body.key("routines-detail").child(label(
                 if s.doc("routines").is_null() && s.error.is_none() {
                     "Loading routine…"
@@ -515,7 +499,7 @@ fn detail(s: &State, routine: Option<&Value>, t: Theme) -> El {
     } else if !review {
         body = body.child(label("No runs yet.", BODY, t.secondary));
     }
-    crate::scroll_workspace(review_motion::reveal_without_exit(
+    scroll_column(review_motion::reveal_without_exit(
         body.key("routines-detail"),
         t,
     ))
@@ -623,11 +607,13 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
         header = header.child(label(date, META, t.secondary));
     }
     panel = panel.child(header);
-    for field in ["error", "quiet_note"] {
-        let message = string(run, field);
-        if !message.is_empty() {
-            panel = panel.child(paragraph(message, t.secondary).wrap_anywhere());
-        }
+    let error = string(run, "error").trim();
+    let note = string(run, "quiet_note").trim();
+    if !error.is_empty() {
+        panel = panel.child(paragraph(error, t.secondary).wrap_anywhere());
+    }
+    if !note.is_empty() && note != error {
+        panel = panel.child(paragraph(note, t.secondary).wrap_anywhere());
     }
     if run["execution_status"] == "needs_review" {
         let mut tools: Vec<_> = items(&run["uncertain_tools"])
@@ -683,13 +669,6 @@ fn run_card(s: &State, routine_id: &str, run: &Value, t: Theme) -> El {
             )
             .key("View report")
             .expanded(selected)
-            .child(
-                icon(crate::theme::CHEVRON, t.secondary).rotate(if selected {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                }),
-            )
             .disabled(s.busy)
             .on_press(move |s: &mut State| {
                 if selected {
@@ -816,26 +795,29 @@ fn form(s: &State, t: Theme) -> El {
                     .child(choices(s, FIELDS[7], &DAYS, t)),
             );
         }
+        let mut time_row = row()
+            .key("time-row")
+            .items_center()
+            .w_full()
+            .gap(6.0)
+            .child(label("Time", LABEL, t.ink).key("time-label"))
+            .child(space().key("time-spacer"));
+        if !advanced {
+            time_row = time_row.child(
+                label(s.field(FIELDS[3]), META, t.secondary)
+                    .key("time-zone-summary")
+                    .min_w(0.0)
+                    .truncate_fade(),
+            );
+        }
         options = options.child(
-            row()
-                .key("time-row")
-                .items_center()
-                .w_full()
-                .gap(6.0)
-                .child(label("Time", LABEL, t.ink))
-                .child(space())
-                .child(
-                    label(s.field(FIELDS[3]), META, t.secondary)
-                        .min_w(0.0)
-                        .truncate_fade(),
-                )
-                .child(
-                    input(s, FIELDS[6], "HH:MM", t)
-                        .label("Time")
-                        .max_len(5)
-                        .w(82.0)
-                        .single_line(),
-                ),
+            time_row.child(
+                input(s, FIELDS[6], "HH:MM", t)
+                    .label("Time")
+                    .max_len(5)
+                    .w(82.0)
+                    .single_line(),
+            ),
         );
         if cron.is_none() {
             options = options
@@ -843,44 +825,52 @@ fn form(s: &State, t: Theme) -> El {
         }
     }
     options = options.child(
-        inline("Advanced", t)
-            .key(ADVANCED)
-            .expanded(advanced)
-            .child(
-                icon(crate::theme::CHEVRON, t.secondary).rotate(if advanced {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                }),
+        catalog_ghost_icon(
+            ADVANCED,
+            if advanced {
+                "Hide advanced settings"
+            } else {
+                "Advanced settings"
+            },
+            "sliders-horizontal",
+            t,
+        )
+        .expanded(advanced)
+        .fill(if advanced {
+            t.hover
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .press_on_return()
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            crate::actions::dispatch(
+                s,
+                tx,
+                crate::actions::ComponentAction::ToggleFlag {
+                    key: ADVANCED.into(),
+                },
             )
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                crate::actions::dispatch(
-                    s,
-                    tx,
-                    crate::actions::ComponentAction::ToggleFlag {
-                        key: ADVANCED.into(),
-                    },
-                )
-            }),
+        }),
     );
     if advanced {
-        options = options.child(
+        options = options.child(review_motion::reveal_without_exit(
             row()
                 .key("advanced-fields")
                 .w_full()
                 .gap(8.0)
                 .child(field_row(FIELDS[3], "Time zone", "UTC"))
                 .child(field_row(FIELDS[4], "Skill", "research")),
-        );
+            t,
+        ));
     }
-    card(t).padding(10.0).gap(8.0)
+    col().w_full().gap(12.0)
         .child(field_row(FIELDS[0],"Name","Weekly research brief"))
         .child(col().gap(6.0).child(label("Instructions",LABEL,t.ink))
-            .child(input(s,FIELDS[1],"What should Bud do?",t).w_full().min_h(68.0)))
+            .child(input(s,FIELDS[1],"What should Bud do?",t).label("Instructions").w_full().min_h(68.0)))
         .child(options)
         .child(row().w_full().justify_end().items_center().gap(8.0)
-            .child(inline("Cancel",t).disabled(s.busy).on_press(cancel_form))
-            .child(button("Create",t,enabled).opacity(if enabled{1.0}else{0.42}).key("Create routine").label("Create routine").disabled(!enabled)
+            .child(catalog_ghost_icon("Cancel", "Cancel new routine", "x", t).press_on_return().disabled(s.busy).on_press(cancel_form))
+            .child(button("Create",t,enabled).opacity(if enabled{1.0}else{0.42}).key("Create routine").label("Create routine").press_on_return().disabled(!enabled)
                 .on_press(|s:&mut State|{
                     let Some(cron)=schedule(s) else{return;};
                     let body=json!({"feed_id":s.primary_session,"title":s.field(FIELDS[0]),"prompt":s.field(FIELDS[1]),
@@ -933,6 +923,37 @@ pub fn preview(s: &mut State) {
 }
 
 #[test]
+fn unloaded_routines_retry_sits_next_to_status_and_supports_keyboard() {
+    for (width, height) in [(720.0, 510.0), (1120.0, 780.0)] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s.docs.remove("routines");
+                s.error = Some("Connection interrupted".into());
+                s
+            })
+            .headless_runtime((width, height), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let ([x, y, w, h], _) = rt.presented("routines-empty").unwrap();
+        let ([rx, ry, rw, rh], _) = rt.presented("Retry").unwrap();
+        assert!(rx >= x + w && rx + rw <= width);
+        assert!((y + h / 2.0 - ry - rh / 2.0).abs() < 1.0);
+        rt.update(|_, tx| tx.focus("Retry", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.error.is_none());
+        assert!(rt.find("Retry").is_none());
+        assert!(rt.find("routines-empty").is_some());
+    }
+}
+
+#[test]
 fn repeat_controls_preserve_custom_input() {
     let mut s = State::default();
     preview(&mut s);
@@ -945,8 +966,15 @@ fn repeat_controls_preserve_custom_input() {
     assert!(rt.find("routine-cron").is_none());
     rt.click("Daily");
     assert_eq!(schedule(&rt.state).as_deref(), Some("0 9 * * *"));
-    rt.click("Weekly");
-    rt.click("Fri");
+    for key in ["Weekly", "Fri"] {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.05);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.05);
+    }
     assert_eq!(schedule(&rt.state).as_deref(), Some("0 9 * * 5"));
     rt.click("Custom");
     rt.click("routine-cron");
@@ -966,6 +994,44 @@ fn repeat_controls_preserve_custom_input() {
     rt.frame(0.2);
     rt.click("Cancel");
     assert!(rt.find("New routine").is_some());
+}
+#[test]
+fn routine_sections_share_a_bounded_column_and_keyboard_back() {
+    for w in [720.0, 1120.0] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview(&mut s);
+                s
+            })
+            .headless_runtime((w, 510.0), rune::Env::default());
+        rt.frame(0.);
+        let workspace = rt.presented("workspace").unwrap().0;
+        let check_center = |rect: [f32; 4]| {
+            assert!((rect[2] - ROUTINE_COLUMN_WIDTH).abs() < 0.5);
+            assert!(
+                (rect[0] + rect[2] / 2.0 - (workspace[0] + workspace[2] / 2.0)).abs() < 1.0,
+                "routine column {rect:?} should center in workspace {workspace:?}"
+            );
+        };
+        check_center(rt.presented("routine-index-list").unwrap().0);
+        rt.click("routine-open-daily");
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.presented_focus_key(), Some("routine-back"));
+        check_center(rt.presented("routines-detail").unwrap().0);
+        rt.key(rune::KeyEvent {
+            key: Key::Enter,
+            mods: Default::default(),
+        });
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("routine-index-list").is_some());
+        rt.click("New routine");
+        rt.settle_all();
+        rt.frame(0.);
+        check_center(rt.presented("routines-create").unwrap().0);
+    }
 }
 #[test]
 fn long_pending_title_keeps_its_keyboard_review_control_inside_the_compact_window() {

@@ -108,3 +108,11 @@ ffmpeg -f rawvideo -pixel_format rgba -video_size 960x600 -framerate 24 \
   -i /tmp/bud-icons-demo/frames.rgba -c:v libx264 -pix_fmt yuv420p \
   -movflags +faststart /tmp/bud-icons-demo.mp4
 ```
+
+## First-run motion check
+
+Run `cargo run --locked -- --demo-setup-motion /tmp/bud-setup-demo` to capture the
+native setup flow using local sign-in states. It does not open a browser or use a
+real key. Encode its 840 × 540 RGBA frames at 24 frames per second. Setup shares
+Bud’s light and dark workspace palette and skips the animated transitions when
+Reduce Motion is on.

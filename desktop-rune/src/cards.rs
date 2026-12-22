@@ -11,9 +11,8 @@ use crate::{
     questions,
     state::{Activity, Page, State, items, string},
     theme::{
-        CARD_HEAD, CHEVRON, EMAIL_BODY, ICON_CHECK_CIRCLE, ICON_CLOCK, ICON_CLOSE, ICON_COMMENT,
-        ICON_MAIL, LABEL, META, ROW_TITLE, Theme, action, button, card, ghost_icon, hairline, icon,
-        input, label, paragraph, space, toggle,
+        CARD_HEAD, EMAIL_BODY, LABEL, META, ROW_TITLE, Theme, action, button, card,
+        catalog_ghost_icon, catalog_icon, hairline, input, label, paragraph, space, toggle,
     },
 };
 
@@ -246,11 +245,10 @@ pub fn activity(s: &State, calls: &[Activity], t: Theme) -> Option<El> {
         .px(4.0)
         .gap(6.0)
         .expanded(open)
-        .child(icon(ICON_CHECK_CIRCLE, t.good).size(t.icon.sm, t.icon.sm))
+        .child(catalog_icon("circle-check", t.icon.sm, t.good))
         .child(label(title, META, t.secondary).min_w(0.0).truncate_fade())
         .child(
-            icon(CHEVRON, t.secondary)
-                .size(11.0, 11.0)
+            catalog_icon("chevron-down", 11.0, t.secondary)
                 .rotate(if open { std::f32::consts::PI } else { 0.0 })
                 .rotate_motion(motion::SNAPPY),
         )
@@ -297,16 +295,16 @@ fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El
     let open = s.flags.contains(&flag);
     let has_details = excerpt.is_some() || path.is_some() || url.is_some();
     let (glyph, tone) = match kind {
-        "email" => (ICON_MAIL, t.rose),
-        "calendar" => (crate::theme::ICON_CALENDAR, t.good),
-        _ => (crate::theme::ICON_FILE, t.warn),
+        "email" => ("mail", t.rose),
+        "calendar" => ("calendar", t.good),
+        _ => ("file-text", t.warn),
     };
     let line = || {
         row()
             .items_center()
             .gap(5.0)
             .min_w(0.0)
-            .child(icon(glyph, tone).size(14.0, 14.0))
+            .child(catalog_icon(glyph, 14.0, tone))
             .child(
                 label(&title, META, t.ink)
                     .min_w(0.0)
@@ -323,7 +321,15 @@ fn evidence_row(s: &State, t: Theme, seq: u64, i: usize, source: Evidence) -> El
             .gap(4.0)
             .fill(t.well)
             .child(line())
-            .child(icon(CHEVRON, t.secondary).size(10.0, 10.0))
+            .child(catalog_icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                10.0,
+                t.secondary,
+            ))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
             })
@@ -500,21 +506,19 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
             .gap(6.0)
             .items_center()
             .expanded(open)
-            .child(
-                icon(
-                    match tool {
-                        mail if is_mail(mail) => ICON_MAIL,
-                        "create_event"
-                        | "move_event"
-                        | "delete_event"
-                        | "GOOGLECALENDAR_CREATE_EVENT" => crate::theme::ICON_CALENDAR,
-                        "workspace_create" | "workspace_update" => crate::theme::ICON_FILE,
-                        _ => ICON_CLOCK,
-                    },
-                    t.secondary,
-                )
-                .size(14.0, 14.0),
-            )
+            .child(catalog_icon(
+                match tool {
+                    mail if is_mail(mail) => "mail",
+                    "create_event"
+                    | "move_event"
+                    | "delete_event"
+                    | "GOOGLECALENDAR_CREATE_EVENT" => "calendar",
+                    "workspace_create" | "workspace_update" => "file-text",
+                    _ => "clock-3",
+                },
+                14.0,
+                t.secondary,
+            ))
             .child(
                 label(title, LABEL, t.ink)
                     .grow(1.0)
@@ -529,7 +533,15 @@ pub fn review_queue(s: &State, approvals: &[&Value], t: Theme) -> El {
             } else {
                 rune::el()
             })
-            .child(icon(CHEVRON, t.secondary).size(11.0, 11.0))
+            .child(catalog_icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                11.0,
+                t.secondary,
+            ))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() })
             });
@@ -875,6 +887,157 @@ pub(crate) fn can_approve(s: &State, item: &Value) -> bool {
     true
 }
 
+// Only fields that actually belong to the approved mail call may be edited.
+fn editable_mail_arg<'a>(item: &'a Value, field: &str) -> Option<&'a str> {
+    let tool = string(item, "tool");
+    if !is_mail(tool)
+        || item["args"]
+            .get("is_html")
+            .is_some_and(|v| !v.is_null() && v != false)
+    {
+        return None;
+    }
+    if matches!(tool, "draft_reply" | "GMAIL_REPLY_TO_THREAD") && field != "body" {
+        return None;
+    }
+    let aliases: &[&'static str] = match field {
+        "to" => &[
+            "to",
+            "recipient",
+            "recipient_email",
+            "recipient_email_address",
+        ],
+        "subject" => &["subject"],
+        "body" => &["body", "content", "reply"],
+        _ => return None,
+    };
+    let mut present = aliases
+        .iter()
+        .copied()
+        .filter(|key| item["args"].get(*key).is_some());
+    let key = present.next()?;
+    if present.next().is_some() {
+        return None;
+    }
+    let value = &item["args"][key];
+    if value.is_string()
+        || (field == "to"
+            && value
+                .as_array()
+                .is_some_and(|xs| !xs.is_empty() && xs.iter().all(Value::is_string)))
+    {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+/// The API receives only changed user-authored fields and the exact original
+/// argument object. The server validates the schema and persists the override.
+fn mail_edit(s: &State, item: &Value) -> Option<Value> {
+    let id = string(item, "approval_id");
+    let (to, subject, body, _, _) = email_origin(item);
+    let mut edit = serde_json::Map::new();
+    for (field, original) in [("to", to), ("subject", subject), ("body", body)] {
+        let Some(value) = s
+            .fields
+            .get(&format!("draft-{id}-{field}"))
+            .map(|v| v.text.as_str())
+        else {
+            continue;
+        };
+        if value == original {
+            continue;
+        }
+        let key = editable_mail_arg(item, field)?;
+        if value.contains('\0') || (field != "body" && value.contains(['\r', '\n'])) {
+            return None;
+        }
+        if field == "body" && value.trim().is_empty() {
+            return None;
+        }
+        if field == "to" {
+            let mut distinct = std::collections::HashSet::new();
+            let addresses: Vec<_> = value.split(',').map(str::trim).collect();
+            if item["args"][key].is_string() && addresses.len() != 1 {
+                return None;
+            }
+            if addresses.is_empty()
+                || !addresses.iter().all(|address| {
+                    address.split_once('@').is_some_and(|(local, domain)| {
+                        !local.is_empty() && domain.contains('.') && !domain.contains('@')
+                    }) && !address.chars().any(char::is_whitespace)
+                        && !address.contains(['<', '>'])
+                        && distinct.insert(address.to_ascii_lowercase())
+                })
+            {
+                return None;
+            }
+        }
+        edit.insert(field.into(), Value::String(value.to_owned()));
+    }
+    if edit.is_empty() {
+        return None;
+    }
+    edit.insert("original_args".into(), item["args"].clone());
+    Some(Value::Object(edit))
+}
+
+fn effective_mail(item: &Value, edit: &Value) -> Option<Value> {
+    let mut effective = item.clone();
+    for field in ["to", "subject", "body"] {
+        if let Some(value) = edit[field].as_str() {
+            let key = editable_mail_arg(item, field)?;
+            effective["args"][key] = if field == "to" && item["args"][key].is_array() {
+                serde_json::json!(value.split(',').map(str::trim).collect::<Vec<_>>())
+            } else {
+                serde_json::json!(if field == "to" { value.trim() } else { value })
+            };
+        }
+    }
+    Some(effective)
+}
+
+pub(crate) fn can_approve_with_edit(s: &State, item: &Value, edit: Option<&Value>) -> bool {
+    let Some(edit) = edit else {
+        return can_approve(s, item);
+    };
+    let id = string(item, "approval_id");
+    !s.busy
+        && s.approval_in_flight.is_none()
+        && s.snapshot.pending_approvals.contains(item)
+        && reviewable(item)
+        && s.field(&format!("revise-{id}")).is_empty()
+        && mail_edit(s, item).as_ref() == Some(edit)
+        && effective_mail(item, edit).is_some_and(|effective| reviewable(&effective))
+}
+
+fn approve_with_edit(
+    s: &mut State,
+    tx: &mut Tx,
+    session: &str,
+    item: &Value,
+    remember: bool,
+    edit: Option<&Value>,
+) {
+    if let Some(edit) = edit {
+        if s.session != session || remember || !can_approve_with_edit(s, item, Some(edit)) {
+            return;
+        }
+        dispatch(
+            s,
+            tx,
+            ComponentAction::ApproveEditedMail {
+                session: session.to_owned(),
+                approval_id: string(item, "approval_id").to_owned(),
+                edit: edit.clone(),
+            },
+        );
+    } else {
+        approve_reviewed(s, tx, session, item, remember);
+    }
+}
+
 pub(crate) fn approve_reviewed(
     s: &mut State,
     tx: &mut Tx,
@@ -1010,6 +1173,7 @@ fn inline_draft_field(
         .caret(t.ink, t.accent.alpha(0.24))
         .focus_ring(1.0, 0.0, t.accent)
         .on_edit(move |st: &mut State| {
+            crate::motion_hold::disarm(st);
             st.fields
                 .entry(key.clone())
                 .or_insert_with(|| TextEdit::new(&seed))
@@ -1035,15 +1199,19 @@ pub fn previous_draft(s: &State, item: &Value, t: Theme) -> El {
             .expanded(open)
             .fill(t.fill.alpha(0.85))
             .hover_fill(t.fill)
-            .child(icon(ICON_MAIL, t.rose))
+            .child(catalog_icon("mail", t.icon.md, t.rose))
             .child(label("Earlier draft", LABEL, t.ink))
             .child(label("·", META, t.secondary))
             .child(label(subject, META, t.secondary).min_w(0.0).truncate_fade())
-            .child(icon(CHEVRON, t.secondary).rotate(if open {
-                0.0
-            } else {
-                -std::f32::consts::FRAC_PI_2
-            }))
+            .child(catalog_icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                t.icon.md,
+                t.secondary,
+            ))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: key.clone() })
             }),
@@ -1080,15 +1248,22 @@ fn directly_approve(
     title: &str,
     send_icon: bool,
     remember: bool,
+    edit: Option<Value>,
     t: Theme,
 ) -> El {
     let session = s.session.clone();
     let item = item.clone();
-    let enabled = can_approve(s, &item);
+    let enabled = can_approve_with_edit(s, &item, edit.as_ref());
     // Rune binds a pointer release to the original element path. A revision must
     // replace that path, not update the old click handler beneath the pointer.
     let mut revision = DefaultHasher::new();
-    (&session, item.to_string(), remember).hash(&mut revision);
+    (
+        &session,
+        item.to_string(),
+        remember,
+        edit.as_ref().map(Value::to_string),
+    )
+        .hash(&mut revision);
     let control = if send_icon {
         crate::theme::primary_send(key.clone(), title, t, enabled)
     } else {
@@ -1103,7 +1278,7 @@ fn directly_approve(
         .key(format!("{key}-revision-{:x}", revision.finish()))
         .child(control.on_press(move |s: &mut State, tx: &mut Tx| {
             if !tx.key_repeat() {
-                approve_reviewed(s, tx, &session, &item, remember);
+                approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
             }
         }))
 }
@@ -1115,25 +1290,28 @@ fn confirmed_action(
     title: &str,
     hold_title: &str,
     remember: bool,
+    edit: Option<Value>,
     t: Theme,
 ) -> El {
     let session = s.session.clone();
     let item = item.clone();
-    let enabled = can_approve(s, &item);
+    let enabled = can_approve_with_edit(s, &item, edit.as_ref());
     let mut revision = DefaultHasher::new();
-    item.to_string().hash(&mut revision);
+    (item.to_string(), edit.as_ref().map(Value::to_string)).hash(&mut revision);
+    let revision = revision.finish();
     let flag = format!(
-        "confirm:{}:{}:{:x}:{remember}",
+        "confirm:{}:{}:{revision:x}:{remember}",
         s.session,
         string(&item, "approval_id"),
-        revision.finish()
     );
+    let path = format!("{key}-revision-{revision:x}");
     let cancel_key = format!("{key}-cancel");
     if s.flags.contains(&flag) {
         let cancel = flag.clone();
         let finish = flag.clone();
         let confirm = format!("{key}-confirm");
         return row()
+            .key(&path)
             .items_center()
             .gap(4.0)
             .child(
@@ -1143,9 +1321,8 @@ fn confirmed_action(
                     .press_on_return()
                     .disabled(!enabled)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
-                        if !tx.key_repeat() {
-                            s.flags.remove(&finish);
-                            approve_reviewed(s, tx, &session, &item, remember);
+                        if !tx.key_repeat() && s.flags.remove(&finish) {
+                            approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
                         }
                     }),
             )
@@ -1159,35 +1336,41 @@ fn confirmed_action(
     let arm = flag.clone();
     let arm_with_key = flag.clone();
     let cancel_with_key = cancel_key.clone();
-    let guard = crate::motion_hold::Guard::new(s, &key, &flag, &item);
-    crate::motion_hold::control(s, t, title, hold_title, &guard)
-        .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
-            if crate::motion_hold::complete(s, &guard) {
-                s.flags.remove(&flag);
-                approve_reviewed(s, tx, &session, &item, remember);
-            }
-        })
-        .long_press_delay(crate::motion_hold::DURATION)
-        .on_key(move |s: &mut State, key, tx: &mut Tx| {
-            if key.key == rune::Key::Enter
-                || matches!(&key.key, rune::Key::Text(text) if text == " ")
-            {
-                if !s.busy && enabled && !tx.key_repeat() {
-                    s.approval_hold.clear();
-                    tx.cancel_pointer();
-                    s.flags.insert(arm_with_key.clone());
-                    tx.focus(&cancel_with_key, true);
+    let guard = crate::motion_hold::Guard::new(s, &key, &flag, &item).with_mail_edit(edit.clone());
+    let keyboard_guard = guard.clone();
+    let click_guard = guard.clone();
+    row().key(path).child(
+        crate::motion_hold::control(s, t, title, hold_title, &guard)
+            .on_long_press(move |s: &mut State, _, tx: &mut Tx| {
+                if crate::motion_hold::complete(s, &guard) {
+                    s.flags.remove(&flag);
+                    approve_with_edit(s, tx, &session, &item, remember, edit.as_ref());
                 }
-                true
-            } else {
-                false
-            }
-        })
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            s.approval_hold.clear();
-            s.flags.insert(arm.clone());
-            tx.focus(&cancel_key, true);
-        })
+            })
+            .long_press_delay(crate::motion_hold::DURATION)
+            .on_key(move |s: &mut State, key, tx: &mut Tx| {
+                if key.key == rune::Key::Enter
+                    || matches!(&key.key, rune::Key::Text(text) if text == " ")
+                {
+                    if keyboard_guard.is_current(s) && !tx.key_repeat() {
+                        crate::motion_hold::disarm(s);
+                        tx.cancel_pointer();
+                        s.flags.insert(arm_with_key.clone());
+                        tx.focus(&cancel_with_key, true);
+                    }
+                    true
+                } else {
+                    false
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if click_guard.is_current(s) && !tx.key_repeat() {
+                    crate::motion_hold::disarm(s);
+                    s.flags.insert(arm.clone());
+                    tx.focus(&cancel_key, true);
+                }
+            }),
+    )
 }
 
 pub fn email_draft(s: &State, item: &Value, t: Theme) -> El {
@@ -1226,14 +1409,18 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         .gap(8.0)
         .child(label("To", META, t.secondary).w(48.0).shrink_by(0.0))
         .child(
-            row().grow(1.0).min_w(0.0).items_center().child(
-                row()
-                    .min_w(0.0)
-                    .px(9.0)
-                    .py(2.0)
-                    .radius(t.radius.pill)
-                    .fill(t.well)
-                    .child(inline_draft_field(
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .px(9.0)
+                .py(2.0)
+                .radius(t.radius.pill)
+                .fill(t.well)
+                .clip_x()
+                .child(
+                    inline_draft_field(
                         s,
                         k_to.clone(),
                         &orig_to,
@@ -1241,29 +1428,63 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         META,
                         t,
                         true,
-                    )),
-            ),
+                    )
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .label("To")
+                    .disabled(s.busy || editable_mail_arg(item, "to").is_none())
+                    .help(cur_to.to_owned()),
+                ),
         );
     let copy_key = format!("copies-{id}");
+    // Long addresses in single-line editors can hide the destination domain.
+    // Show the full, wrapping address in the same disclosure as Cc and Bcc.
+    let long_to = cur_to.chars().count() > 36;
     let show_copies = full_preview(item) || s.flags.contains(&copy_key);
+    let disclosure = if long_to {
+        Some("Recipients")
+    } else {
+        cc_label.as_deref()
+    };
     if !full_preview(item)
-        && let Some(cc) = cc_label
+        && let Some(title) = disclosure
     {
-        to_line = to_line.child(crate::theme::inline(&cc, t).on_press(
-            move |st: &mut State, tx: &mut Tx| {
-                dispatch(
-                    st,
-                    tx,
-                    ComponentAction::ToggleFlag {
-                        key: copy_key.clone(),
-                    },
-                )
-            },
-        ));
+        to_line = to_line.child(
+            crate::theme::inline(title, t)
+                .shrink_by(0.0)
+                .expanded(show_copies)
+                .press_on_return()
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::ToggleFlag {
+                            key: copy_key.clone(),
+                        },
+                    )
+                }),
+        );
     }
 
     let mut recipients = col().w_full().gap(6.0).child(to_line);
     if show_copies {
+        if long_to {
+            recipients = recipients.child(
+                row()
+                    .key(format!("envelope-to-full-{id}"))
+                    .w_full()
+                    .gap(8.0)
+                    .child(label("To", META, t.secondary).w(48.0).shrink_by(0.0))
+                    .child(
+                        label(cur_to, META, t.ink)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .selectable(true),
+                    ),
+            );
+        }
         for (name, key) in [("Cc", "cc"), ("Bcc", "bcc")] {
             let value = addresses(&item["args"][key]);
             if !value.is_empty() {
@@ -1304,7 +1525,12 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                         t,
                         true,
                     )
-                    .grow(1.0),
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .disabled(s.busy || editable_mail_arg(item, "subject").is_none())
+                    .help(cur_sub.to_owned()),
                 ),
         );
 
@@ -1314,22 +1540,40 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
         .py(if home { 6.0 } else { 8.0 })
         .gap(6.0)
         .child(envelope)
-        .child(inline_draft_field(
-            s,
-            k_body.clone(),
-            &orig_body,
-            "Write your message…",
-            if embedded || home {
-                TextStyle::new(14.0, 400.0).lh(18.0)
-            } else {
-                EMAIL_BODY
-            },
-            t,
-            false,
-        ));
+        .child(
+            inline_draft_field(
+                s,
+                k_body.clone(),
+                &orig_body,
+                "Write your message…",
+                if embedded || home {
+                    TextStyle::new(14.0, 400.0).lh(18.0)
+                } else {
+                    EMAIL_BODY
+                },
+                t,
+                false,
+            )
+            .disabled(s.busy || editable_mail_arg(item, "body").is_none()),
+        );
 
-    if !edited {
+    let direct_edit = mail_edit(s, item);
+    if let Some(effective) = direct_edit
+        .as_ref()
+        .and_then(|edit| effective_mail(item, edit))
+    {
+        body_col = review_details(body_col, &effective, t);
+    } else if !edited {
         body_col = review_details(body_col, item, t);
+    } else {
+        body_col = body_col.child(
+            label(
+                "Check the edited address or message before sending.",
+                META,
+                t.warn,
+            )
+            .wrap_anywhere(),
+        );
     }
     if rev_open {
         let rev_txt = s.field(&rev_input_key).to_owned();
@@ -1372,72 +1616,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     let (session_deny, id_deny) = (s.session.clone(), id.to_owned());
     let ro = rev_open_key;
 
-    let footer = if edited {
-        let mut revise_text = format!(
-            "Revise this email and show it for review. Do not send it.\nTo: {cur_to}\nSubject: {cur_sub}\n\n{cur_body}"
-        );
-        let note = s.field(&rev_input_key);
-        if !note.is_empty() {
-            revise_text.push_str(&format!("\n\nNote: {note}"));
-        }
-        let (session_rev, id_rev) = (s.session.clone(), id.to_owned());
-        let (rt, rs, rb) = (k_to, k_sub, k_body);
-        row()
-            .w_full()
-            .pt(2.0)
-            .gap(6.0)
-            .items_center()
-            .child(
-                button("Review edits", t, true)
-                    .key(format!("email-revise-{id}"))
-                    .disabled(s.busy)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::ReviseAction {
-                                session: session_rev.clone(),
-                                approval_id: id_rev.clone(),
-                                text: revise_text.clone(),
-                                clear_keys: vec![],
-                            },
-                        );
-                    }),
-            )
-            .child(
-                ghost_icon(
-                    format!("email-reset-{id}"),
-                    "Reset draft edits",
-                    crate::theme::ICON_UNDO,
-                    t,
-                )
-                .press_on_return()
-                .disabled(s.busy)
-                .on_press(move |st: &mut State, tx: &mut Tx| {
-                    dispatch(
-                        st,
-                        tx,
-                        ComponentAction::ResetDraft {
-                            keys: vec![rt.clone(), rs.clone(), rb.clone()],
-                        },
-                    );
-                }),
-            )
-            .child(
-                ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
-                    .disabled(s.busy)
-                    .on_press(move |st: &mut State, tx: &mut Tx| {
-                        dispatch(
-                            st,
-                            tx,
-                            ComponentAction::DeclineAction {
-                                session: session_deny.clone(),
-                                approval_id: id_deny.clone(),
-                            },
-                        );
-                    }),
-            )
-    } else {
+    let footer = {
         let menu_key = format!("email-options-{id}");
         let expanded = s.flags.contains(&menu_key);
         let chat = s.page == Page::Chat;
@@ -1462,33 +1641,26 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                     "Hold to save"
                 },
                 false,
+                direct_edit.clone(),
                 t,
             )
         } else {
-            directly_approve(s, item, send_key, title, title == "Send email", false, t)
+            directly_approve(
+                s,
+                item,
+                send_key,
+                title,
+                title == "Send email",
+                false,
+                direct_edit,
+                t,
+            )
         };
         let defer_id = id.to_owned();
         let mut controls = row().w_full().flex_wrap().pt(2.0).gap(4.0).items_center();
         if chat {
-            let key = k_body.clone();
-            controls = controls
-                .child(
-                    ghost_icon(
-                        format!("email-edit-{id}"),
-                        "Edit draft",
-                        crate::theme::ICON_EDIT,
-                        t,
-                    )
-                    .press_on_return()
-                    .on_press(move |_: &mut State, tx: &mut Tx| tx.focus(key.clone(), false)),
-                )
-                .child(
-                    ghost_icon(
-                        format!("email-more-{id}"),
-                        "More actions",
-                        crate::theme::ICON_MORE,
-                        t,
-                    )
+            controls = controls.child(
+                catalog_ghost_icon(format!("email-more-{id}"), "More actions", "ellipsis", t)
                     .expanded(expanded)
                     .press_on_return()
                     .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1500,7 +1672,7 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                             },
                         )
                     }),
-                );
+            );
         }
         if !chat || expanded || rev_open {
             let input_key = rev_input_key.clone();
@@ -1508,14 +1680,18 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
                 .key(format!("email-secondary-{id}"))
                 .gap(4.0)
                 .child(
-                    ghost_icon(format!("email-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
-                        move |st: &mut State, tx: &mut Tx| {
-                            toggle_note(st, tx, &ro, &input_key);
-                        },
-                    ),
+                    catalog_ghost_icon(
+                        format!("email-comment-{id}"),
+                        "Comment",
+                        "message-square",
+                        t,
+                    )
+                    .on_press(move |st: &mut State, tx: &mut Tx| {
+                        toggle_note(st, tx, &ro, &input_key);
+                    }),
                 )
                 .child(
-                    ghost_icon(format!("email-deny-{id}"), "Decline", ICON_CLOSE, t)
+                    catalog_ghost_icon(format!("email-deny-{id}"), "Decline", "x", t)
                         .press_on_return()
                         .disabled(s.busy)
                         .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -1532,10 +1708,31 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
             controls = controls
                 .child(crate::review_motion::reveal_without_exit(options, t).shrink_by(0.0));
         }
+        if edited {
+            controls = controls.child(
+                catalog_ghost_icon(
+                    format!("email-reset-{id}"),
+                    "Reset draft edits",
+                    "undo-2",
+                    t,
+                )
+                .press_on_return()
+                .disabled(s.busy)
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    dispatch(
+                        st,
+                        tx,
+                        ComponentAction::ResetDraft {
+                            keys: vec![k_to.clone(), k_sub.clone(), k_body.clone()],
+                        },
+                    );
+                }),
+            );
+        }
         controls
             .child(space())
             .child(
-                ghost_icon(format!("email-defer-{id}"), "Move to Later", ICON_CLOCK, t)
+                catalog_ghost_icon(format!("email-defer-{id}"), "Move to Later", "clock-3", t)
                     .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |s: &mut State, tx: &mut Tx| {
@@ -1563,15 +1760,27 @@ fn email_draft_inner(s: &State, item: &Value, t: Theme, embedded: bool) -> El {
     if embedded {
         header = header.child(space());
     } else {
+        let detail = header_label
+            .strip_prefix("Mail · ")
+            .unwrap_or(&header_label);
         header = header
             .fill(t.tint_header)
-            .child(icon(ICON_MAIL, t.rose))
             .child(
-                label(header_label, LABEL, t.secondary)
+                row()
+                    .size(16.0, 16.0)
+                    .center()
+                    .label("Mail")
+                    .help("Mail")
+                    .child(catalog_icon("mail", t.icon.md, t.rose)),
+            )
+            .child(if header_label == "Mail" {
+                space()
+            } else {
+                label(detail, LABEL, t.secondary)
                     .grow(1.0)
                     .min_w(0.0)
-                    .truncate_fade(),
-            );
+                    .truncate_fade()
+            });
     }
     let messages = items(&item["preview"]["messages"]);
     if !messages.is_empty() {
@@ -1672,8 +1881,9 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(icon(
-                    ICON_CHECK_CIRCLE,
+                .child(catalog_icon(
+                    "lock",
+                    t.icon.md,
                     if require_preview { t.warn } else { t.secondary },
                 ))
                 .child(
@@ -1839,9 +2049,18 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
         || heightened_confirmation(item)
         || (require_preview && !tool.starts_with("workspace_"))
     {
-        confirmed_action(s, item, key, primary_lbl, "Hold to approve", remember, t)
+        confirmed_action(
+            s,
+            item,
+            key,
+            primary_lbl,
+            "Hold to approve",
+            remember,
+            None,
+            t,
+        )
     } else {
-        directly_approve(s, item, key, primary_lbl, false, remember, t)
+        directly_approve(s, item, key, primary_lbl, false, remember, None, t)
     };
     body = body.child(
         row()
@@ -1851,17 +2070,21 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
             .items_center()
             .child(approve)
             .child(
-                ghost_icon(format!("approval-comment-{id}"), "Comment", ICON_COMMENT, t).on_press(
-                    move |st: &mut State, tx: &mut Tx| {
-                        toggle_note(st, tx, &ro, &rev_input_key);
-                    },
-                ),
+                catalog_ghost_icon(
+                    format!("approval-comment-{id}"),
+                    "Comment",
+                    "message-square",
+                    t,
+                )
+                .on_press(move |st: &mut State, tx: &mut Tx| {
+                    toggle_note(st, tx, &ro, &rev_input_key);
+                }),
             )
             .child(
-                ghost_icon(
+                catalog_ghost_icon(
                     format!("approval-snooze-{id}"),
                     "Move to Later",
-                    ICON_CLOCK,
+                    "clock-3",
                     t,
                 )
                 .press_on_return()
@@ -1876,7 +2099,7 @@ fn generic_approval(s: &State, item: &Value, t: Theme) -> El {
                 }),
             )
             .child(
-                ghost_icon(format!("approval-deny-{id}"), "Decline", ICON_CLOSE, t)
+                catalog_ghost_icon(format!("approval-deny-{id}"), "Decline", "x", t)
                     .press_on_return()
                     .disabled(s.busy)
                     .on_press(move |st: &mut State, tx: &mut Tx| {
@@ -1985,6 +2208,14 @@ mod tests {
                 !rt.state.busy,
                 "revised draft did not receive the old click"
             );
+            // Edit the actual pending body without creating a new model prompt.
+            rt.update(|s, _| {
+                s.fields.insert(
+                    "draft-mail-proof-body".into(),
+                    TextEdit::new("Owner's exact final words."),
+                );
+            });
+            rt.frame(0.0);
             if let Some(ref activation) = activation {
                 rt.window_focus(true);
                 rt.update(|_, tx| tx.focus(key, true));
@@ -2040,6 +2271,12 @@ mod tests {
             let payload: Value = serde_json::from_slice(&payload).unwrap();
             assert_eq!(payload["approved"], true);
             assert_eq!(payload["remember"], false);
+            assert_eq!(payload["email_edit"]["body"], "Owner's exact final words.");
+            assert_eq!(
+                payload["email_edit"]["original_args"]["body"],
+                "Revised draft."
+            );
+            assert!(payload["email_edit"].get("to").is_none());
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
@@ -2122,6 +2359,47 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("email-send-mail-proof").is_some());
         assert!(rt.find("email-send-mail-proof-confirm").is_none());
+    }
+
+    #[test]
+    fn high_risk_confirmation_cannot_reappear_after_editing_back_to_original() {
+        let mut s = State::default();
+        crate::home::preview(&mut s);
+        s.page = Page::Chat;
+        s.snapshot.pending_approvals = vec![json!({
+            "approval_id":"mail-proof", "tool":"send_email",
+            "review":{"risk":"high","concern":"exfiltration"},
+            "args":{"to":["example@example.test"],"subject":"Draft","body":"Original draft."}
+        })];
+        let mut rt = crate::app()
+            .init(move || s)
+            .headless_runtime((900., 680.), Env::default());
+        rt.frame(0.0);
+        rt.click("email-send-mail-proof");
+        assert!(rt.find("email-send-mail-proof-confirm").is_some());
+        rt.click("draft-mail-proof-body");
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text("!".into()),
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.find("email-send-mail-proof-confirm").is_none());
+        assert!(
+            !rt.state
+                .flags
+                .iter()
+                .any(|flag| flag.starts_with("confirm:"))
+        );
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Backspace,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.field("draft-mail-proof-body"), "Original draft.");
+        assert!(rt.find("email-send-mail-proof-confirm").is_none());
+        assert!(!rt.state.busy);
+        rt.click("email-send-mail-proof");
+        assert!(rt.find("email-send-mail-proof-confirm").is_some());
     }
 
     #[test]
@@ -2219,14 +2497,14 @@ mod tests {
     }
 
     #[test]
-    fn email_draft_edit_switches_primary_action_and_reset_restores_send() {
+    fn email_draft_edit_preserves_send_and_reset_restores_original() {
         let mut state = State::default();
         crate::home::preview(&mut state);
         state.page = Page::Chat;
         state.snapshot.pending_approvals = vec![json!({
             "approval_id": "mail1",
             "tool": "send_email",
-            "args": {"to":["priya@northwind.com"], "body":"Hi Priya, Friday works."},
+            "args": {"to":["priya@northwind.com"], "subject":"Northwind check-in", "body":"Hi Priya, Friday works."},
             "preview": {
                 "kind": "email",
                 "source": "gmail",
@@ -2240,6 +2518,7 @@ mod tests {
             .headless_runtime((900.0, 680.0), Env::default());
         rt.frame(0.0);
         assert!(rt.find("email-send-mail1").is_some());
+        assert!(rt.find("email-send-plane").is_some());
         let ([_, _, send_width, send_height], _) = rt.presented("email-send-mail1").unwrap();
         assert_eq!(send_width, 44.0, "Send remains an icon target");
         assert_eq!(send_height, 32.0);
@@ -2262,9 +2541,15 @@ mod tests {
             mods: rune::Mods::default(),
         });
         rt.frame(0.0);
-        assert!(rt.find("email-revise-mail1").is_some());
+        assert!(rt.find("email-revise-mail1").is_none());
         assert!(rt.find("email-reset-mail1").is_some());
-        assert!(rt.find("email-send-mail1").is_none());
+        assert!(rt.find("email-send-mail1").is_some());
+        let original = &rt.state.snapshot.pending_approvals[0];
+        let change = mail_edit(&rt.state, original).unwrap();
+        assert_eq!(change["original_args"], original["args"]);
+        assert_eq!(change["subject"], rt.state.field("draft-mail1-subject"));
+        assert!(can_approve_with_edit(&rt.state, original, Some(&change)));
+        assert!(!can_approve(&rt.state, original));
 
         rt.click("email-reset-mail1");
         rt.frame(0.0);
@@ -2350,5 +2635,72 @@ mod tests {
         rt.click("approval-comment-linear1");
         rt.frame(0.0);
         assert!(rt.find("always-allow-linear1").is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn long_address_respects_copy_toggle_and_wide_card_bounds() {
+    for width in [720.0, 839.0, 840.0, 960.0, 1440.0] {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                crate::home::preview_dark(&mut s);
+                crate::ui_audit::apply(&mut s, "worst").unwrap();
+                s
+            })
+            .headless_runtime((width, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        if width < 840.0 {
+            rt.click("queue-approval:email-jordan");
+        }
+        let ([x, _, w, _], _) = rt.presented("draft-email-jordan-to").unwrap();
+        let ([copy_x, _, copy_w, _], _) = rt.presented("Recipients").unwrap();
+        let ([card_x, _, card_w, _], _) = rt.presented("approval-email-jordan").unwrap();
+        assert!(
+            w >= 80.0 && x + w <= copy_x - 3.0,
+            "recipient overlaps copies at {width}pt: addr {x}+{w}, copies {copy_x}+{copy_w}"
+        );
+        assert!(copy_x + copy_w <= card_x + card_w);
+        let address = rt.state.snapshot.pending_approvals[0]["args"]["to"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            rt.accessibility_tree()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("To")
+                    && node.value() == Some(address.as_str()))
+        );
+        rt.update(|_, tx| tx.focus("draft-email-jordan-to", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::End,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        let edit = &rt.state.fields["draft-email-jordan-to"];
+        assert_eq!(
+            edit.text, address,
+            "keyboard navigation must not edit the address"
+        );
+        assert_eq!(
+            edit.focus,
+            address.len(),
+            "keyboard reaches the full domain"
+        );
+        rt.update(|_, tx| tx.focus("Recipients", true));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: Default::default(),
+        });
+        rt.frame(0.0);
+        assert!(rt.state.flags.contains("copies-email-jordan"));
+        assert!(rt.find("envelope-to-full-email-jordan").is_some());
+        assert!(rt.find("email-send-email-jordan").is_some());
+        assert!(rt.state.error.is_none() && !rt.state.sending);
     }
 }

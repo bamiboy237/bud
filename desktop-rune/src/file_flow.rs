@@ -6,8 +6,8 @@ use crate::{
     schema::{FileEntry, LifecycleState, SurfaceSpec, UiNode, safe_rel_path, validate_surface},
     state::State,
     theme::{
-        CHECK, CHEVRON, ICON_FILE, ICON_FOLDER, LABEL, META, MICRO, ROW_TITLE, Theme, action,
-        button, card, hairline, icon, icon_sized, inline, label, paragraph, space,
+        LABEL, META, MICRO, ROW_TITLE, Theme, action, button, card, catalog_ghost_icon,
+        catalog_icon, hairline, inline, label, paragraph, space,
     },
 };
 
@@ -98,10 +98,11 @@ fn toggle(key: String, title: &str, on: bool, t: Theme) -> El {
 
 fn finder(s: &State, key: &str, file: &FileEntry, t: Theme) -> El {
     let path = file.path.clone();
-    crate::theme::ghost_icon("Finder", "Show in Finder", crate::theme::ICON_FOLDER, t)
+    catalog_ghost_icon("Finder", "Show in Finder", "folder-open", t)
         .key(format!("{key}:finder"))
         .label(format!("Show {} in Finder", file.path))
         .help("Show in Finder")
+        .press_on_return()
         .disabled(s.busy)
         .on_press(move |st: &mut State, tx: &mut Tx| {
             dispatch(
@@ -116,13 +117,13 @@ fn file_details(s: &State, key: &str, file: &FileEntry, recover: bool, t: Theme)
     let path = file.path.clone();
     let copy_path = path.clone();
     let copy_key = format!("{key}:copy");
-    let copied = s.copied_block.as_ref() == Some(&copy_key);
     let mut actions = row().w_full().wrap().gap(4.0);
     if file.entry_kind != "folder" {
         actions = actions.child(
-            crate::theme::ghost_icon("Open", "Open file", crate::theme::ICON_OPEN, t)
+            catalog_ghost_icon("Open", "Open file", "external-link", t)
                 .key(format!("{key}:open"))
                 .label(format!("Open {path}"))
+                .press_on_return()
                 .disabled(s.busy)
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
@@ -134,7 +135,7 @@ fn file_details(s: &State, key: &str, file: &FileEntry, recover: bool, t: Theme)
         );
     }
     actions = actions.child(
-        crate::theme::copy_icon(copied, "Copy path", t)
+        crate::theme::copy_icon(s, &copy_key, "Copy path", t)
             .key(copy_key.clone())
             .on_press(move |st: &mut State, tx: &mut Tx| {
                 dispatch(
@@ -188,6 +189,7 @@ struct List<'a> {
     items: &'a [FileEntry],
     status: LifecycleState,
     mode: Option<Review>,
+    proposed_destinations: bool,
     selected: &'a [String],
     t: Theme,
 }
@@ -230,16 +232,21 @@ impl List<'_> {
                 .grow(1.0)
                 .py(4.0)
                 .gap(6.0)
-                .child(icon(
-                    if folder { ICON_FOLDER } else { ICON_FILE },
+                .child(catalog_icon(
+                    if folder { "folder" } else { "file-text" },
+                    t.icon.md,
                     t.secondary,
                 ))
                 .child(text)
-                .child(icon(CHEVRON, t.muted).rotate(if expanded {
-                    0.0
-                } else {
-                    -std::f32::consts::FRAC_PI_2
-                }))
+                .child(catalog_icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    t.icon.md,
+                    t.muted,
+                ))
                 .on_press(move |st: &mut State, tx: &mut Tx| {
                     dispatch(
                         st,
@@ -267,7 +274,7 @@ impl List<'_> {
                 .gap(3.0)
                 .fill(if picked { t.selected } else { t.well });
             if picked {
-                pick = pick.child(icon(CHECK, t.accent));
+                pick = pick.child(catalog_icon("check", t.icon.md, t.accent));
             }
             line = line.child(pick.child(label(title, LABEL, t.ink)).on_press(
                 move |st: &mut State, tx: &mut Tx| {
@@ -282,7 +289,7 @@ impl List<'_> {
                     );
                 },
             ));
-        } else {
+        } else if !self.proposed_destinations {
             line = line.child(finder(s, &key, file, t));
         }
         let mut block = col().key(key.clone()).w_full().gap(3.0).child(line);
@@ -435,6 +442,7 @@ pub fn view(
         items,
         status: spec.status,
         mode,
+        proposed_destinations: false,
         selected: s.choices.get(&key).map(Vec::as_slice).unwrap_or_default(),
         t,
     };
@@ -558,7 +566,7 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         .w_full()
         .items_center()
         .gap(8.0)
-        .child(icon_sized(ICON_FOLDER, 22.0, 1.3, t.secondary))
+        .child(catalog_icon("folder", 22.0, t.secondary))
         .child(identity);
     if !organized {
         let page = |tilt, fill, stroke| {
@@ -568,7 +576,7 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
                 .radius(2.0)
                 .fill(fill)
                 .rotate(tilt)
-                .child(icon_sized(ICON_FILE, 11.0, 1.0, stroke))
+                .child(catalog_icon("file-text", 11.0, stroke))
         };
         header = header.child(
             row()
@@ -599,6 +607,9 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             items: children,
             status: spec.status,
             mode: None,
+            // These are destination folders in a proposed organization, not
+            // confirmed existing workspace paths. Their details remain inspectable.
+            proposed_destinations: organized && spec.status == LifecycleState::AwaitingApproval,
             selected: &[],
             t,
         };
@@ -642,7 +653,7 @@ pub fn surface(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
         }
         if !is_proposal {
             let finder = if failed || stopped {
-                crate::theme::ghost_icon(format!("{key}:finder"), "Show in Finder", ICON_FOLDER, t)
+                catalog_ghost_icon(format!("{key}:finder"), "Show in Finder", "folder-open", t)
             } else {
                 button("Show in Finder", t, true)
                     .key(format!("{key}:finder"))
@@ -926,6 +937,37 @@ mod tests {
             assert!(rt.find("folder-narrow:v1:0:details").is_none());
             assert!(rt.find("folder-narrow:v2:0:finder").is_some());
             assert!(rt.find("folder-narrow:v2:0:copy").is_none());
+        }
+    }
+
+    #[test]
+    fn proposed_destination_folders_do_not_offer_fake_finder_actions() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                preview_file_changes(&mut s);
+                s
+            })
+            .headless_runtime((720.0, 510.0), rune::Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        for index in 0..4 {
+            assert!(
+                rt.find(&format!("folder-downloads:v1:{index}:details"))
+                    .is_some()
+            );
+            assert!(
+                rt.find(&format!("folder-downloads:v1:{index}:finder"))
+                    .is_none()
+            );
+        }
+        rt.update(|s, _| s.snapshot.surfaces[0]["status"] = json!("completed"));
+        rt.frame(0.0);
+        for index in 0..4 {
+            assert!(
+                rt.find(&format!("folder-downloads:v1:{index}:finder"))
+                    .is_some()
+            );
         }
     }
 

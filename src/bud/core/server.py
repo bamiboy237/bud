@@ -51,6 +51,7 @@ from bud.core.browser_computers import BrowserComputers
 from bud.core.browser_delivery import local_routes
 from bud.core.browser_view import BrowserView
 from bud.core.composition import compose_runner, compose_world_harness
+from bud.core.email_edit import EmailEdit, InvalidEmailEdit
 from bud.core.events import Event, MessageOrigin
 from bud.core.handoff import DesktopHandoffs
 from bud.core.hub import Hub
@@ -105,6 +106,7 @@ from bud.core.setup import (
     check_setup,
     setup_registry,
 )
+from bud.core.tool_sources import SourceError, SourceRequest, ToolSources
 from bud.core.workspace_home import display_path, workspace_home
 from bud.gateway import Gateway, NoModelAvailable, build_gateway
 from bud.gateway.chatgpt import ChatGPTError
@@ -227,6 +229,7 @@ class Decision(BaseModel):
     origin: MessageOrigin = Field(default_factory=MessageOrigin)
     # Also record a standing permission for this tool, so later calls do not ask.
     remember: bool = False
+    email_edit: EmailEdit | None = None
 
 
 class Answer(BaseModel):
@@ -235,6 +238,10 @@ class Answer(BaseModel):
     text: str | None = Field(default=None, min_length=1, max_length=MAX_MESSAGE_CHARS)
     answers: list[AskAnswer] | None = Field(default=None, min_length=1, max_length=MAX_QUESTIONS)
     origin: MessageOrigin = Field(default_factory=MessageOrigin)
+
+
+class CatalogQuery(BaseModel):
+    query: str = Field(default="", max_length=200)
 
 
 class ConnectRequest(BaseModel):
@@ -482,6 +489,7 @@ def _create_app(
     operating_profile: OperatingProfile | None = None,
 ) -> FastAPI:
     connections = None
+    tool_sources = ToolSources(settings.data_dir / "tool-sources.json")
     binding = None
     photon = None
     setup_journal = None
@@ -582,6 +590,9 @@ def _create_app(
         background = build_background(workspace, session_dir, private_folders(settings))
         gateway = build_runtime_gateway(settings)
         tools_policy = policy()
+        tools_policy.tools.update({"search_connected_tools": "allow", "call_connected_tool": "ask"})
+        tools_policy.always_ask |= {"call_connected_tool"}
+        tools_policy.no_grants |= {"call_connected_tool"}
         tools_policy.tools.update(dict.fromkeys(WEB_READ_TOOLS, "allow"))
         allow_file_tools(tools_policy)
         use_paired_mac = not apps_available()
@@ -627,6 +638,7 @@ def _create_app(
                         include_discovery=current.composio_api_key is not None,
                     ),
                     build_web_tools(current),
+                    tool_sources.toolset(),
                     workspace_tools(
                         workspace,
                         session_dir,
@@ -1274,13 +1286,56 @@ def _create_app(
             raise HTTPException(503, str(exc)) from None
         return JSONResponse(
             {
-                "statuses": {"gmail": statuses["gmail"], "calendar": statuses["googlecalendar"]},
+                "statuses": {
+                    ("calendar" if key == "googlecalendar" else key): value
+                    for key, value in statuses.items()
+                },
                 "accounts": accounts,
                 "restart_required": restart_required,
                 "refresh_boundary": "process_restart" if restart_required else "next_message",
             },
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.get("/connections/catalog")
+    @app.post("/connections/catalog")
+    def tool_catalog(body: CatalogQuery | None = None) -> JSONResponse:
+        query = body.query if body else ""
+        current = live_connections()
+        if current.settings.composio_api_key is None:
+            return JSONResponse({"configured": False, "apps": [], "query": query})
+        from bud.composio.discovery import catalog
+
+        try:
+            return JSONResponse(
+                {"configured": True, "apps": catalog(current, query), "query": query}
+            )
+        except (ConnectionError, ValueError):
+            raise HTTPException(
+                503, "Couldn’t load the Composio catalog. Check your key."
+            ) from None
+
+    @app.get("/tool-sources")
+    def list_tool_sources() -> JSONResponse:
+        live_connections()
+        return JSONResponse(
+            {"sources": tool_sources.public_sources()}, headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post("/tool-sources")
+    async def add_tool_source(body: SourceRequest) -> JSONResponse:
+        live_connections()
+        try:
+            await tool_sources.add(body)
+        except SourceError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return list_tool_sources()
+
+    @app.delete("/tool-sources/{source_id}")
+    def remove_tool_source(source_id: str) -> JSONResponse:
+        live_connections()
+        tool_sources.remove(source_id)
+        return list_tool_sources()
 
     def connection_toolkit(toolkit: str) -> str:
         name = {"calendar": "googlecalendar"}.get(toolkit, toolkit)
@@ -1757,6 +1812,8 @@ def _create_app(
     @app.post("/sessions/{session_id}/approvals/{approval_id}")
     def decide(session_id: str, approval_id: str, decision: Decision) -> dict[str, bool]:
         require_session(session_id)
+        if decision.email_edit is not None and (not decision.approved or decision.remember):
+            raise HTTPException(409, "Edited mail requires a one-time approval.")
         if decision.approved:
             require_current_binding()
         grant_tool = None
@@ -1775,11 +1832,15 @@ def _create_app(
                 raise HTTPException(409, "This action can never run without asking.")
         try:
             applied = runner.decide(
-                session_id, approval_id, decision.approved, decision.origin.model_dump()
+                session_id,
+                approval_id,
+                decision.approved,
+                decision.origin.model_dump(),
+                email_edit=decision.email_edit,
             )
         except UnknownApproval:
             raise HTTPException(404, "unknown approval") from None
-        except (DecisionRejected, ApprovalExpired, StaleApproval) as exc:
+        except (DecisionRejected, ApprovalExpired, StaleApproval, InvalidEmailEdit) as exc:
             raise HTTPException(409, str(exc)) from None
         if applied and grant_tool is not None and grants.add(grant_tool):
             runner.harness.policy.grants = grants.tools

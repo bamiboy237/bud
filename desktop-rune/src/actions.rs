@@ -85,6 +85,11 @@ pub enum ComponentAction {
         approval_id: String,
         remember: bool,
     },
+    ApproveEditedMail {
+        session: String,
+        approval_id: String,
+        edit: Value,
+    },
     DeclineAction {
         session: String,
         approval_id: String,
@@ -127,6 +132,69 @@ pub enum ComponentAction {
         approval_id: String,
         tool: String,
     },
+}
+
+fn submit_approval(
+    s: &mut State,
+    session: String,
+    approval_id: String,
+    remember: bool,
+    email_edit: Option<Value>,
+) {
+    let Some(path) = approval_path(s, &session, &approval_id, "") else {
+        return;
+    };
+    if s.busy || s.approval_in_flight.is_some() {
+        return;
+    }
+    if s.api.is_none() || s.handle.is_none() {
+        s.error = Some("Bud isn’t connected. Nothing was approved.".into());
+        return;
+    }
+    let grant = if remember {
+        let Some(request) = s.snapshot.pending_approvals.iter().find(|request| {
+            string(request, "approval_id") == approval_id && request["grantable"] == true
+        }) else {
+            return;
+        };
+        Some(string(request, "tool").to_owned())
+    } else {
+        None
+    };
+    let mut payload = json!({"approved": true, "remember": remember, "origin": origin_json()});
+    if let Some(edit) = email_edit {
+        payload["email_edit"] = edit;
+    }
+    s.approval_in_flight = Some((approval_id.clone(), false));
+    s.mutate(
+        Method::POST,
+        path,
+        Some(payload),
+        None,
+        move |st, result, _| {
+            if st.session == session
+                && let Some((id, accepted)) = &mut st.approval_in_flight
+                && id == &approval_id
+            {
+                if result["applied"] == true {
+                    *accepted = true;
+                } else {
+                    st.approval_in_flight = None;
+                    st.error = Some(
+                        "This approval was not accepted. Bud is waiting for the latest request."
+                            .into(),
+                    );
+                }
+            }
+            if result["applied"] == true
+                && let Some(tool) = grant
+            {
+                st.receipt_grants.insert((session, approval_id), tool);
+                st.docs.remove("grants");
+                st.load("grants");
+            }
+        },
+    );
 }
 
 pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
@@ -191,11 +259,7 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             }
             tx.animated();
         }
-        ComponentAction::CopyText { block_id, text } => {
-            tx.copy_then(text, move |st: &mut State, res, _| {
-                st.copied_block = res.is_ok().then_some(block_id);
-            });
-        }
+        ComponentAction::CopyText { block_id, text } => s.copy_text(block_id, text, tx),
         ComponentAction::OpenWorkspaceFile { path } => {
             if !safe_rel_path(&path) {
                 return;
@@ -225,50 +289,14 @@ pub fn dispatch(s: &mut State, tx: &mut Tx, action: ComponentAction) {
             approval_id,
             remember,
         } => {
-            let Some(path) = approval_path(s, &session, &approval_id, "") else {
-                return;
-            };
-            if s.busy || s.approval_in_flight.is_some() {
-                return;
-            }
-            if s.api.is_none() || s.handle.is_none() {
-                s.error = Some("Bud isn’t connected. Nothing was approved.".into());
-                return;
-            }
-            let grant = if remember {
-                let Some(request) = s.snapshot.pending_approvals.iter().find(|request| {
-                    string(request, "approval_id") == approval_id && request["grantable"] == true
-                }) else {
-                    return;
-                };
-                Some(string(request, "tool").to_owned())
-            } else {
-                None
-            };
-            s.approval_in_flight = Some((approval_id.clone(), false));
-            s.mutate(
-                Method::POST,
-                path,
-                Some(json!({"approved": true, "remember": remember, "origin": origin_json()})),
-                None,
-                move |st, result, _| {
-                    if st.session == session && let Some((id, accepted)) = &mut st.approval_in_flight
-                        && id == &approval_id
-                    {
-                        if result["applied"] == true {
-                            *accepted = true;
-                        } else {
-                            st.approval_in_flight = None;
-                            st.error = Some("This approval was not accepted. Bud is waiting for the latest request.".into());
-                        }
-                    }
-                    if result["applied"] == true && let Some(tool) = grant {
-                        st.receipt_grants.insert((session, approval_id), tool);
-                        st.docs.remove("grants");
-                        st.load("grants");
-                    }
-                },
-            );
+            submit_approval(s, session, approval_id, remember, None);
+        }
+        ComponentAction::ApproveEditedMail {
+            session,
+            approval_id,
+            edit,
+        } => {
+            submit_approval(s, session, approval_id, false, Some(edit));
         }
         ComponentAction::DeclineAction {
             session,

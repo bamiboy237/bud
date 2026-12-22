@@ -30,7 +30,7 @@ PROTECTED = frozenset(
 PROTECTED_PREFIXES = ("GMAIL_", "GOOGLECALENDAR_")
 
 # Third-party code and capability changes: the owner decides these in every mode.
-ALWAYS_ASK = frozenset({"install_skill", "disable_skill"})
+ALWAYS_ASK = frozenset({"install_skill", "disable_skill", "call_connected_tool"})
 
 
 def is_protected(name: str) -> bool:

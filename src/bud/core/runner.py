@@ -64,6 +64,7 @@ from pydantic_ai.usage import UsageLimits
 from bud.browser import _tool_tab
 from bud.config import Settings, get_settings
 from bud.core.background import Item
+from bud.core.email_edit import MAIL_TOOLS, EmailEdit, InvalidEmailEdit, edited_mail_args
 from bud.core.events import RUN_END_EVENTS, Event, EventType
 from bud.core.hub import Hub
 from bud.core.log import StopRequested
@@ -1741,16 +1742,24 @@ class Runner(DBOSConfiguredInstance):
         return True
 
     def decide(
-        self, session_id: str, approval_id: str, approved: bool, origin: dict | None = None
+        self,
+        session_id: str,
+        approval_id: str,
+        approved: bool,
+        origin: dict | None = None,
+        *,
+        email_edit: EmailEdit | None = None,
     ) -> bool:
+        if email_edit is not None and not approved:
+            raise InvalidEmailEdit("Edited mail requires a one-time approval.")
         if self.work_items is not None:
             target = self.work_items.resolve(session_id, approval_id)
             if target is not None:
-                return self.decide(target[0], target[1], approved, origin)
+                return self.decide(target[0], target[1], approved, origin, email_edit=email_edit)
         if self.routines is not None:
             target = self.routines.resolve_approval(session_id, approval_id)
             if target is not None:
-                return self.decide(target[0], target[1], approved, origin)
+                return self.decide(target[0], target[1], approved, origin, email_edit=email_edit)
         events = self.hub.log.read(session_id)
         if approval_id in decisions(events):
             return False
@@ -1769,9 +1778,10 @@ class Runner(DBOSConfiguredInstance):
         if approved and self._config_changed(_proposing_run(events, request["run_id"])):
             raise StaleApproval()
         event_type = "approval.granted" if approved else "approval.denied"
-        event = self.hub.publish_once(
-            session_id, event_type, {"approval_id": approval_id, "origin": origin}
-        )
+        decision: dict[str, Any] = {"approval_id": approval_id, "origin": origin}
+        if email_edit is not None:
+            decision["args_override"] = edited_mail_args(request, email_edit)
+        event = self.hub.publish_once(session_id, event_type, decision)
         if event is None:
             return False
         try:
@@ -1922,6 +1932,15 @@ class Runner(DBOSConfiguredInstance):
         if request is None:
             return False
         call_id = f"{request['call_id']}-approved"
+        override = next(
+            (
+                event.data.get("args_override")
+                for event in events
+                if event.type == "approval.granted"
+                and event.data["approval_id"] == request["approval_id"]
+            ),
+            None,
+        )
         results = DeferredToolResults(
             approvals={call_id: ToolApproved()},
             metadata={
@@ -1940,7 +1959,7 @@ class Runner(DBOSConfiguredInstance):
             "late_call": {
                 "approval_id": request["approval_id"],
                 "tool": request["tool"],
-                "args": request["args"],
+                "args": override if override is not None else request["args"],
                 "call_id": call_id,
             },
             "skills": queued.get("skills", run["skills"]),
@@ -1991,6 +2010,11 @@ class Runner(DBOSConfiguredInstance):
             for event in events
             if event.type == "question.answered"
         }
+        overrides = {
+            event.data["approval_id"]: event.data["args_override"]
+            for event in events
+            if event.type == "approval.granted" and "args_override" in event.data
+        }
         results = DeferredToolResults(
             approvals={
                 request["call_id"]: ToolApproved(
@@ -1998,7 +2022,7 @@ class Runner(DBOSConfiguredInstance):
                         "questions": [q.model_dump() for q in questions_of(request["args"])]
                     }
                     if request["tool"] == "ask_user" and "questions" not in request["args"]
-                    else None
+                    else overrides.get(request["approval_id"])
                 )
                 if decided.get(request["approval_id"])
                 # A decision outranks parking: a parked request the owner already denied is
@@ -2026,6 +2050,11 @@ class Runner(DBOSConfiguredInstance):
                     else {
                         "approval_id": request["approval_id"],
                         **_review_of(request.get("review")),
+                        **(
+                            {"owner_edited_mail": True}
+                            if request["approval_id"] in overrides
+                            else {}
+                        ),
                     }
                 )
                 for request in batch
@@ -2407,6 +2436,8 @@ class Runner(DBOSConfiguredInstance):
             await self._step("bud.started", self._started, run)
 
             conversation, history = self._history(run)
+            if run.get("results"):
+                _reflect_edited_mail(conversation, history, RESULTS.validate_json(run["results"]))
             if late := run.get("late_call"):
                 # The history ends with the owner's newer messages, already answered. Without
                 # this note the model reads the newest one as unanswered and answers it again.
@@ -3024,6 +3055,57 @@ def _web_sources(messages: list[dict]) -> list[dict[str, str]]:
     return sources
 
 
+def _reflect_edited_mail(
+    conversation: Conversation | None, history: list[ModelMessage], results: DeferredToolResults
+) -> None:
+    """Reflect the owner's exact approved payload in resumed model history.
+
+    The original proposal remains immutable in approval.requested. The resumed conversation
+    and its tool call event must describe the edited message, not the retired proposal.
+    """
+    overrides = {
+        call_id: result.override_args
+        for call_id, result in results.approvals.items()
+        if isinstance(result, ToolApproved)
+        and result.override_args is not None
+        and results.metadata.get(call_id, {}).get("owner_edited_mail") is True
+    }
+    if not overrides:
+        return
+    messages = conversation.messages if conversation is not None else history
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, ModelResponse):
+            continue
+        parts = list(message.parts)
+        changed = False
+        for part_index, part in enumerate(parts):
+            if (
+                isinstance(part, ToolCallPart)
+                and part.tool_name in MAIL_TOOLS
+                and part.tool_call_id in overrides
+            ):
+                parts[part_index] = replace(part, args=overrides.pop(part.tool_call_id))
+                changed = True
+        if changed:
+            messages[index] = replace(message, parts=parts)
+        if not overrides:
+            break
+    if conversation is not None and conversation.deferred_tool_requests is not None:
+        # Pydantic carries the outstanding approval both in messages and in this explicit
+        # deferred list. Keep both consistent; ToolApproved still revalidates the args.
+        requests = conversation.deferred_tool_requests
+        requests.approvals = [
+            replace(call, args=result.override_args)
+            if call.tool_name in MAIL_TOOLS
+            and results.metadata.get(call.tool_call_id, {}).get("owner_edited_mail") is True
+            and isinstance(result := results.approvals.get(call.tool_call_id), ToolApproved)
+            and result.override_args is not None
+            else call
+            for call in requests.approvals
+        ]
+
+
 def _approval_receipts(run: dict, messages: list[dict], events: list[Event]) -> dict[str, dict]:
     if not run.get("results"):
         return {}
@@ -3066,6 +3148,14 @@ def _approval_receipts(run: dict, messages: list[dict], events: list[Event]) -> 
             "approval.expired": "expired",
         }[event.type]
         label = request.get("label") or request["tool"].replace("_", " ").capitalize()
+        if event.data.get("args_override") is not None and request["tool"] in MAIL_TOOLS:
+            saved_draft = request["tool"] in {"draft_reply", "GMAIL_CREATE_EMAIL_DRAFT"}
+            confirmed = decision == "approved" and call_id in returned
+            label = (
+                ("Saved email draft" if confirmed else "Save email draft")
+                if saved_draft
+                else ("Sent email" if confirmed else "Send email")
+            )
         receipts[approval_id] = {
             "approval_id": approval_id,
             "label": label,

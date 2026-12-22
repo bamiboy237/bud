@@ -19,18 +19,13 @@ use crate::{
     schema::{LifecycleState, SurfaceSpec, UiNode, safe_rel_path, validate_surface},
     state::{Page, State, string},
     theme::{
-        BODY, CHECK, ICON_CLOSE, ICON_FILE, ICON_IMAGE, LABEL, META, MICRO, ROW_TITLE, TITLE,
-        Theme, action, badge, card, ghost_icon, hairline, icon, inline, label, paragraph,
-        primary_icon, space,
+        BODY, LABEL, META, MICRO, ROW_TITLE, TITLE, Theme, action, badge, card, catalog_ghost_icon,
+        catalog_icon, catalog_primary_icon, hairline, inline, label, paragraph, space,
     },
 };
 
 const PAGE_SIZE: usize = 6;
 const SHORTLIST: usize = 3;
-const BOOKMARK: &str = "M5 3.44H15V16.56L10 13.13L5 16.56Z";
-const EXPAND: &str = "M11.875 4.375H15.625V8.125 M15.625 4.375L10.625 9.375 M8.125 15.625H4.375V11.875 M4.375 15.625L9.375 10.625";
-const EXTERNAL: &str = "M6.875 13.125L13.125 6.875 M8.75 6.875H13.125V11.25";
-const COMPARE: &str = "M3.5 5H16.5V15H3.5Z M10 5V15";
 const GUIDE_TITLE: TextStyle = TextStyle::new(28.0, 500.0).tracking(-0.45).lh(34.0);
 const GUIDE_BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(20.0);
 const PRODUCT_TITLE: TextStyle = TextStyle::new(15.5, 500.0).lh(21.0);
@@ -410,9 +405,9 @@ fn product_link(raw: &str, icon_for: Option<usize>, t: Theme) -> Option<El> {
     let url = product_url(raw)?;
     let title = format!("View product at {}", url.domain()?);
     let control = if let Some(i) = icon_for {
-        ghost_icon(format!("product-link-{i}"), &title, EXTERNAL, t).radius(14.0)
+        catalog_ghost_icon(format!("product-link-{i}"), &title, "external-link", t).radius(14.0)
     } else {
-        primary_icon("product-link", &title, EXTERNAL, t)
+        catalog_primary_icon("product-link", &title, "external-link", t)
             .h(36.0)
             .radius(9.0)
     };
@@ -443,7 +438,8 @@ fn file_actions(s: &State, path: &str, t: Theme) -> El {
         .flex_wrap()
         .gap(6.0)
         .child(
-            crate::theme::primary_icon("Open", "Open file", crate::theme::ICON_OPEN, t)
+            catalog_primary_icon("Open", "Open file", "external-link", t)
+                .press_on_return()
                 .disabled(s.busy)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(
@@ -454,7 +450,8 @@ fn file_actions(s: &State, path: &str, t: Theme) -> El {
                 }),
         )
         .child(
-            crate::theme::ghost_icon("Reveal", "Show in Finder", crate::theme::ICON_FOLDER, t)
+            catalog_ghost_icon("Reveal", "Show in Finder", "folder-open", t)
+                .press_on_return()
                 .disabled(s.busy)
                 .on_press(move |s: &mut State, tx: &mut Tx| {
                     dispatch(
@@ -467,8 +464,8 @@ fn file_actions(s: &State, path: &str, t: Theme) -> El {
                 }),
         )
         .child(
-            crate::theme::copy_icon(s.copied_block.as_ref() == Some(&block_id), "Copy path", t)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
+            crate::theme::copy_icon(s, &block_id, "Copy path", t).on_press(
+                move |s: &mut State, tx: &mut Tx| {
                     dispatch(
                         s,
                         tx,
@@ -477,7 +474,8 @@ fn file_actions(s: &State, path: &str, t: Theme) -> El {
                             text: copy.clone(),
                         },
                     )
-                }),
+                },
+            ),
         )
 }
 
@@ -596,9 +594,9 @@ pub fn preview(s: &State, spec: &SurfaceSpec, t: Theme) -> Option<El> {
             .help(format!("View {}", spec.title))
             .w_full()
             .gap(8.0)
-            .child(icon(ICON_FILE, t.secondary))
+            .child(catalog_icon("file-text", t.icon.md, t.secondary))
             .child(body)
-            .child(icon(crate::theme::ICON_FORWARD, t.accent))
+            .child(catalog_icon("maximize-2", t.icon.md, t.accent))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 tx.animated();
                 open(s, &id, revision, &paths);
@@ -680,7 +678,7 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
     }
     let mut caption = row().w_full().px(10.0).py(8.0).items_center().gap(8.0);
     if show_file_icon {
-        caption = caption.child(icon(ICON_FILE, t.secondary));
+        caption = caption.child(catalog_icon("file-text", t.icon.md, t.secondary));
     }
     preview = preview.child(
         caption
@@ -700,7 +698,7 @@ fn shopping_preview(s: &State, spec: &SurfaceSpec, table: &Table, t: Theme) -> E
                         t.secondary,
                     )),
             )
-            .child(icon(EXPAND, t.secondary)),
+            .child(catalog_icon("maximize-2", t.icon.md, t.secondary)),
     );
     card(t)
         .key(format!("surface-{id}"))
@@ -762,13 +760,15 @@ fn save_button(s: &State, table: &Table, i: usize, t: Theme) -> El {
     );
     let saved = s.artifacts.saved.contains(&key);
     let title = if saved { "Unsave" } else { "Save" };
-    ghost_icon(
+    catalog_ghost_icon(
         format!("save-{i}"),
         format!("{title} {}", table.name(i)),
-        if saved { CHECK } else { BOOKMARK },
+        if saved { "bookmark-check" } else { "bookmark" },
         t,
     )
     .radius(14.0)
+    .a11y_selected(saved)
+    .press_on_return()
     .on_press(move |s: &mut State| {
         if saved {
             s.artifacts.saved.remove(&key);
@@ -794,13 +794,15 @@ fn toggle_button(g: &Guide, table: &Table, i: usize, t: Theme) -> El {
         (false, true) => "Use instead",
         _ => "Compare",
     };
-    let mut control = ghost_icon(
+    let mut control = catalog_ghost_icon(
         format!("select-{i}"),
         format!("{title} {}", table.name(i)),
-        if selected { CHECK } else { COMPARE },
+        if selected { "check" } else { "columns-2" },
         t,
     )
     .radius(14.0)
+    .a11y_selected(selected)
+    .press_on_return()
     .disabled(if replacing {
         selected
     } else {
@@ -833,7 +835,7 @@ fn photo(pixels: Option<&Pixels>, t: Theme) -> El {
     if let Some(pixels) = pixels {
         base.pixels_fit(pixels, SurfaceFit::Fill)
     } else {
-        base.child(icon(ICON_IMAGE, t.muted))
+        base.child(catalog_icon("image", t.icon.md, t.muted))
     }
 }
 
@@ -1032,10 +1034,10 @@ fn grid(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
                         .wrap_anywhere(),
                 )
                 .child(
-                    ghost_icon(
+                    catalog_ghost_icon(
                         format!("remove-{i}"),
                         format!("Remove {}", table.name(i)),
-                        ICON_CLOSE,
+                        "x",
                         t,
                     )
                     .on_press(change(move |g| {
@@ -1073,7 +1075,7 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
     let mut heads = lanes().items_end().pb(12.0).child(label_lane());
     for (slot, &i) in g.selected.iter().enumerate() {
         let can_replace = g.selected.len() < table.rows.len();
-        let control = ghost_icon(
+        let control = catalog_ghost_icon(
             if can_replace {
                 format!("replace-{i}")
             } else {
@@ -1084,7 +1086,7 @@ fn comparison(s: &State, g: &Guide, table: &Table, t: Theme) -> El {
             } else {
                 format!("Remove {}", table.name(i))
             },
-            ICON_CLOSE,
+            "x",
             t,
         )
         .on_press(change(move |g| {
@@ -1176,8 +1178,9 @@ fn product_detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El
                     .child(price),
             )
             .child(
-                ghost_icon("artifact-back", "Close detail", ICON_CLOSE, t)
+                catalog_ghost_icon("artifact-back", "Close detail", "x", t)
                     .radius(14.0)
+                    .press_on_return()
                     .on_press(change(|g| {
                         g.detail = None;
                     })),
@@ -1315,7 +1318,7 @@ fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
     } else {
         tools = tools
             .child(
-                ghost_icon("Previous", "Previous slide", crate::theme::ICON_BACK, t)
+                catalog_ghost_icon("Previous", "Previous slide", "chevron-left", t)
                     .disabled(i == 0)
                     .on_press(change(|g| g.slide = g.slide.saturating_sub(1))),
             )
@@ -1325,7 +1328,7 @@ fn detail(s: &State, g: &Guide, table: &Table, i: usize, t: Theme) -> El {
                 t.secondary,
             ))
             .child(
-                ghost_icon("Next", "Next slide", crate::theme::ICON_FORWARD, t)
+                catalog_ghost_icon("Next", "Next slide", "chevron-right", t)
                     .disabled(i + 1 == table.rows.len())
                     .on_press(change(|g| g.slide += 1)),
             );
@@ -1352,16 +1355,17 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
         .shrink_by(0.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.rule)
         .child(
-            ghost_icon(
+            catalog_ghost_icon(
                 "artifact-close",
                 if s.artifacts.origin == Page::Home {
                     "Back to Home"
                 } else {
                     "Back to chat"
                 },
-                crate::theme::ICON_BACK,
+                "chevron-left",
                 t,
             )
+            .press_on_return()
             .on_press(leave),
         );
     let shell = col()
@@ -1411,7 +1415,7 @@ pub fn view(s: &State, t: Theme) -> Option<El> {
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(icon(ICON_FILE, t.secondary))
+                    .child(catalog_icon("file-text", t.icon.md, t.secondary))
                     .child(
                         label(title, ROW_TITLE, t.ink)
                             .grow(1.0)
@@ -1727,7 +1731,10 @@ mod tests {
             let ([_, y, _, height], _) = rt.presented(key).expect(key);
             assert!(y >= 0.0 && y + height < 510.0, "{key} is clipped");
         }
+        let compare_target = rt.presented("select-0").unwrap().0;
         rt.click("select-0");
+        rt.frame(0.0);
+        assert_eq!(rt.presented("select-0").unwrap().0, compare_target);
         rt.click("select-1");
         rt.click("compare-products");
         assert_eq!(rt.state.artifacts.current().unwrap().selected, [0, 1]);
@@ -1806,6 +1813,7 @@ mod tests {
         rt.set_system_reduced_motion(true);
         rt.frame(0.0);
         rt.click("artifact-preview-guide");
+        let bookmark_target = rt.presented("save-0").unwrap().0;
         rt.click("save-0");
         assert!(rt.state.error.is_some());
         assert!(rt.state.artifacts.saved.is_empty());
@@ -1816,6 +1824,8 @@ mod tests {
         rt.invalidate();
         rt.frame(0.1);
         rt.click("save-0");
+        rt.frame(0.0);
+        assert_eq!(rt.presented("save-0").unwrap().0, bookmark_target);
         let mut restored = State::default();
         restored.load_ui_state(path.clone());
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -1875,9 +1885,26 @@ mod tests {
         rt.set_system_reduced_motion(true);
         rt.frame(0.0);
         rt.click("artifact-preview-guide");
-        for action in ["Open", "Reveal", "Copy path"] {
-            assert!(rt.find(action).is_some());
+        for (key, name) in [
+            ("Open", "Open file"),
+            ("Reveal", "Show in Finder"),
+            ("Copy path", "Copy path"),
+        ] {
+            assert!(rt.find(key).is_some());
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(name))
+            );
+            let ([_, _, width, height], _) = rt.presented(key).unwrap();
+            assert!(width >= 32.0 && height >= 32.0, "{key} lost its target");
         }
+        assert!(rt.find("Download").is_none());
+        assert_ne!(
+            rt.presented("Open").unwrap().0,
+            rt.presented("Reveal").unwrap().0
+        );
         rt.click("artifact-ask");
         assert_eq!(rt.state.draft.text, "Keep my notes\nAbout Trip notes:");
     }

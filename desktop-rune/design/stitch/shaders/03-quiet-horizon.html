@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>03 · Quiet Horizon — Bud Shader Exploration</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">03 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Quiet Horizon</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Living State · Agent Thinking &amp; Working</span>
+        </div>
+      </div>
+
+      <!-- Interactive Controls -->
+      <div class="flex items-center gap-2.5 shrink-0">
+        <div class="flex items-center rounded-md bg-light-surface-container border border-light-outline-variant/60 p-0.5">
+          <button data-state="idle" class="state-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">Idle</button>
+          <button data-state="thinking" class="state-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant">Thinking</button>
+          <button data-state="working" class="state-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50">Working</button>
+        </div>
+
+        <button id="reduceMotionBtn" type="button" aria-pressed="false" class="h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change">
+          <span class="w-1.5 h-1.5 rounded-full bg-light-outline-variant"></span>
+          <span>Reduce Motion</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Dual Appearance Preview Stage -->
+    <section class="grid grid-cols-2 gap-4 flex-1 min-h-0">
+
+      <!-- Light Appearance -->
+      <div class="relative rounded-lg border border-light-outline-variant/70 bg-light-surface-container-low overflow-hidden flex flex-col">
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-light-outline-variant/40 bg-light-surface/80">
+          <span class="font-label text-label-sm text-light-on-surface-variant">Composer &amp; Active Task Seam</span>
+          <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface px-2 py-0.5 rounded border border-light-outline-variant/50">Light · #FFFFFF</span>
+        </div>
+
+        <div class="flex-1 flex flex-col justify-end p-8 gap-2.5">
+          <!-- Active Task Row -->
+          <div class="relative rounded-lg bg-light-surface-container-lowest border border-light-outline-variant/70 overflow-hidden">
+            <canvas id="canvasLight" class="absolute inset-x-0 bottom-0 w-full h-16 pointer-events-none"></canvas>
+            <div class="relative z-10 px-3.5 py-2.5 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <circle cx="10" cy="10" r="6.5" stroke="#5E6847" stroke-width="1.4" fill="#5E6847" fill-opacity="0.12" />
+                  <path d="M10 6.5V10L12.5 11.5" stroke="#5E6847" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span id="statusLight" class="font-body text-body-sm text-light-on-surface font-medium">Reviewing 14 notes in Interview Prep…</span>
+              </div>
+              <span class="font-mono text-mono-md text-light-on-surface-variant tabular-nums">Step 2 / 4</span>
+            </div>
+            <div class="relative z-10 px-3.5 pb-2.5 flex items-center justify-between text-body-sm text-light-on-surface-variant">
+              <span>Reading Keynote outline and speaker notes</span>
+              <button type="button" class="font-label text-label-sm text-light-primary hover:underline">Stop</button>
+            </div>
+          </div>
+
+          <!-- Anchored Composer -->
+          <div class="rounded-lg bg-light-surface-container-lowest border border-light-outline-variant/80 px-3.5 py-2.5 flex items-center justify-between">
+            <span class="font-body text-body-md text-light-on-surface-variant">Reply or redirect Bud…</span>
+            <div class="flex items-center gap-2">
+              <span class="font-mono text-mono-md text-light-on-surface-variant bg-light-surface-container px-1.5 py-0.5 rounded border border-light-outline-variant/50">⌘⏎</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Dark Appearance -->
+      <div class="relative rounded-lg border border-dark-outline-variant/70 bg-dark-surface overflow-hidden flex flex-col">
+        <div class="relative z-10 flex items-center justify-between px-3.5 py-2.5 border-b border-dark-outline-variant/50 bg-dark-surface-container/80">
+          <span class="font-label text-label-sm text-dark-on-surface-variant">Composer &amp; Active Task Seam</span>
+          <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface px-2 py-0.5 rounded border border-dark-outline-variant/60">Dark · #1A1A15</span>
+        </div>
+
+        <div class="flex-1 flex flex-col justify-end p-8 gap-2.5">
+          <!-- Active Task Row -->
+          <div class="relative rounded-lg bg-dark-surface-container border border-dark-outline-variant/70 overflow-hidden">
+            <canvas id="canvasDark" class="absolute inset-x-0 bottom-0 w-full h-16 pointer-events-none"></canvas>
+            <div class="relative z-10 px-3.5 py-2.5 flex items-center justify-between">
+              <div class="flex items-center gap-2">
+                <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <circle cx="10" cy="10" r="6.5" stroke="#C8C7B7" stroke-width="1.4" fill="#C8C7B7" fill-opacity="0.12" />
+                  <path d="M10 6.5V10L12.5 11.5" stroke="#C8C7B7" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span id="statusDark" class="font-body text-body-sm text-dark-on-surface font-medium">Reviewing 14 notes in Interview Prep…</span>
+              </div>
+              <span class="font-mono text-mono-md text-dark-on-surface-variant tabular-nums">Step 2 / 4</span>
+            </div>
+            <div class="relative z-10 px-3.5 pb-2.5 flex items-center justify-between text-body-sm text-dark-on-surface-variant">
+              <span>Reading Keynote outline and speaker notes</span>
+              <button type="button" class="font-label text-label-sm text-dark-primary hover:underline">Stop</button>
+            </div>
+          </div>
+
+          <!-- Anchored Composer -->
+          <div class="rounded-lg bg-dark-surface-container border border-dark-outline-variant/80 px-3.5 py-2.5 flex items-center justify-between">
+            <span class="font-body text-body-md text-dark-on-surface-variant">Reply or redirect Bud…</span>
+            <div class="flex items-center gap-2">
+              <span class="font-mono text-mono-md text-dark-on-surface-variant bg-dark-surface-container-highest px-1.5 py-0.5 rounded border border-dark-outline-variant/60">⌘⏎</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Usage Note Footer -->
+    <footer class="grid grid-cols-3 gap-3 shrink-0">
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Where in Bud</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Anchored along the bottom seam of active task cards and the Chat composer while Bud reads files or runs actions.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Motion Trigger</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Driven by agent execution state: fades in on Thinking/Working as a warm olive-stone tonal swell, settles on Idle.</p>
+      </div>
+      <div class="rounded-md bg-light-surface-container border border-light-outline-variant/60 px-3.5 py-2.5">
+        <div class="font-label text-label-md text-light-on-surface mb-0.5">Reduce Motion Fallback</div>
+        <p class="font-body text-body-sm text-light-on-surface-variant text-pretty">Replaces lateral horizon travel with a steady, non-pulsing 2px warm-olive tonal baseline along the container edge.</p>
+      </div>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const canvasLight = document.getElementById('canvasLight');
+      const canvasDark = document.getElementById('canvasDark');
+      const statusLight = document.getElementById('statusLight');
+      const statusDark = document.getElementById('statusDark');
+      const stateBtns = document.querySelectorAll('.state-btn');
+      const reduceMotionBtn = document.getElementById('reduceMotionBtn');
+
+      let mode = 'working';
+      let reduceMotion = false;
+      let t = 0;
+      let intensity = 1.0;
+      let targetIntensity = 1.0;
+      let lastTime = performance.now();
+
+      function setup(canvas) {
+        const rect = canvas.getBoundingClientRect();
+        canvas.width = Math.max(1, Math.floor(rect.width));
+        canvas.height = Math.max(1, Math.floor(rect.height));
+      }
+
+      function drawHorizon(canvas, isDark, phase, amp) {
+        const ctx = canvas.getContext('2d');
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx.clearRect(0, 0, w, h);
+
+        if (amp < 0.02) return;
+
+        if (reduceMotion) {
+          // Static warm tonal baseline
+          const grad = ctx.createLinearGradient(0, h - 6, 0, h);
+          if (isDark) {
+            grad.addColorStop(0, 'rgba(200, 199, 183, 0)');
+            grad.addColorStop(1, `rgba(200, 199, 183, ${0.14 * amp})`);
+          } else {
+            grad.addColorStop(0, 'rgba(94, 104, 71, 0)');
+            grad.addColorStop(1, `rgba(94, 104, 71, ${0.14 * amp})`);
+          }
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, h - 6, w, 6);
+          return;
+        }
+
+        // Two gentle travelling warm tonal swells
+        const cx1 = w * (0.5 + 0.32 * Math.sin(phase * 0.9));
+        const cx2 = w * (0.5 + 0.28 * Math.cos(phase * 0.62 + 1.1));
+
+        const g1 = ctx.createRadialGradient(cx1, h + 6, 4, cx1, h + 6, w * 0.48);
+        if (isDark) {
+          g1.addColorStop(0, `rgba(200, 199, 183, ${0.20 * amp})`);
+          g1.addColorStop(0.5, `rgba(140, 111, 66, ${0.10 * amp})`);
+          g1.addColorStop(1, 'rgba(26, 26, 21, 0)');
+        } else {
+          g1.addColorStop(0, `rgba(94, 104, 71, ${0.16 * amp})`);
+          g1.addColorStop(0.5, `rgba(194, 168, 120, ${0.12 * amp})`);
+          g1.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        }
+        ctx.fillStyle = g1;
+        ctx.fillRect(0, 0, w, h);
+
+        const g2 = ctx.createRadialGradient(cx2, h + 8, 2, cx2, h + 8, w * 0.36);
+        if (isDark) {
+          g2.addColorStop(0, `rgba(233, 229, 218, ${0.14 * amp})`);
+          g2.addColorStop(1, 'rgba(26, 26, 21, 0)');
+        } else {
+          g2.addColorStop(0, `rgba(140, 111, 66, ${0.12 * amp})`);
+          g2.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        }
+        ctx.fillStyle = g2;
+        ctx.fillRect(0, 0, w, h);
+
+        // Crisp 1.5px warm horizon seam
+        const seam = ctx.createLinearGradient(0, 0, w, 0);
+        const sAlpha = (0.28 + 0.14 * Math.sin(phase * 1.4)) * amp;
+        if (isDark) {
+          seam.addColorStop(0, 'rgba(200, 199, 183, 0)');
+          seam.addColorStop(0.5, `rgba(200, 199, 183, ${sAlpha})`);
+          seam.addColorStop(1, 'rgba(200, 199, 183, 0)');
+        } else {
+          seam.addColorStop(0, 'rgba(94, 104, 71, 0)');
+          seam.addColorStop(0.5, `rgba(94, 104, 71, ${sAlpha})`);
+          seam.addColorStop(1, 'rgba(94, 104, 71, 0)');
+        }
+        ctx.fillStyle = seam;
+        ctx.fillRect(0, h - 2, w, 2);
+      }
+
+      const LABELS = {
+        idle: 'Ready when you are',
+        thinking: 'Planning next steps…',
+        working: 'Reviewing 14 notes in Interview Prep…'
+      };
+
+      stateBtns.forEach((btn) => {
+        btn.addEventListener('click', () => {
+          mode = btn.dataset.state;
+          targetIntensity = mode === 'idle' ? 0 : mode === 'thinking' ? 0.65 : 1.0;
+          statusLight.textContent = LABELS[mode];
+          statusDark.textContent = LABELS[mode];
+
+          stateBtns.forEach((b) => {
+            const active = b === btn;
+            b.className = active
+              ? 'state-btn h-[26px] px-2.5 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50'
+              : 'state-btn h-[26px] px-2.5 rounded font-label text-label-sm text-light-on-surface-variant';
+          });
+        });
+      });
+
+      reduceMotionBtn.addEventListener('click', () => {
+        reduceMotion = !reduceMotion;
+        reduceMotionBtn.setAttribute('aria-pressed', String(reduceMotion));
+        reduceMotionBtn.className = reduceMotion
+          ? 'h-[30px] px-2.5 rounded-md border border-light-primary bg-light-primary text-light-on-primary font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change'
+          : 'h-[30px] px-2.5 rounded-md border border-light-outline-variant/70 bg-light-surface-container text-light-on-surface-variant hover:text-light-on-surface font-label text-label-sm flex items-center gap-1.5 transition-colors duration-state-change';
+        reduceMotionBtn.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${reduceMotion ? 'bg-light-on-primary' : 'bg-light-outline-variant'}"></span><span>${reduceMotion ? 'Reduce Motion: Static' : 'Reduce Motion'}</span>`;
+      });
+
+      function tick(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now;
+        const speed = mode === 'thinking' ? 0.9 : 1.35;
+        if (!reduceMotion) {
+          t += dt * speed;
+        }
+        intensity += (targetIntensity - intensity) * 0.08;
+        drawHorizon(canvasLight, false, t, intensity);
+        drawHorizon(canvasDark, true, t, intensity);
+        requestAnimationFrame(tick);
+      }
+
+      setup(canvasLight);
+      setup(canvasDark);
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>

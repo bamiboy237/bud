@@ -8,24 +8,18 @@ use crate::{
     schema::{PhotoEntry, bounded, safe_rel_path},
     state::{State, items, string},
     theme::{
-        CARD_HEAD, CHEVRON, ICON_BACK, ICON_CALENDAR, ICON_CHECK_CIRCLE, ICON_CLOSE, ICON_IMAGE,
-        ICON_LOCK, ICON_USER, LABEL, META, MICRO, Theme, action, button, card, copy_icon,
-        ghost_icon, hairline, icon, inline, input, label, paragraph,
+        CARD_HEAD, ICON_USER, LABEL, META, MICRO, Theme, action, button, card, catalog_ghost_icon,
+        catalog_icon, copy_icon, hairline, icon, inline, input, label, paragraph,
     },
 };
 
-fn heading(symbol: &str, title: &str, t: Theme) -> El {
-    row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .child(icon(symbol, t.secondary))
-        .child(
-            label(title, CARD_HEAD, t.ink)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere(),
-        )
+fn heading(symbol: El, title: &str, t: Theme) -> El {
+    row().w_full().items_center().gap(8.0).child(symbol).child(
+        label(title, CARD_HEAD, t.ink)
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap_anywhere(),
+    )
 }
 
 fn panel(id: &str, t: Theme) -> El {
@@ -57,7 +51,7 @@ fn calendar_tile(date: Option<DateTime<chrono::FixedOffset>>, t: Theme) -> El {
             .center()
             .radius(8.0)
             .fill(t.fill)
-            .child(icon(ICON_CALENDAR, t.secondary));
+            .child(catalog_icon("calendar", t.icon.md, t.secondary));
     };
     col()
         .size(32.0, 32.0)
@@ -237,11 +231,7 @@ fn contact(s: &State, item: &Value, t: Theme) -> Option<El> {
                     .child(label(initials, META, t.secondary)),
             )
             .child(copy)
-            .child(
-                icon(CHEVRON, t.secondary)
-                    .size(14.0, 14.0)
-                    .rotate(-std::f32::consts::FRAC_PI_2),
-            );
+            .child(catalog_icon("chevron-right", 14.0, t.secondary));
         body = body.child(answer_button(
             choice,
             s,
@@ -558,10 +548,10 @@ fn event(s: &State, item: &Value, t: Theme) -> Option<El> {
                     .justify_end()
                     .gap(8.0)
                     .child(
-                        ghost_icon(
+                        catalog_ghost_icon(
                             format!("time-back-{id}"),
                             "Back to proposed event",
-                            ICON_BACK,
+                            "chevron-left",
                             t,
                         )
                         .disabled(s.busy)
@@ -627,7 +617,17 @@ pub fn receipt(s: &State, receipt: &Value, t: Theme) -> Option<El> {
         .max_w(400.0)
         .gap(8.0)
         .child(heading(
-            if denied { ICON_LOCK } else { ICON_CHECK_CIRCLE },
+            if denied {
+                catalog_icon("lock", t.icon.md, t.secondary)
+            } else {
+                crate::theme::confirmed_receipt_icon(
+                    s,
+                    &format!("receipt-{id}"),
+                    t.icon.md,
+                    t.good,
+                    t,
+                )
+            },
             title,
             t,
         ));
@@ -705,7 +705,11 @@ pub fn photo_handoff(
                 .max_w(432.0)
                 .padding(10.0)
                 .gap(8.0)
-                .child(heading(ICON_IMAGE, "Nothing was sent", t))
+                .child(heading(
+                    catalog_icon("image", t.icon.md, t.secondary),
+                    "Nothing was sent",
+                    t,
+                ))
                 .child(review);
         }
         return review;
@@ -720,7 +724,11 @@ pub fn photo_handoff(
         .radius(13.0)
         .padding(10.0)
         .gap(7.0)
-        .child(heading(ICON_USER, &format!("Share {count} manually"), t))
+        .child(heading(
+            icon(ICON_USER, t.secondary),
+            &format!("Share {count} manually"),
+            t,
+        ))
         .child(
             input(s, recipient.clone(), "Recipient", t)
                 .single_line()
@@ -747,7 +755,7 @@ pub fn photo_handoff(
                     .gap(6.0)
                     .radius(6.0)
                     .fill(t.well)
-                    .child(icon(ICON_IMAGE, t.secondary))
+                    .child(catalog_icon("image", t.icon.md, t.secondary))
                     .child(label(name, META, t.secondary).max_w(110.0).truncate_fade()),
             );
         }
@@ -766,9 +774,7 @@ pub fn photo_handoff(
         ))
         .child(hairline(t));
     let copied = format!("{key}-copy");
-    if s.copied_block.as_ref() == Some(&copied) {
-        body = body.child(label("Caption copied", META, t.secondary));
-    }
+    let cancel_copy = copied.clone();
     let fields = [recipient, channel, caption.clone()];
     body.child(
         row()
@@ -777,23 +783,18 @@ pub fn photo_handoff(
             .justify_end()
             .gap(8.0)
             .child(
-                ghost_icon(
-                    format!("{key}-cancel"),
-                    "Cancel photo handoff",
-                    ICON_CLOSE,
-                    t,
-                )
-                .on_press(move |st: &mut State| {
-                    st.flags.remove(&open);
-                    st.flags.insert(format!("{open}-cancelled"));
-                    for field in &fields {
-                        st.fields.remove(field);
-                    }
-                    st.copied_block = None;
-                }),
+                catalog_ghost_icon(format!("{key}-cancel"), "Cancel photo handoff", "x", t)
+                    .on_press(move |st: &mut State| {
+                        st.flags.remove(&open);
+                        st.flags.insert(format!("{open}-cancelled"));
+                        for field in &fields {
+                            st.fields.remove(field);
+                        }
+                        st.clear_copied(&cancel_copy);
+                    }),
             )
             .child(
-                copy_icon(s.copied_block.as_ref() == Some(&copied), "Copy caption", t)
+                copy_icon(s, &copied, "Copy caption", t)
                     .key(copied.clone())
                     .disabled(paths.is_empty() || s.field(&caption).is_empty())
                     .on_press(move |st: &mut State, tx: &mut Tx| {

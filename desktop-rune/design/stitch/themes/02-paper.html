@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>02 · Theme 2 — Paper (Light &amp; Dark)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">THEME 02 / 03</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Paper</h1>
+          <span class="text-body-sm text-light-on-surface-variant">High-Contrast Crisp Editorial · Pure white vellum, deep graphite &amp; sharp hairlines</span>
+        </div>
+      </div>
+      <span class="font-mono text-mono-md text-light-on-surface-variant px-2.5 py-1 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">Editorial · High Contrast</span>
+    </header>
+
+    <!-- Dual Appearance Grid -->
+    <section class="grid grid-cols-2 gap-4 flex-1 min-h-0">
+
+      <!-- LIGHT APPEARANCE -->
+      <div class="rounded-lg border border-black/15 bg-[#F8F8F6] p-3.5 flex flex-col gap-3 min-h-0">
+        <div class="flex items-center justify-between shrink-0">
+          <span class="font-label text-label-md text-[#181816]">Paper · Light</span>
+          <span class="font-mono text-mono-md text-[#52524E]">Canvas #FFFFFF · Primary #1F1F1C</span>
+        </div>
+
+        <!-- Semantic Token Strip -->
+        <div class="grid grid-cols-3 gap-2 shrink-0">
+          <div class="rounded-md bg-[#FFFFFF] border border-black/10 p-2">
+            <div class="font-label text-label-sm text-[#52524E] mb-1.5">Surface Ladder</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#F4F4F1] border border-black/10"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Rail</div></div>
+              <div><div class="h-5 rounded-sm bg-[#FFFFFF] border border-black/10"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Canvas</div></div>
+              <div><div class="h-5 rounded-sm bg-[#F8F8F6] border border-black/10"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Inset</div></div>
+              <div><div class="h-5 rounded-sm bg-[#FFFFFF] border border-black/20"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Sheet</div></div>
+            </div>
+          </div>
+
+          <div class="rounded-md bg-[#FFFFFF] border border-black/10 p-2">
+            <div class="font-label text-label-sm text-[#52524E] mb-1.5">4-Tier Ink</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#181816]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">1st</div></div>
+              <div><div class="h-5 rounded-sm bg-[#52524E]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">2nd</div></div>
+              <div><div class="h-5 rounded-sm bg-[#787872]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">3rd</div></div>
+              <div><div class="h-5 rounded-sm bg-[#B5B5AE]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Off</div></div>
+            </div>
+          </div>
+
+          <div class="rounded-md bg-[#FFFFFF] border border-black/10 p-2">
+            <div class="font-label text-label-sm text-[#52524E] mb-1.5">Accent &amp; Status</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#1F1F1C]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">CTA</div></div>
+              <div><div class="h-5 rounded-sm bg-[#3A5A40]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">OK</div></div>
+              <div><div class="h-5 rounded-sm bg-[#8A6220]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Warn</div></div>
+              <div><div class="h-5 rounded-sm bg-[#9E3B3B]"></div><div class="font-mono text-[10px] text-[#52524E] mt-0.5 truncate">Dest</div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mini Bud App Preview (Light) -->
+        <div class="flex-1 min-h-0 rounded-lg border border-[#181816]/15 bg-[#FFFFFF] overflow-hidden flex">
+          <aside class="w-[148px] bg-[#F4F4F1] border-r border-[#181816]/10 p-2.5 flex flex-col justify-between shrink-0">
+            <div>
+              <div class="flex items-center gap-1.5 mb-3 px-1">
+                <span class="w-2.5 h-2.5 rounded-full bg-[#B87A7A]"></span>
+                <span class="w-2.5 h-2.5 rounded-full bg-[#C2A878]"></span>
+                <span class="w-2.5 h-2.5 rounded-full bg-[#7E967E]"></span>
+              </div>
+              <nav class="flex flex-col gap-0.5 text-[12px]">
+                <div class="px-2 py-1 rounded text-[#52524E]">Home</div>
+                <div class="px-2 py-1 rounded text-[#52524E]">Chat</div>
+                <div class="px-2 py-1 rounded text-[#52524E]">Routines</div>
+                <div class="px-2 py-1 rounded bg-[#E6E6E1] text-[#181816] font-medium">Settings</div>
+              </nav>
+            </div>
+            <div class="px-2 py-1 rounded bg-[#FFFFFF] border border-[#181816]/12 flex items-center justify-between text-[11px] text-[#52524E]">
+              <span>Search</span>
+              <span class="font-mono">⌘K</span>
+            </div>
+          </aside>
+
+          <div class="flex-1 p-3 flex flex-col justify-between gap-2.5 min-w-0 bg-[#FFFFFF]">
+            <div class="rounded-md bg-[#F8F8F6] border border-[#181816]/12 divide-y divide-[#181816]/10">
+              <div class="px-2.5 py-2 flex items-center justify-between">
+                <div>
+                  <div class="text-[12px] font-medium text-[#181816]">Confirm before sending</div>
+                  <div class="text-[11px] text-[#52524E]">Review recipients and attachments</div>
+                </div>
+                <div class="w-7 h-4 rounded-full bg-[#1F1F1C] p-0.5 flex justify-end items-center"><span class="w-3 h-3 rounded-full bg-[#FFFFFF]"></span></div>
+              </div>
+              <div class="px-2.5 py-2 flex items-center justify-between">
+                <span class="text-[12px] text-[#181816]">Voice activation</span>
+                <span class="text-[11px] text-[#52524E]">“Hey Bud”</span>
+              </div>
+            </div>
+
+            <div class="rounded-md bg-[#FFFFFF] border border-[#181816]/20 p-2.5 shadow-[0_1px_2px_rgba(0,0,0,0.04)]">
+              <div class="flex items-center justify-between mb-1">
+                <span class="text-[12px] font-semibold text-[#181816]">Send 6 photos to Alex Chen</span>
+                <span class="font-mono text-[10px] text-[#3A5A40] bg-[#3A5A40]/10 px-1.5 py-0.5 rounded">Messages</span>
+              </div>
+              <p class="text-[11px] text-[#52524E] mb-2">“Here are the photos from Saturday’s walk.”</p>
+              <div class="flex items-center justify-end gap-2">
+                <span class="text-[11px] text-[#52524E] px-2 py-1">Cancel</span>
+                <span class="text-[11px] font-medium bg-[#1F1F1C] text-[#FFFFFF] px-2.5 py-1 rounded">Send 6 photos</span>
+              </div>
+            </div>
+
+            <div class="rounded-md bg-[#FFFFFF] border border-[#181816]/18 px-2.5 py-1.5 flex items-center justify-between">
+              <span class="text-[12px] text-[#52524E]">Ask Bud anything…</span>
+              <span class="font-mono text-[10px] text-[#52524E] bg-[#F4F4F1] px-1.5 py-0.5 rounded border border-[#181816]/12">⌘⏎</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- DARK APPEARANCE -->
+      <div class="rounded-lg border border-white/15 bg-[#111110] p-3.5 flex flex-col gap-3 min-h-0">
+        <div class="flex items-center justify-between shrink-0">
+          <span class="font-label text-label-md text-[#F5F5F2]">Paper · Dark</span>
+          <span class="font-mono text-mono-md text-[#B0B0AA]">Canvas #0B0B0A · Primary #EFECE6</span>
+        </div>
+
+        <!-- Semantic Token Strip -->
+        <div class="grid grid-cols-3 gap-2 shrink-0">
+          <div class="rounded-md bg-[#171715] border border-white/10 p-2">
+            <div class="font-label text-label-sm text-[#B0B0AA] mb-1.5">Surface Ladder</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#111110] border border-white/10"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Rail</div></div>
+              <div><div class="h-5 rounded-sm bg-[#0B0B0A] border border-white/10"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Canvas</div></div>
+              <div><div class="h-5 rounded-sm bg-[#171715] border border-white/10"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Inset</div></div>
+              <div><div class="h-5 rounded-sm bg-[#1E1E1C] border border-white/10"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Sheet</div></div>
+            </div>
+          </div>
+
+          <div class="rounded-md bg-[#171715] border border-white/10 p-2">
+            <div class="font-label text-label-sm text-[#B0B0AA] mb-1.5">4-Tier Ink</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#F5F5F2]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">1st</div></div>
+              <div><div class="h-5 rounded-sm bg-[#B0B0AA]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">2nd</div></div>
+              <div><div class="h-5 rounded-sm bg-[#767670]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">3rd</div></div>
+              <div><div class="h-5 rounded-sm bg-[#464642]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Off</div></div>
+            </div>
+          </div>
+
+          <div class="rounded-md bg-[#171715] border border-white/10 p-2">
+            <div class="font-label text-label-sm text-[#B0B0AA] mb-1.5">Accent &amp; Status</div>
+            <div class="grid grid-cols-4 gap-1">
+              <div><div class="h-5 rounded-sm bg-[#EFECE6]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">CTA</div></div>
+              <div><div class="h-5 rounded-sm bg-[#7FA886]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">OK</div></div>
+              <div><div class="h-5 rounded-sm bg-[#CFA65C]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Warn</div></div>
+              <div><div class="h-5 rounded-sm bg-[#D98484]"></div><div class="font-mono text-[10px] text-[#B0B0AA] mt-0.5 truncate">Dest</div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mini Bud App Preview (Dark) -->
+        <div class="flex-1 min-h-0 rounded-lg border border-white/12 bg-[#0B0B0A] overflow-hidden flex">
+          <aside class="w-[148px] bg-[#111110] border-r border-white/10 p-2.5 flex flex-col justify-between shrink-0">
+            <div>
+              <div class="flex items-center gap-1.5 mb-3 px-1">
+                <span class="w-2.5 h-2.5 rounded-full bg-[#B87A7A]/85"></span>
+                <span class="w-2.5 h-2.5 rounded-full bg-[#C2A878]/85"></span>
+                <span class="w-2.5 h-2.5 rounded-full bg-[#7E967E]/85"></span>
+              </div>
+              <nav class="flex flex-col gap-0.5 text-[12px]">
+                <div class="px-2 py-1 rounded text-[#B0B0AA]">Home</div>
+                <div class="px-2 py-1 rounded text-[#B0B0AA]">Chat</div>
+                <div class="px-2 py-1 rounded text-[#B0B0AA]">Routines</div>
+                <div class="px-2 py-1 rounded bg-[#252522] text-[#F5F5F2] font-medium">Settings</div>
+              </nav>
+            </div>
+            <div class="px-2 py-1 rounded bg-[#171715] border border-white/10 flex items-center justify-between text-[11px] text-[#9A9A94]">
+              <span>Search</span>
+              <span class="font-mono">⌘K</span>
+            </div>
+          </aside>
+
+          <div class="flex-1 p-3 flex flex-col justify-between gap-2.5 min-w-0 bg-[#0B0B0A]">
+            <div class="rounded-md bg-[#171715] border border-white/10 divide-y divide-white/10">
+              <div class="px-2.5 py-2 flex items-center justify-between">
+                <div>
+                  <div class="text-[12px] font-medium text-[#F5F5F2]">Confirm before sending</div>
+                  <div class="text-[11px] text-[#B0B0AA]">Review recipients and attachments</div>
+                </div>
+                <div class="w-7 h-4 rounded-full bg-[#EFECE6] p-0.5 flex justify-end items-center"><span class="w-3 h-3 rounded-full bg-[#111110]"></span></div>
+              </div>
+              <div class="px-2.5 py-2 flex items-center justify-between">
+                <span class="text-[12px] text-[#F5F5F2]">Voice activation</span>
+                <span class="text-[11px] text-[#9A9A94]">“Hey Bud”</span>
+              </div>
+            </div>
+
+            <div class="rounded-md bg-[#1E1E1C] border border-white/15 p-2.5">
+              <div class="flex items-center justify-between mb-1">
+                <span class="text-[12px] font-semibold text-[#F5F5F2]">Send 6 photos to Alex Chen</span>
+                <span class="font-mono text-[10px] text-[#7FA886] bg-[#7FA886]/15 px-1.5 py-0.5 rounded">Messages</span>
+              </div>
+              <p class="text-[11px] text-[#B0B0AA] mb-2">“Here are the photos from Saturday’s walk.”</p>
+              <div class="flex items-center justify-end gap-2">
+                <span class="text-[11px] text-[#B0B0AA] px-2 py-1">Cancel</span>
+                <span class="text-[11px] font-medium bg-[#EFECE6] text-[#111110] px-2.5 py-1 rounded">Send 6 photos</span>
+              </div>
+            </div>
+
+            <div class="rounded-md bg-[#171715] border border-white/12 px-2.5 py-1.5 flex items-center justify-between">
+              <span class="text-[12px] text-[#9A9A94]">Ask Bud anything…</span>
+              <span class="font-mono text-[10px] text-[#B0B0AA] bg-[#252522] px-1.5 py-0.5 rounded border border-white/10">⌘⏎</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Footer Note -->
+    <footer class="flex items-center justify-between text-body-sm text-light-on-surface-variant pt-1 border-t border-light-outline-variant/40 shrink-0">
+      <span><strong>Character:</strong> Crisp editorial contrast for long-form reading, document drafting, and bright daylight workspaces.</span>
+      <span class="font-mono text-mono-md">Contrast: 16.4:1 primary ink</span>
+    </footer>
+
+  </main>
+</body>
+</html>

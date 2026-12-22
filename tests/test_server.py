@@ -35,6 +35,7 @@ class ServerProcess:
         accounts: bool = False,
         hold_model: bool = False,
         hold_external_exec: bool = False,
+        preview: bool = False,
     ):
         self.root = root.resolve()
         self.data = self.root / "data"
@@ -42,6 +43,7 @@ class ServerProcess:
         self.accounts = accounts
         self.hold_model = hold_model
         self.hold_external_exec = hold_external_exec
+        self.preview = preview
         self.process = None
         self.client = None
         self.last_snapshot = None
@@ -72,6 +74,8 @@ class ServerProcess:
             }
             if self.accounts:
                 env["BUD_TEST_ACCOUNTS"] = "1"
+            if self.preview:
+                env["BUD_TEST_PREVIEW"] = "1"
             if self.hold_model:
                 env["BUD_HOLD_MODEL"] = "1"
             if self.hold_external_exec:
@@ -217,6 +221,7 @@ def running(
     accounts: bool = False,
     hold_model: bool = False,
     hold_external_exec: bool = False,
+    preview: bool = False,
 ):
     process = ServerProcess(
         root,
@@ -224,6 +229,7 @@ def running(
         accounts=accounts,
         hold_model=hold_model,
         hold_external_exec=hold_external_exec,
+        preview=preview,
     )
     try:
         yield process.start()

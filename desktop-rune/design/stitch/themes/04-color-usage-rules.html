@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>04 · Color Usage &amp; Rules Spec — Bud Design System</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-6 gap-4 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">SPEC 04 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Color Usage &amp; Rules</h1>
+          <span class="text-body-sm text-light-on-surface-variant">Tonal hierarchy, hairline borders, single-CTA restraint &amp; semantic status</span>
+        </div>
+      </div>
+      <span class="font-mono text-mono-md text-light-on-surface-variant px-2.5 py-1 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">Applies to Studio · Paper · Stone</span>
+    </header>
+
+    <!-- 2x2 Spec Grid -->
+    <section class="grid grid-cols-2 grid-rows-2 gap-4 flex-1 min-h-0">
+
+      <!-- 1. 4-Tier Ink Ramp -->
+      <div class="rounded-lg border border-light-outline-variant/60 bg-light-surface-container-low p-4 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h2 class="font-title text-title-md text-light-on-surface">1. Four-Tier Ink Ramp</h2>
+            <span class="font-mono text-mono-md text-light-on-surface-variant">Opacity &amp; Contrast</span>
+          </div>
+          <p class="font-body text-body-sm text-light-on-surface-variant mb-3">Hierarchy relies on calibrated ink tiers rather than font-weight jumps or colored text.</p>
+        </div>
+
+        <div class="flex flex-col gap-1.5">
+          <div class="flex items-center justify-between rounded bg-light-surface border border-light-outline-variant/40 px-3 py-1.5">
+            <div class="flex items-center gap-2.5"><span class="w-3 h-3 rounded-sm bg-[#393831]"></span><span class="text-[13px] font-medium text-[#393831]">Primary Ink</span></div>
+            <span class="text-[12px] text-light-on-surface-variant">Headings, body copy, active labels (≥10:1)</span>
+          </div>
+          <div class="flex items-center justify-between rounded bg-light-surface border border-light-outline-variant/40 px-3 py-1.5">
+            <div class="flex items-center gap-2.5"><span class="w-3 h-3 rounded-sm bg-[#66645C]"></span><span class="text-[13px] font-medium text-[#66645C]">Secondary Ink</span></div>
+            <span class="text-[12px] text-light-on-surface-variant">Descriptions, subtitles, inactive nav (≥4.8:1)</span>
+          </div>
+          <div class="flex items-center justify-between rounded bg-light-surface border border-light-outline-variant/40 px-3 py-1.5">
+            <div class="flex items-center gap-2.5"><span class="w-3 h-3 rounded-sm bg-[#828177]"></span><span class="text-[13px] font-medium text-[#393831]">Tertiary Ink</span></div>
+            <span class="text-[12px] text-light-on-surface-variant">Timestamps, placeholders, ⌘K keycaps (≥3.2:1)</span>
+          </div>
+          <div class="flex items-center justify-between rounded bg-light-surface border border-light-outline-variant/40 px-3 py-1.5">
+            <div class="flex items-center gap-2.5"><span class="w-3 h-3 rounded-sm bg-[#BCB9AF]"></span><span class="text-[13px] font-medium text-[#393831]">Disabled Ink</span></div>
+            <span class="text-[12px] text-light-on-surface-variant">Unavailable actions, muted dividers</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. Tonal Surface Elevation Ladder & Hairlines -->
+      <div class="rounded-lg border border-light-outline-variant/60 bg-light-surface-container-low p-4 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h2 class="font-title text-title-md text-light-on-surface">2. Tonal Elevation Ladder &amp; Hairlines</h2>
+            <span class="font-mono text-mono-md text-light-on-surface-variant">1px @ 12–22%</span>
+          </div>
+          <p class="font-body text-body-sm text-light-on-surface-variant mb-3">Separate planes using subtle tonal steps and hairline borders instead of heavy drop shadows.</p>
+        </div>
+
+        <div class="grid grid-cols-4 gap-2">
+          <div class="rounded-md bg-[#F1EEE4] border border-[#828177]/25 p-2.5 flex flex-col justify-between h-[112px]">
+            <span class="font-mono text-[10px] text-light-on-surface-variant">01 · RAIL</span>
+            <div>
+              <div class="text-[12px] font-medium text-light-on-surface">Sidebar</div>
+              <div class="text-[11px] text-light-on-surface-variant">Translucent 76%</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-[#FEFCFA] border border-[#828177]/25 p-2.5 flex flex-col justify-between h-[112px]">
+            <span class="font-mono text-[10px] text-light-on-surface-variant">02 · CANVAS</span>
+            <div>
+              <div class="text-[12px] font-medium text-light-on-surface">Workspace</div>
+              <div class="text-[11px] text-light-on-surface-variant">Base ground</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-[#F7F3EB] border border-[#828177]/25 p-2.5 flex flex-col justify-between h-[112px]">
+            <span class="font-mono text-[10px] text-light-on-surface-variant">03 · INSET</span>
+            <div>
+              <div class="text-[12px] font-medium text-light-on-surface">Grouped</div>
+              <div class="text-[11px] text-light-on-surface-variant">Settings &amp; lists</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-[#FFFFFF] border border-[#828177]/30 p-2.5 shadow-[0_2px_6px_rgba(57,56,49,0.06)] flex flex-col justify-between h-[112px]">
+            <span class="font-mono text-[10px] text-light-on-surface-variant">04 · SHEET</span>
+            <div>
+              <div class="text-[12px] font-medium text-light-on-surface">Elevated</div>
+              <div class="text-[11px] text-light-on-surface-variant">Approvals &amp; ⌘K</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rounded bg-light-surface border border-light-outline-variant/40 px-3 py-1.5 flex items-center justify-between text-[12px]">
+          <span class="text-light-on-surface font-medium">Hairline Border Rule</span>
+          <span class="text-light-on-surface-variant">1px solid at 18–22% (Light) / 10–14% (Dark) — never opaque black/white</span>
+        </div>
+      </div>
+
+      <!-- 3. Semantic Status Colors -->
+      <div class="rounded-lg border border-light-outline-variant/60 bg-light-surface-container-low p-4 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h2 class="font-title text-title-md text-light-on-surface">3. Semantic Status &amp; Accent Restraint</h2>
+            <span class="font-mono text-mono-md text-light-on-surface-variant">1 Primary CTA / View</span>
+          </div>
+          <p class="font-body text-body-sm text-light-on-surface-variant mb-3">Status hues carry meaning only. Never use green, amber, or red decoratively.</p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2">
+          <div class="rounded-md bg-light-surface border border-light-outline-variant/50 p-2.5 flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded bg-[#5F5F52] shrink-0"></span>
+            <div>
+              <div class="text-[12px] font-semibold text-light-on-surface">Approval / Primary</div>
+              <div class="text-[11px] text-light-on-surface-variant">Single high-intent CTA per card</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-light-surface border border-light-outline-variant/50 p-2.5 flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded bg-[#4E6A52] shrink-0"></span>
+            <div>
+              <div class="text-[12px] font-semibold text-light-on-surface">Success (Muted Sage)</div>
+              <div class="text-[11px] text-light-on-surface-variant">Verified syncs, granted access</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-light-surface border border-light-outline-variant/50 p-2.5 flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded bg-[#8C6F42] shrink-0"></span>
+            <div>
+              <div class="text-[12px] font-semibold text-light-on-surface">Warning (Warm Bronze)</div>
+              <div class="text-[11px] text-light-on-surface-variant">Needs attention, paused state</div>
+            </div>
+          </div>
+          <div class="rounded-md bg-light-surface border border-light-outline-variant/50 p-2.5 flex items-center gap-2.5">
+            <span class="w-7 h-7 rounded bg-[#8D5555] shrink-0"></span>
+            <div>
+              <div class="text-[12px] font-semibold text-light-on-surface">Destructive (Dusty Rose)</div>
+              <div class="text-[11px] text-light-on-surface-variant">Move to Trash, revoke access</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Explicit Do / Don't Examples -->
+      <div class="rounded-lg border border-light-outline-variant/60 bg-light-surface-container-low p-4 flex flex-col justify-between">
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h2 class="font-title text-title-md text-light-on-surface">4. Do / Don’t Examples</h2>
+            <span class="font-mono text-mono-md text-light-on-surface-variant">Craft Guardrails</span>
+          </div>
+          <p class="font-body text-body-sm text-light-on-surface-variant mb-3">Keep action cards calm, scannable, and free of competing accents or harsh borders.</p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3">
+          <!-- DO -->
+          <div class="rounded-md bg-light-surface border border-[#4E6A52]/40 p-3 flex flex-col justify-between gap-2">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-[11px] font-semibold text-[#4E6A52]">DO · Single CTA &amp; Tonal Step</span>
+            </div>
+            <div class="rounded bg-[#FFFFFF] border border-[#828177]/25 p-2.5">
+              <div class="text-[12px] font-medium text-[#393831]">Move 86 files to Archive</div>
+              <div class="text-[11px] text-[#66645C] mt-0.5 mb-2">Downloads → Archive/2026</div>
+              <div class="flex items-center justify-end gap-2">
+                <span class="text-[11px] text-[#66645C] px-2 py-0.5">Cancel</span>
+                <span class="text-[11px] font-medium bg-[#5F5F52] text-[#FAF8E7] px-2.5 py-1 rounded">Move 86 files</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- DON'T -->
+          <div class="rounded-md bg-light-surface border border-[#8D5555]/40 p-3 flex flex-col justify-between gap-2">
+            <div class="flex items-center justify-between">
+              <span class="font-mono text-[11px] font-semibold text-[#8D5555]">DON’T · Competing Accents</span>
+            </div>
+            <div class="rounded bg-[#FFFFFF] border-2 border-[#393831] p-2.5 shadow-[0_8px_20px_rgba(0,0,0,0.22)]">
+              <div class="text-[12px] font-medium text-[#000000]">Move 86 files to Archive</div>
+              <div class="text-[11px] text-[#66645C] mt-0.5 mb-2">Downloads → Archive/2026</div>
+              <div class="flex items-center justify-end gap-1.5">
+                <span class="text-[11px] font-medium bg-[#8D5555] text-white px-2 py-1 rounded">Cancel</span>
+                <span class="text-[11px] font-medium bg-[#4E6A52] text-white px-2 py-1 rounded">Approve</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- Footer Note -->
+    <footer class="flex items-center justify-between text-body-sm text-light-on-surface-variant pt-1 border-t border-light-outline-variant/40 shrink-0">
+      <span><strong>Core Principle:</strong> Let typography and tonal surface steps carry hierarchy; reserve filled color for the one action that matters.</span>
+      <span class="font-mono text-mono-md">Zero pure #000000 · Zero neon</span>
+    </footer>
+
+  </main>
+</body>
+</html>

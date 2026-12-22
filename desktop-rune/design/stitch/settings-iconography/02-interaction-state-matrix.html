@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1280, initial-scale=1.0" />
+  <title>02 · Interaction State Matrix (Studio · Paper · Stone)</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="../design-systems/macos-native/tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1280px;
+      height: 800px;
+      overflow: hidden;
+      background: #F1EEE4;
+      font-family: "Instrument Sans", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-light-surface-container-high text-light-on-surface">
+  <main class="w-[1280px] h-[800px] bg-light-surface border border-light-outline-variant/60 flex flex-col justify-between p-5 gap-3 overflow-hidden">
+
+    <!-- Header -->
+    <header class="flex items-center justify-between gap-4 shrink-0">
+      <div class="flex items-baseline gap-3 min-w-0">
+        <span class="font-mono text-mono-md text-light-on-surface-variant px-2 py-0.5 rounded bg-light-surface-container border border-light-outline-variant/60 shrink-0">ICON 02 / 04</span>
+        <div class="flex items-baseline gap-2.5 min-w-0">
+          <h1 class="font-headline text-headline-md text-light-on-surface tracking-tight">Interaction State Matrix</h1>
+          <span class="text-body-sm text-light-on-surface-variant">7 states across Studio, Paper &amp; Stone · 32×32pt hit target · Zero layout shift</span>
+        </div>
+      </div>
+
+      <!-- Live Light / Dark Switcher -->
+      <div class="flex items-center rounded-md bg-light-surface-container border border-light-outline-variant/60 p-0.5 shrink-0">
+        <button id="btnLight" type="button" class="h-6 px-3 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50">Light</button>
+        <button id="btnDark" type="button" class="h-6 px-3 rounded font-label text-label-sm text-light-on-surface-variant">Dark</button>
+      </div>
+    </header>
+
+    <!-- 3-Column Theme Matrix -->
+    <section id="matrixGrid" class="grid grid-cols-3 gap-4 flex-1 min-h-0">
+      <!-- Populated by inline script -->
+    </section>
+
+    <!-- Bottom Hit-Target Anatomy & Zero Layout Shift Proof -->
+    <footer class="rounded-lg bg-light-surface-container border border-light-outline-variant/60 px-4 py-2.5 flex items-center justify-between gap-6 shrink-0">
+      <div class="flex items-center gap-4">
+        <div class="relative w-10 h-10 rounded-md border border-dashed border-light-primary/60 bg-light-surface-container-lowest flex items-center justify-center shrink-0">
+          <div class="w-5 h-5 border border-light-outline-variant/80 rounded-sm flex items-center justify-center">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#393831" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+          </div>
+        </div>
+        <div>
+          <div class="font-label text-label-md text-light-on-surface">Fixed 32×32pt Hit Target · 16×16pt Optical Glyph</div>
+          <p class="text-[12px] text-light-on-surface-variant">Focus rings use <span class="font-mono">1.5pt inset</span> (<span class="font-mono">outline-offset: -1.5px</span>) and tonal fills stay inside the 32×32pt box — zero sibling reflow.</p>
+        </div>
+      </div>
+      <span class="font-mono text-mono-md text-light-on-surface-variant shrink-0">Hover 100ms · Press scale(0.96)</span>
+    </footer>
+
+  </main>
+
+  <script>
+    (function () {
+      const SVG_CHECK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>';
+      const SVG_CIRCLE_CHECK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></svg>';
+      const SVG_CIRCLE_X = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>';
+      const SVG_PENCIL = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></svg>';
+
+      const THEMES = {
+        light: [
+          {
+            name: 'Studio · Light',
+            sub: 'Warm Neutral Default',
+            cardBg: '#FEFCFA',
+            rowBg: '#F7F3EB',
+            border: 'rgba(130, 129, 119, 0.25)',
+            primary: '#393831',
+            secondary: '#66645C',
+            disabled: '#BCB9AF',
+            hoverBg: '#EFECE2',
+            pressBg: '#E5E2D6',
+            ring: '#5F5F52',
+            success: '#4E6A52',
+            successBg: 'rgba(78, 106, 82, 0.12)',
+            error: '#8D5555',
+            errorBg: 'rgba(141, 85, 85, 0.12)'
+          },
+          {
+            name: 'Paper · Light',
+            sub: 'High-Contrast Editorial',
+            cardBg: '#FFFFFF',
+            rowBg: '#F8F8F6',
+            border: 'rgba(24, 24, 22, 0.15)',
+            primary: '#181816',
+            secondary: '#52524E',
+            disabled: '#B5B5AE',
+            hoverBg: '#EFECE6',
+            pressBg: '#E4E2DC',
+            ring: '#1F1F1C',
+            success: '#3A5A40',
+            successBg: 'rgba(58, 90, 64, 0.12)',
+            error: '#9E3B3B',
+            errorBg: 'rgba(158, 59, 59, 0.12)'
+          },
+          {
+            name: 'Stone · Light',
+            sub: 'Cool Minimalist Slate',
+            cardBg: '#F8FAFC',
+            rowBg: '#F1F4F7',
+            border: 'rgba(71, 85, 105, 0.18)',
+            primary: '#1E242B',
+            secondary: '#525D6A',
+            disabled: '#B0B9C3',
+            hoverBg: '#E6EBF0',
+            pressBg: '#DCE2E8',
+            ring: '#3B4958',
+            success: '#42685B',
+            successBg: 'rgba(66, 104, 91, 0.12)',
+            error: '#964E54',
+            errorBg: 'rgba(150, 78, 84, 0.12)'
+          }
+        ],
+        dark: [
+          {
+            name: 'Studio · Dark',
+            sub: 'Umber Charcoal',
+            cardBg: '#0F0E0C',
+            rowBg: '#1A1A15',
+            border: 'rgba(233, 229, 218, 0.14)',
+            primary: '#E9E5DA',
+            secondary: '#AEABA1',
+            disabled: '#5A5950',
+            hoverBg: '#27261F',
+            pressBg: '#323128',
+            ring: '#C8C7B7',
+            success: '#96BA9A',
+            successBg: 'rgba(126, 158, 130, 0.18)',
+            error: '#CE8D8D',
+            errorBg: 'rgba(206, 141, 141, 0.18)'
+          },
+          {
+            name: 'Paper · Dark',
+            sub: 'Deep Graphite',
+            cardBg: '#0B0B0A',
+            rowBg: '#171715',
+            border: 'rgba(255, 255, 255, 0.14)',
+            primary: '#F5F5F2',
+            secondary: '#B0B0AA',
+            disabled: '#585852',
+            hoverBg: '#252522',
+            pressBg: '#30302C',
+            ring: '#EFECE6',
+            success: '#8FB896',
+            successBg: 'rgba(127, 168, 134, 0.18)',
+            error: '#D98484',
+            errorBg: 'rgba(217, 132, 132, 0.18)'
+          },
+          {
+            name: 'Stone · Dark',
+            sub: 'Cool Slate Dark',
+            cardBg: '#0C0E11',
+            rowBg: '#161A20',
+            border: 'rgba(226, 232, 240, 0.14)',
+            primary: '#E4E9EF',
+            secondary: '#9DA7B3',
+            disabled: '#525C68',
+            hoverBg: '#232932',
+            pressBg: '#2D343F',
+            ring: '#C2CCD6',
+            success: '#8FB8A9',
+            successBg: 'rgba(117, 159, 144, 0.18)',
+            error: '#CC858B',
+            errorBg: 'rgba(204, 133, 139, 0.18)'
+          }
+        ]
+      };
+
+      const STATES = [
+        { key: 'resting', label: '1. Resting', desc: 'Secondary ink, no fill', icon: SVG_PENCIL },
+        { key: 'hover', label: '2. Hover', desc: 'Primary ink + tonal fill', icon: SVG_PENCIL },
+        { key: 'pressed', label: '3. Pressed', desc: 'Deeper fill + scale(0.96)', icon: SVG_PENCIL },
+        { key: 'focus', label: '4. Focus-Visible', desc: '1.5pt inset ring', icon: SVG_PENCIL },
+        { key: 'disabled', label: '5. Disabled', desc: 'Muted ink, no pointer', icon: SVG_PENCIL },
+        { key: 'confirmed', label: '6. Confirmed', desc: 'Sage semantic token', icon: SVG_CIRCLE_CHECK },
+        { key: 'error', label: '7. Error', desc: 'Dusty-rose semantic token', icon: SVG_CIRCLE_X }
+      ];
+
+      const matrixGrid = document.getElementById('matrixGrid');
+      const btnLight = document.getElementById('btnLight');
+      const btnDark = document.getElementById('btnDark');
+
+      let currentMode = 'light';
+
+      function getHitStyle(t, stateKey) {
+        switch (stateKey) {
+          case 'resting':
+            return `color: ${t.secondary}; background: transparent;`;
+          case 'hover':
+            return `color: ${t.primary}; background: ${t.hoverBg};`;
+          case 'pressed':
+            return `color: ${t.primary}; background: ${t.pressBg}; transform: scale(0.96);`;
+          case 'focus':
+            return `color: ${t.primary}; background: ${t.hoverBg}; outline: 1.5px solid ${t.ring}; outline-offset: -1.5px;`;
+          case 'disabled':
+            return `color: ${t.disabled}; background: transparent; opacity: 0.65;`;
+          case 'confirmed':
+            return `color: ${t.success}; background: ${t.successBg};`;
+          case 'error':
+            return `color: ${t.error}; background: ${t.errorBg};`;
+        }
+      }
+
+      function render() {
+        matrixGrid.innerHTML = '';
+        THEMES[currentMode].forEach((t) => {
+          const col = document.createElement('div');
+          col.className = 'rounded-lg p-3.5 flex flex-col justify-between min-h-0';
+          col.style.cssText = `background: ${t.cardBg}; border: 1px solid ${t.border};`;
+
+          const header = `
+            <div class="flex items-center justify-between pb-2 mb-1" style="border-bottom: 1px solid ${t.border};">
+              <div>
+                <div class="text-[14px] font-semibold" style="color: ${t.primary};">${t.name}</div>
+                <div class="text-[11px]" style="color: ${t.secondary};">${t.sub}</div>
+              </div>
+              <span class="font-mono text-[10px] px-2 py-0.5 rounded" style="color: ${t.secondary}; background: ${t.rowBg}; border: 1px solid ${t.border};">32×32pt</span>
+            </div>
+          `;
+
+          const rows = STATES.map((s) => `
+            <div class="flex items-center justify-between rounded-md px-2.5 py-1.5" style="background: ${t.rowBg}; border: 1px solid ${t.border};">
+              <div>
+                <div class="text-[12px] font-medium" style="color: ${t.primary};">${s.label}</div>
+                <div class="text-[11px]" style="color: ${t.secondary};">${s.desc}</div>
+              </div>
+              <div class="w-8 h-8 rounded-md flex items-center justify-center shrink-0" style="${getHitStyle(t, s.key)}">
+                ${s.icon}
+              </div>
+            </div>
+          `).join('');
+
+          col.innerHTML = header + `<div class="flex flex-col gap-1.5 flex-1 justify-between">${rows}</div>`;
+          matrixGrid.appendChild(col);
+        });
+      }
+
+      btnLight.addEventListener('click', () => {
+        currentMode = 'light';
+        btnLight.className = 'h-6 px-3 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50';
+        btnDark.className = 'h-6 px-3 rounded font-label text-label-sm text-light-on-surface-variant';
+        render();
+      });
+
+      btnDark.addEventListener('click', () => {
+        currentMode = 'dark';
+        btnDark.className = 'h-6 px-3 rounded font-label text-label-sm bg-light-surface-container-lowest text-light-on-surface border border-light-outline-variant/50';
+        btnLight.className = 'h-6 px-3 rounded font-label text-label-sm text-light-on-surface-variant';
+        render();
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

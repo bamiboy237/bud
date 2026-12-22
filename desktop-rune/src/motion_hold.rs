@@ -41,6 +41,7 @@ pub struct Guard {
     key: String,
     revision: String,
     request: Value,
+    mail_edit: Option<Value>,
 }
 
 impl Guard {
@@ -51,13 +52,19 @@ impl Guard {
             key: key.to_owned(),
             revision: revision.to_owned(),
             request: request.clone(),
+            mail_edit: None,
         }
     }
 
-    fn is_current(&self, s: &State) -> bool {
+    pub fn with_mail_edit(mut self, edit: Option<Value>) -> Self {
+        self.mail_edit = edit;
+        self
+    }
+
+    pub(crate) fn is_current(&self, s: &State) -> bool {
         self.session == s.session
             && self.page == s.page
-            && crate::cards::can_approve(s, &self.request)
+            && crate::cards::can_approve_with_edit(s, &self.request, self.mail_edit.as_ref())
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -73,6 +80,18 @@ impl Hold {
         self.active.take().is_some()
     }
 
+    pub(crate) fn invalidate_pending(&mut self, pending: &[Value]) -> bool {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| !pending.contains(&a.guard.request))
+        {
+            self.clear()
+        } else {
+            false
+        }
+    }
+
     fn clear_guard(&mut self, guard: &Guard, tx: &mut Tx) {
         if self.active.as_ref().is_some_and(|a| a.guard.matches(guard)) {
             self.clear();
@@ -86,13 +105,15 @@ impl Hold {
 /// Native recognition is necessary, and the exact same request must still be active.
 /// Consuming the active gesture also precludes repeated approvals.
 pub fn complete(s: &mut State, guard: &Guard) -> bool {
-    let matches = s
-        .approval_hold
-        .active
-        .as_ref()
-        .is_some_and(|active| active.guard.matches(guard) && active.guard.is_current(s));
+    let Some(active) = s.approval_hold.active.as_ref() else {
+        return false;
+    };
+    if !active.guard.matches(guard) {
+        return false;
+    }
+    let current = active.guard.is_current(s);
     s.approval_hold.clear();
-    matches
+    current
 }
 
 fn within(p: PointerEvent) -> bool {
@@ -121,8 +142,8 @@ pub fn control(s: &State, t: Theme, title: &str, visible: &str, guard: &Guard) -
         .min_w(44.0)
         .px(10.0)
         .radius(t.radius.md)
-        .fill(t.primary)
-        .border(1.0, t.primary)
+        .fill(if enabled { t.primary } else { t.send_idle })
+        .border(1.0, if enabled { t.primary } else { t.send_idle })
         .clip_rounded(t.radius.md)
         .hover_fill(t.primary.alpha(0.90))
         .press_fill(t.primary.alpha(0.88))
@@ -200,7 +221,15 @@ pub fn control(s: &State, t: Theme, title: &str, visible: &str, guard: &Guard) -
         };
         control = control.child(fill);
     }
-    control.child(label(visible, LABEL, t.on_primary))
+    control.child(label(
+        visible,
+        LABEL,
+        if enabled {
+            t.on_primary
+        } else {
+            t.disabled_ink
+        },
+    ))
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -316,6 +345,44 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert!(!rt.state.flags.contains("clicked"));
+    }
+
+    #[test]
+    fn stale_completion_from_another_control_does_not_disarm_current_hold() {
+        let mut rt = app(false);
+        down(&mut rt);
+        let other = Guard::new(
+            &rt.state,
+            "previous-control",
+            "previous-revision",
+            &rt.state.snapshot.pending_approvals[0],
+        );
+        assert!(!complete(&mut rt.state, &other));
+        assert!(rt.state.approval_hold.active.is_some());
+        rt.frame(0.61);
+        assert!(rt.state.flags.contains("approved-once"));
+        assert!(rt.state.approval_hold.active.is_none());
+    }
+
+    #[test]
+    fn a_revised_request_disarms_even_if_the_original_returns_before_the_next_frame() {
+        let mut rt = app(false);
+        let (x, y) = down(&mut rt);
+        rt.frame(0.3);
+        assert!(rt.state.approval_hold.active.is_some());
+        rt.update(|s, _| {
+            let original = s.snapshot.pending_approvals.clone();
+            assert!(!s.approval_hold.invalidate_pending(&original));
+            let mut changed = original.clone();
+            changed[0]["args"]["body"] = json!("Changed draft");
+            assert!(s.approval_hold.invalidate_pending(&changed));
+            assert!(!s.approval_hold.invalidate_pending(&original));
+        });
+        rt.frame(0.31);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(!rt.state.flags.contains("approved-once"));
+        assert!(rt.state.approval_hold.active.is_none());
     }
 
     #[test]

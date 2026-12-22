@@ -10,9 +10,9 @@ use crate::{
     },
     state::{State, string},
     theme::{
-        CARD_HEAD, CHECK, ICON_ALERT, ICON_CHECK_CIRCLE, ICON_IMAGE, ICON_LOCK, ICON_REFRESH,
-        ICON_USER, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, action, badge, button, card,
-        dither_backdrop, dot, hairline, icon, inline, label, paragraph, section_header, space,
+        CARD_HEAD, ICON_USER, KPI, LABEL, META, MICRO, ROW_TITLE, TABULAR, Theme, action, badge,
+        button, card, catalog_icon, dither_backdrop, dot, hairline, icon, inline, label, paragraph,
+        section_header, space,
     },
 };
 
@@ -162,7 +162,7 @@ pub fn render_surface(s: &State, raw: &Value, t: Theme) -> El {
                 .radius(t.radius.md)
                 .fill(t.error.alpha(0.08))
                 .items_center()
-                .child(icon(ICON_ALERT, t.error))
+                .child(catalog_icon("circle-exclamation-point", t.icon.md, t.error))
                 .child(
                     paragraph("This result needs review.", t.error)
                         .grow(1.0)
@@ -647,7 +647,6 @@ impl RenderCtx<'_> {
         let copy_id = self.next_key("artifact");
         let open_id = format!("{copy_id}-open");
         let reveal_id = format!("{copy_id}-reveal");
-        let copied = self.state.copied_block.as_ref() == Some(&copy_id);
         let rel_copy = path.to_owned();
         let rel_open = path.to_owned();
         let rel_reveal = path.to_owned();
@@ -672,10 +671,10 @@ impl RenderCtx<'_> {
                         .gap(4.0)
                         .shrink_by(0.0)
                         .child(
-                            crate::theme::ghost_icon(
+                            crate::theme::catalog_ghost_icon(
                                 "Open",
                                 "Open file",
-                                crate::theme::ICON_OPEN,
+                                "external-link",
                                 t,
                             )
                             .key(open_id)
@@ -693,10 +692,10 @@ impl RenderCtx<'_> {
                             ),
                         )
                         .child(
-                            crate::theme::ghost_icon(
+                            crate::theme::catalog_ghost_icon(
                                 "Reveal",
                                 "Show in Finder",
-                                crate::theme::ICON_FOLDER,
+                                "folder-open",
                                 t,
                             )
                             .key(reveal_id)
@@ -714,7 +713,7 @@ impl RenderCtx<'_> {
                             ),
                         )
                         .child(
-                            crate::theme::copy_icon(copied, "Copy path", t)
+                            crate::theme::copy_icon(self.state, &copy_id, "Copy path", t)
                                 .key(copy_id.clone())
                                 .on_press(move |st: &mut State, tx: &mut Tx| {
                                     dispatch(
@@ -796,7 +795,7 @@ impl RenderCtx<'_> {
                 copy = copy.child(label(sub, META, t.secondary).w_full().wrap_anywhere());
             }
             let indicator = if picked {
-                icon(CHECK, t.accent)
+                catalog_icon("check", t.icon.md, t.accent)
             } else {
                 el().size(16.0, 16.0).shrink_by(0.0).center().child(
                     el().size(12.0, 12.0)
@@ -1050,7 +1049,7 @@ impl RenderCtx<'_> {
                             .fill(t.card)
                             .center()
                             .gap(6.0)
-                            .child(icon(ICON_IMAGE, t.secondary))
+                            .child(catalog_icon("image", t.icon.md, t.secondary))
                             .child(label(
                                 photo.metadata.as_deref().unwrap_or(&photo.path),
                                 MICRO,
@@ -1086,10 +1085,10 @@ impl RenderCtx<'_> {
                         )
                         .child(space())
                         .child(
-                            crate::theme::ghost_icon(
+                            crate::theme::catalog_ghost_icon(
                                 "Open",
                                 "Open file",
-                                crate::theme::ICON_OPEN,
+                                "external-link",
                                 t,
                             )
                             .disabled(self.state.busy)
@@ -1106,10 +1105,10 @@ impl RenderCtx<'_> {
                             ),
                         )
                         .child(
-                            crate::theme::ghost_icon(
+                            crate::theme::catalog_ghost_icon(
                                 "Reveal",
                                 "Show in Finder",
-                                crate::theme::ICON_FOLDER,
+                                "folder-open",
                                 t,
                             )
                             .disabled(self.state.busy)
@@ -1162,11 +1161,13 @@ impl RenderCtx<'_> {
         let k = self.next_key("status-notice");
         let color = t.lifecycle_color(state.as_str());
         let glyph = match state {
-            LifecycleState::Completed => ICON_CHECK_CIRCLE,
-            LifecycleState::Failed | LifecycleState::Interrupted => ICON_ALERT,
-            LifecycleState::AwaitingInput => ICON_USER,
-            LifecycleState::AwaitingApproval => ICON_LOCK,
-            _ => ICON_REFRESH,
+            LifecycleState::Completed => catalog_icon("circle-check", t.icon.md, color),
+            LifecycleState::Failed | LifecycleState::Interrupted => {
+                catalog_icon("circle-exclamation-point", t.icon.md, color)
+            }
+            LifecycleState::AwaitingInput => icon(ICON_USER, color),
+            LifecycleState::AwaitingApproval => catalog_icon("lock", t.icon.md, color),
+            _ => catalog_icon("refresh-cw", t.icon.md, color),
         };
         let mut box_el = col()
             .key(k.clone())
@@ -1180,7 +1181,7 @@ impl RenderCtx<'_> {
                     .w_full()
                     .gap(8.0)
                     .items_center()
-                    .child(icon(glyph, color))
+                    .child(glyph)
                     .child(label(title, LABEL, t.ink).grow(1.0).min_w(0.0))
                     .child(badge(state.label(), color, t)),
             );
@@ -1226,11 +1227,11 @@ struct ReceiptView<'a> {
 
 fn receipt_status(decision: &str, status: &str) -> (&'static str, &'static str) {
     match (decision, status) {
-        ("approved", "confirmed") => ("Confirmed", ICON_CHECK_CIRCLE),
-        ("expired", _) => ("Expired", crate::theme::ICON_CLOCK),
-        ("denied", _) | (_, "denied") => ("Declined", crate::theme::ICON_CLOSE),
-        ("approved", _) => ("Approved · unconfirmed", crate::theme::ICON_CLOCK),
-        _ => ("Recorded", crate::theme::ICON_CLOCK),
+        ("approved", "confirmed") => ("Confirmed", "shield-check"),
+        ("expired", _) => ("Expired", "clock-3"),
+        ("denied", _) | (_, "denied") => ("Declined", "circle-x"),
+        ("approved", _) => ("Approved · unconfirmed", "clock-3"),
+        _ => ("Recorded", "clock-3"),
     }
 }
 
@@ -1252,7 +1253,11 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
         .min_w(0.0)
         .gap(6.0)
         .items_center()
-        .child(icon(glyph, tone).size(14.0, 14.0))
+        .child(if glyph == "shield-check" {
+            crate::theme::confirmed_receipt_icon(s, &view.key, 14.0, tone, t)
+        } else {
+            catalog_icon(glyph, 14.0, tone)
+        })
         .child(
             label(view.title, LABEL, t.ink)
                 .grow(1.0)
@@ -1269,7 +1274,15 @@ fn receipt_el(view: ReceiptView<'_>, s: &State, t: Theme) -> El {
             .items_center()
             .gap(4.0)
             .child(summary)
-            .child(icon(crate::theme::CHEVRON, t.secondary).size(11.0, 11.0))
+            .child(catalog_icon(
+                if open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                },
+                11.0,
+                t.secondary,
+            ))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 dispatch(s, tx, ComponentAction::ToggleFlag { key: flag.clone() });
             })
@@ -1386,7 +1399,7 @@ pub fn permission_card(s: &State, item: &Value, t: Theme) -> El {
                 .w_full()
                 .gap(8.0)
                 .items_center()
-                .child(icon(ICON_LOCK, t.warn))
+                .child(catalog_icon("lock", t.icon.md, t.warn))
                 .child(
                     label(string(item, "label"), CARD_HEAD, t.ink)
                         .grow(1.0)
@@ -1499,7 +1512,7 @@ pub fn task_bar(s: &State, t: Theme) -> Option<El> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ICON_CHECK_CIRCLE, receipt_status};
+    use super::receipt_status;
     use crate::state::Page;
     use rune::Env;
     use serde_json::json;
@@ -1574,13 +1587,13 @@ mod tests {
 
     #[test]
     fn only_confirmed_approval_uses_a_check() {
-        assert_eq!(receipt_status("approved", "confirmed").1, ICON_CHECK_CIRCLE);
+        assert_eq!(receipt_status("approved", "confirmed").1, "shield-check");
         for (decision, status) in [
             ("denied", "denied"),
             ("expired", "unknown"),
             ("approved", "unknown"),
         ] {
-            assert_ne!(receipt_status(decision, status).1, ICON_CHECK_CIRCLE);
+            assert_ne!(receipt_status(decision, status).1, "shield-check");
         }
     }
     #[test]

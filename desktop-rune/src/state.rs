@@ -31,6 +31,16 @@ pub struct Attachment {
     modified: std::time::SystemTime,
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn preview_attachment(name: &str) -> Attachment {
+    Attachment {
+        id: "00000000000000000000000000000001".into(),
+        name: name.into(),
+        path: PathBuf::new(),
+        modified: std::time::SystemTime::UNIX_EPOCH,
+    }
+}
+
 fn valid_filename(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
@@ -222,8 +232,26 @@ pub struct Activity {
     pub result: Option<(String, String)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SettingsMotion {
+    pub clip: &'static str,
+    pub until: f64,
+    pub token: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CopyFeedback {
+    pub token: u64,
+    pub motion_until: Option<f64>,
+    pub until: f64,
+}
+
+pub(crate) const COPY_MOTION_SECONDS: f64 = 0.20;
+pub(crate) const COPY_FEEDBACK_SECONDS: f64 = 1.5;
+
 #[derive(Default)]
 pub struct State {
+    pub shader_pointer: Option<[f32; 2]>,
     pub approval_hold: crate::motion_hold::Hold,
     pub artifacts: crate::artifacts::Browser,
     pub computer: crate::computer_flow::ComputerFlow,
@@ -238,7 +266,9 @@ pub struct State {
     pub(crate) review_lane: ReviewLane,
     pub previous_mail: HashMap<String, Vec<Value>>,
     pub disclosed: HashSet<u64>,
-    pub copied_block: Option<String>,
+    pub(crate) copied_blocks: HashMap<String, CopyFeedback>,
+    copy_pending: HashMap<String, u64>,
+    copy_token: u64,
     pub snapshot: Snapshot,
     pub stream: Vec<(String, String)>,
     pub starting: bool,
@@ -247,9 +277,19 @@ pub struct State {
     pub setup_step: crate::onboarding::SetupStep,
     onboarding_updated: Option<std::time::Instant>,
     pub error: Option<String>,
+    pub(crate) settings_errors: HashMap<String, String>,
+    pub(crate) settings_motion: HashMap<String, SettingsMotion>,
+    pub(crate) settings_motion_token: u64,
+    pub(crate) settings_hovered: HashSet<String>,
+    pub(crate) settings_pending: HashSet<String>,
+    pub(crate) tool_logos: crate::tool_logos::Cache,
     pub stream_error: Option<String>,
+    pub(crate) send_error: Option<String>,
+    pub(crate) attachment_error: Option<String>,
     pub busy: bool,
     pub sending: bool,
+    pub(crate) send_motion_token: u64,
+    pub(crate) send_motion_until: Option<f64>,
     pub draft: TextEdit,
     pub attachments: Vec<Attachment>,
     pub retry_message: Option<(String, String)>,
@@ -297,17 +337,31 @@ impl State {
         self.fields.get(key).map_or("", |edit| edit.text.trim())
     }
 
-    pub fn patch_preferences(&mut self, patch: Value) {
+    pub fn patch_preferences(&mut self, patch: Value) -> bool {
+        let previous = self.doc("settings").clone();
         let settings = self.docs.entry("settings").or_insert_with(|| json!({}));
         if let Some(name) = patch["owner_name"].as_str() {
             settings["owner_name"] = json!(name.trim());
         }
-        for key in ["theme", "mode"] {
+        for key in ["theme", "mode", "backdrop"] {
             if let Some(value) = patch["appearance"][key].as_str() {
-                settings["appearance"][key] = json!(value);
+                let valid = match key {
+                    "theme" => matches!(value, "studio" | "stone" | "paper"),
+                    "mode" => matches!(value, "system" | "light" | "dark"),
+                    _ => crate::backdrop::valid(value),
+                };
+                if valid {
+                    settings["appearance"][key] = json!(value);
+                }
             }
         }
-        self.save_ui_state();
+        // Offscreen fixtures deliberately have no persistence path.
+        if (self.ui_state_path.is_none() && self.api.is_none()) || self.try_save_ui_state() {
+            true
+        } else {
+            self.docs.insert("settings", previous);
+            false
+        }
     }
 
     pub fn set_approval_mode(&mut self, strict: bool) {
@@ -318,18 +372,22 @@ impl State {
             return;
         }
         let mode = if strict { "strict" } else { "auto" };
-        self.mutate(
+        self.mutate_scoped(
             Method::POST,
             "mode",
             Some(json!({"mode":mode})),
             None,
+            Some("approval-mode".into()),
             move |s, response, _| {
                 if response["mode"] == mode {
                     if let Some(runtime) = s.docs.get_mut("runtime") {
                         runtime["approval_mode"] = json!(mode);
                     }
                 } else {
-                    s.error = Some("Bud didn’t confirm the approval mode.".into());
+                    s.settings_errors.insert(
+                        "approval-mode".into(),
+                        "Bud didn’t confirm the approval mode.".into(),
+                    );
                     s.load("runtime");
                 }
             },
@@ -354,7 +412,28 @@ impl State {
             "home_selected": self.home_selected,
             "settings": {"appearance":self.doc("settings")["appearance"],"owner_name":self.doc("settings")["owner_name"]},
         });
-        serde_json::to_vec(&payload).is_ok_and(|bytes| std::fs::write(path, bytes).is_ok())
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return false;
+        };
+        let temp = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temp, path)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        result.is_ok()
     }
 
     pub fn load_ui_state(&mut self, path: PathBuf) {
@@ -436,6 +515,11 @@ impl State {
 
     pub fn navigate(&mut self, page: Page) {
         self.navigation_revision = self.navigation_revision.wrapping_add(1);
+        self.copy_pending.clear();
+        if self.page != page {
+            self.copied_blocks.clear();
+            self.send_motion_until = None;
+        }
         crate::motion_hold::disarm(self);
         crate::onboarding::reset_step(self);
         self.onboarding_open = false;
@@ -445,6 +529,13 @@ impl State {
         }
         self.docs.remove("task-detail");
         self.artifacts.close();
+        if self.page != page {
+            self.settings_hovered.clear();
+            self.settings_motion.clear();
+        }
+        if page != Page::Settings {
+            crate::settings::clear_tool_editor(self);
+        }
         self.page = page;
         crate::computer_flow::navigate(self);
         self.error = None;
@@ -462,6 +553,11 @@ impl State {
     pub fn select_tab(&mut self, tab: Tab) {
         crate::onboarding::reset_step(self);
         self.tab = tab;
+        if tab != Tab::Integrations {
+            crate::settings::clear_tool_editor(self);
+        }
+        self.settings_hovered.clear();
+        self.settings_motion.clear();
         self.error = None;
         match tab {
             Tab::Permissions => {
@@ -469,7 +565,9 @@ impl State {
                 self.load("grants");
             }
             Tab::Integrations if self.doc("runtime")["mode"] != "simulate" => {
-                self.load("connections")
+                self.load("connections");
+                self.load("tool-sources");
+                crate::tool_connections::load_catalog(self);
             }
             Tab::Computers => self.load("macs"),
             _ => {}
@@ -481,6 +579,17 @@ impl State {
             return;
         };
         let started = std::time::Instant::now();
+        let settings_request = self.page == Page::Settings
+            && matches!(
+                path,
+                "connections"
+                    | "onboarding"
+                    | "grants"
+                    | "macs"
+                    | "runtime"
+                    | "tool-sources"
+                    | "connections/catalog"
+            );
         tokio::spawn(async move {
             let result = if matches!(path, "home" | "routines") {
                 api.optional_doc(path).await
@@ -488,11 +597,19 @@ impl State {
                 api.get(path).await
             };
             handle.update(move |s, _| {
+                s.settings_pending.remove(path);
+                s.settings_motion.remove(&format!("refresh-{path}"));
                 if path == "onboarding" && s.has_newer_onboarding(started) {
                     return;
                 }
                 match result {
-                    Ok(doc) => s.store(path, doc),
+                    Ok(doc) => {
+                        s.settings_errors.remove(path);
+                        s.store(path, doc);
+                    }
+                    Err(error) if settings_request => {
+                        s.settings_errors.insert(path.into(), error);
+                    }
                     Err(error) => s.error = Some(error),
                 }
             });
@@ -506,7 +623,23 @@ impl State {
                 .is_some_and(|updated| updated > started)
     }
 
-    fn store(&mut self, path: &'static str, doc: Value) {
+    /// A server-confirmed model makes setup hand off to the composer. Neither
+    /// an external sign-in click nor an API-key submission counts as complete.
+    pub(crate) fn apply_onboarding(&mut self, doc: Value, tx: &mut Tx) {
+        let old = string(&self.doc("onboarding")["chatgpt"], "status");
+        let next = string(&doc["chatgpt"], "status");
+        let stage_changed = !old.is_empty() && old != next;
+        let was_first_run = self.needs_onboarding;
+        self.store("onboarding", doc);
+        if was_first_run && !self.needs_onboarding {
+            tx.animated();
+            tx.focus("draft", true);
+        } else if stage_changed && (self.needs_onboarding || self.onboarding_open) {
+            tx.animated();
+        }
+    }
+
+    pub(crate) fn store(&mut self, path: &'static str, doc: Value) {
         if path == "onboarding" {
             self.onboarding_updated = Some(std::time::Instant::now());
             let needs = doc["needs_onboarding"]
@@ -523,10 +656,16 @@ impl State {
             crate::computer_flow::refresh_if_changed(self, doc);
             return;
         }
+        if path == "connections/catalog" {
+            crate::tool_logos::load(self, &doc);
+        } else if path == "connections" {
+            crate::tool_logos::load_connected(self, &doc);
+        }
         self.docs.insert(path, doc);
     }
 
     pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        self.settings_motion.remove("attach-files");
         let session = self.session.clone();
         tx.open_files(
             rune::FileDialogOptions::default(),
@@ -537,18 +676,19 @@ impl State {
                 match result {
                     Ok(Some(paths)) => s.drop_attachments(&paths, tx),
                     Ok(None) => {}
-                    Err(_) => s.error = Some("Couldn’t open the file picker.".into()),
+                    Err(_) => s.attachment_error = Some("Couldn’t open the file picker.".into()),
                 }
             },
         );
     }
 
     pub fn drop_attachments(&mut self, paths: &[PathBuf], tx: &mut Tx) {
+        self.settings_motion.remove("attach-files");
         if self.sending || paths.is_empty() {
             return;
         }
         if self.attachments.len() + paths.len() > 5 {
-            self.error = Some("Attach up to five files per message.".into());
+            self.attachment_error = Some("Attach up to five files per message.".into());
             return;
         }
         match paths
@@ -559,16 +699,21 @@ impl State {
             Ok(files) => {
                 self.attachments.extend(files);
                 self.retry_message = None;
-                self.error = None;
+                self.attachment_error = None;
+                if self.page == Page::Chat {
+                    crate::settings::cue(self, tx, "attach-files", "paperclip");
+                }
                 tx.focus("draft", false);
             }
-            Err(error) => self.error = Some(error),
+            Err(error) => self.attachment_error = Some(error),
         }
     }
 
     pub fn remove_attachment(&mut self, id: &str) {
         if !self.sending {
+            self.settings_motion.remove("attach-files");
             self.attachments.retain(|f| f.id != id);
+            self.attachment_error = None;
             self.retry_message = None;
         }
     }
@@ -601,6 +746,70 @@ impl State {
             && (!self.draft.text.trim().is_empty() || !self.attachments.is_empty())
     }
 
+    pub(crate) fn copy_text(&mut self, block_id: String, text: String, tx: &mut Tx) {
+        self.copy_token = self.copy_token.wrapping_add(1);
+        let token = self.copy_token;
+        self.copy_pending.insert(block_id.clone(), token);
+        let revision = self.navigation_revision;
+        let session = self.session.clone();
+        tx.copy_then(text, move |s: &mut State, result, tx| {
+            if s.navigation_revision != revision
+                || s.session != session
+                || s.copy_pending.get(&block_id) != Some(&token)
+            {
+                return;
+            }
+            s.copy_pending.remove(&block_id);
+            if result.is_ok() {
+                s.show_copied(block_id, tx);
+            } else if matches!(result, Err(rune::CopyError::Failed(_))) {
+                s.clear_copied(&block_id);
+                s.error = Some("Couldn’t copy to the clipboard.".into());
+            }
+        });
+    }
+
+    pub(crate) fn show_copied(&mut self, block_id: String, tx: &mut Tx) {
+        self.copy_token = self.copy_token.wrapping_add(1);
+        self.copied_blocks.insert(
+            block_id,
+            CopyFeedback {
+                token: self.copy_token,
+                motion_until: Some(tx.clock() + COPY_MOTION_SECONDS),
+                until: tx.clock() + COPY_FEEDBACK_SECONDS,
+            },
+        );
+        tx.wake_after(Duration::from_secs_f64(COPY_MOTION_SECONDS));
+        tx.wake_after(Duration::from_secs_f64(COPY_FEEDBACK_SECONDS));
+    }
+
+    pub(crate) fn clear_copied(&mut self, block_id: &str) {
+        self.copied_blocks.remove(block_id);
+        self.copy_pending.remove(block_id);
+    }
+
+    pub(crate) fn poll_copied(&mut self, now: f64) -> bool {
+        let mut changed = false;
+        self.copied_blocks.retain(|_, feedback| {
+            if feedback.until <= now {
+                changed = true;
+                return false;
+            }
+            if feedback.motion_until.is_some_and(|end| end <= now) {
+                feedback.motion_until = None;
+                changed = true;
+            }
+            true
+        });
+        changed
+    }
+
+    pub(crate) fn show_accepted_send(&mut self, tx: &mut Tx) {
+        self.send_motion_token = self.send_motion_token.wrapping_add(1);
+        self.send_motion_until = Some(tx.clock() + crate::chat::SEND_MOTION_SECONDS);
+        tx.wake_after(Duration::from_secs_f64(crate::chat::SEND_MOTION_SECONDS));
+    }
+
     pub fn send_message(&mut self) {
         let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
             return;
@@ -616,8 +825,11 @@ impl State {
             .map_or_else(|| Uuid::new_v4().simple().to_string(), |(_, id)| id.clone());
         self.retry_message = Some((text.clone(), id.clone()));
         self.sending = true;
-        self.error = None;
+        self.send_motion_until = None;
+        self.send_error = None;
+        self.attachment_error = None;
         let session = self.session.clone();
+        let navigation_revision = self.navigation_revision;
         let attachments = self.attachments.clone();
         let original = self.draft.text.clone();
         tokio::spawn(async move {
@@ -632,7 +844,7 @@ impl State {
                     "text": text, "message_id": id, "origin": crate::actions::origin_json(), "attachments":attachments
                 }))).await
             }.await;
-            handle.update(move |s, _| {
+            handle.update(move |s, tx| {
                 s.sending = false;
                 match result {
                     Ok(_) => {
@@ -641,9 +853,16 @@ impl State {
                         }
                         s.retry_message = None;
                         s.attachments.clear();
-                        s.navigate(Page::Chat);
+                        // The acknowledgement may arrive long after the user navigated.
+                        // It updates delivery state without replacing the current view.
+                        if s.page == Page::Chat
+                            && !s.onboarding_open
+                            && s.navigation_revision == navigation_revision
+                        {
+                            s.show_accepted_send(tx);
+                        }
                     }
-                    Err(error) => s.error = Some(error),
+                    Err(error) => s.send_error = Some(error),
                 }
             });
         });
@@ -657,6 +876,18 @@ impl State {
         refresh: Option<&'static str>,
         done: impl FnOnce(&mut Self, Value, &mut Tx) + Send + 'static,
     ) {
+        self.mutate_scoped(method, path, body, refresh, None, done);
+    }
+
+    pub(crate) fn mutate_scoped(
+        &mut self,
+        method: Method,
+        path: impl Into<String>,
+        body: Option<Value>,
+        refresh: Option<&'static str>,
+        scope: Option<String>,
+        done: impl FnOnce(&mut Self, Value, &mut Tx) + Send + 'static,
+    ) {
         let (Some(api), Some(handle)) = (self.api.clone(), self.handle.clone()) else {
             return;
         };
@@ -666,6 +897,9 @@ impl State {
         self.busy = true;
         self.error = None;
         let path = path.into();
+        if let Some(key) = &scope {
+            self.settings_pending.insert(key.clone());
+        }
         tokio::spawn(async move {
             let returns_resource = refresh == Some("onboarding");
             let result = api.send::<Value>(method, &path, body).await;
@@ -680,10 +914,17 @@ impl State {
             };
             handle.update(move |s, tx| {
                 s.busy = false;
+                if let Some(key) = &scope {
+                    s.settings_pending.remove(key);
+                }
                 match result {
                     Ok(doc) => {
+                        if let Some(key) = &scope {
+                            s.settings_errors.remove(key);
+                        }
                         if let Some((resource, result)) = updated {
                             match result {
+                                Ok(doc) if resource == "onboarding" => s.apply_onboarding(doc, tx),
                                 Ok(doc) => s.store(resource, doc),
                                 Err(error) => s.error = Some(error),
                             }
@@ -694,7 +935,11 @@ impl State {
                         if path.contains("/approvals/") {
                             s.approval_in_flight = None;
                         }
-                        s.error = Some(error);
+                        if let Some(key) = scope {
+                            s.settings_errors.insert(key, error);
+                        } else {
+                            s.error = Some(error);
+                        }
                     }
                 }
             });
@@ -710,23 +955,37 @@ impl State {
     }
 
     pub fn open_primary_page(&mut self, page: Page) {
+        self.open_primary_page_impl(page, false);
+    }
+
+    pub(crate) fn open_primary_page_from_rail(&mut self, page: Page) {
+        self.open_primary_page_impl(page, true);
+    }
+
+    fn open_primary_page_impl(&mut self, page: Page, rail_motion: bool) {
         let primary = if self.primary_session.is_empty() {
             self.session.clone()
         } else {
             self.primary_session.clone()
         };
-        self.show_session(primary, page, None);
+        self.show_session(primary, page, None, rail_motion);
     }
 
     pub fn open_activity(&mut self, target: String) {
-        self.show_session(target, Page::Chat, None);
+        self.show_session(target, Page::Chat, None, false);
     }
 
     pub fn show_home_result(&mut self, target: String, key: String) {
-        self.show_session(target, Page::Home, Some(key));
+        self.show_session(target, Page::Home, Some(key), false);
     }
 
-    fn show_session(&mut self, target: String, destination: Page, home_result: Option<String>) {
+    fn show_session(
+        &mut self,
+        target: String,
+        destination: Page,
+        home_result: Option<String>,
+        rail_motion: bool,
+    ) {
         if !crate::schema::valid_id(&target, 128) {
             return;
         }
@@ -764,6 +1023,9 @@ impl State {
                     Ok((session, snapshot)) => {
                         s.select_session(session, snapshot, api, follower);
                         s.navigate(destination);
+                        if rail_motion && !private_boundary {
+                            crate::cue_rail_motion(s, tx, destination);
+                        }
                         if let Some(key) = home_result {
                             tx.scroll_into_view(format!("review-{key}"));
                             s.home_selected = Some(key);
@@ -798,13 +1060,17 @@ impl State {
         if let Some(follower) = self.follower.take() {
             follower.abort();
         }
+        if self.session != session {
+            self.attachment_error = None;
+        }
         self.session = session.clone();
         self.previous_mail.clear();
         self.activities.clear();
         self.review_execution.clear();
         self.approval_in_flight = None;
         self.disclosed.clear();
-        self.copied_block = None;
+        self.copied_blocks.clear();
+        self.copy_pending.clear();
         self.stream.clear();
         self.stream_error = None;
         let floor = snapshot.last_seq;
@@ -952,8 +1218,49 @@ impl State {
         snapshot: Option<Snapshot>,
         tx: &mut Tx,
     ) -> bool {
+        if self.page == Page::Chat
+            && let Some(next) = &snapshot
+        {
+            let confirmed = |receipt: &Value| {
+                receipt["decision"] == "approved" && receipt["status"] == "confirmed"
+            };
+            let existing: HashSet<&str> = self
+                .snapshot
+                .transcript
+                .iter()
+                .flat_map(|turn| &turn.approval_receipts)
+                .filter(|receipt| confirmed(receipt))
+                .map(|receipt| string(receipt, "approval_id"))
+                .collect();
+            let changed: HashSet<String> = next
+                .transcript
+                .iter()
+                .flat_map(|turn| &turn.approval_receipts)
+                .filter(|receipt| confirmed(receipt))
+                .map(|receipt| string(receipt, "approval_id"))
+                .filter(|id| {
+                    !id.is_empty()
+                        && !existing.contains(id)
+                        && self
+                            .review_execution
+                            .iter()
+                            .any(|step| step.approval == *id)
+                })
+                .map(str::to_owned)
+                .collect();
+            for id in changed {
+                crate::settings::cue(self, tx, format!("receipt-{id}"), "shield-check");
+            }
+        }
         let handled = crate::home::review_before_resolution(self, &event, snapshot.as_ref())
             .is_some_and(|(id, label)| crate::home::begin_resolution(self, tx, &id, label));
+        if let Some(next) = &snapshot
+            && self
+                .approval_hold
+                .invalidate_pending(&next.pending_approvals)
+        {
+            tx.cancel_pointer();
+        }
         self.apply_event(event, snapshot);
         handled
     }
@@ -984,6 +1291,26 @@ impl State {
         if let Some(snapshot) = snapshot {
             self.review_lane.observe(&snapshot);
             let pending = &snapshot.pending_approvals;
+            // A confirmation belongs to the exact currently visible request, not
+            // merely to its ID. Returning to a previously seen draft must not
+            // resurrect an armed decision after an intervening revision.
+            let session_prefix = format!("confirm:{}:", self.session);
+            self.flags.retain(|flag| {
+                let Some(rest) = flag.strip_prefix(&session_prefix) else {
+                    return true;
+                };
+                let Some((request_and_revision, _)) = rest.rsplit_once(':') else {
+                    return false;
+                };
+                let Some((id, _)) = request_and_revision.rsplit_once(':') else {
+                    return false;
+                };
+                self.snapshot
+                    .pending_approvals
+                    .iter()
+                    .any(|old| string(old, "approval_id") == id && pending.contains(old))
+            });
+            self.approval_hold.invalidate_pending(pending);
             if self.approval_in_flight.as_ref().is_some_and(|(id, _)| {
                 !pending.iter().any(|item| string(item, "approval_id") == id)
             }) {
@@ -1121,18 +1448,7 @@ async fn refresh_onboarding(api: Api, handle: AppHandle<State>) {
                 if s.has_newer_onboarding(started) || s.doc("onboarding") == &doc {
                     return false;
                 }
-                let before = s.doc("onboarding")["chatgpt"]["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
-                let after = doc["chatgpt"]["status"].as_str().unwrap_or_default();
-                if !before.is_empty()
-                    && before != after
-                    && matches!(after, "waiting" | "connecting" | "connected" | "error")
-                {
-                    tx.animated();
-                }
-                s.store("onboarding", doc);
+                s.apply_onboarding(doc, tx);
                 true
             });
             tokio::time::sleep(Duration::from_millis(if active { 700 } else { 2000 })).await;
@@ -1332,6 +1648,123 @@ mod tests {
         assert!(!valid_filename("../outside"));
     }
     #[test]
+    fn attachment_cue_only_after_accepted_stage_and_respects_reduced_motion() {
+        let path = std::env::temp_dir().join(format!("bud-attach-motion-{}.txt", Uuid::new_v4()));
+        std::fs::write(&path, b"example").unwrap();
+        for reduced in [false, true] {
+            let mut rt = crate::app()
+                .init(|| {
+                    let mut s = State::default();
+                    crate::chat::preview_empty(&mut s);
+                    s
+                })
+                .headless_runtime((1120., 780.), rune::Env::default());
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            assert!(rt.find("attach-still").is_some());
+            assert!(rt.find("attach-accepted-motion").is_none());
+            rt.update(|s, tx| s.drop_attachments(&[], tx));
+            rt.frame(0.0);
+            assert!(!rt.state.settings_motion.contains_key("attach-files"));
+            let staged = path.clone();
+            rt.update(move |s, tx| s.drop_attachments(&[staged], tx));
+            rt.frame(0.0);
+            assert_eq!(rt.state.attachments.len(), 1);
+            assert_eq!(rt.state.settings_motion["attach-files"].clip, "paperclip");
+            assert_eq!(rt.find("attach-accepted-motion").is_some(), !reduced);
+            let missing = path.with_extension("missing");
+            rt.update(move |s, tx| s.drop_attachments(&[missing], tx));
+            rt.frame(0.0);
+            assert_eq!(rt.state.attachments.len(), 1);
+            assert!(rt.state.attachment_error.is_some());
+            assert!(rt.state.error.is_none());
+            assert!(!rt.state.settings_motion.contains_key("attach-files"));
+            assert!(rt.find("attach-accepted-motion").is_none());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn receipt_motion_is_only_for_newly_confirmed_approved_tracked_receipts() {
+        let mut rt = crate::app()
+            .init(|| {
+                let mut s = State::default();
+                crate::chat::preview_empty(&mut s);
+                s.preview_review_execution("tracked", "send_email", ReviewStep::Returned);
+                s
+            })
+            .headless_runtime((1120., 780.), rune::Env::default());
+        let snapshot = |decision: &str, status: &str, id: &str| -> Snapshot {
+            serde_json::from_value(json!({"last_seq":1,"run_active":false,"queue_paused":false,"pending_approvals":[],"queued_messages":[],"transcript":[{"role":"assistant","text":"Review result", "approval_receipts":[{"approval_id":id,"label":"Send email","decision":decision,"status":status}]}]})).unwrap()
+        };
+        let apply = |rt: &mut rune::Runtime<State>, snap| {
+            rt.update(move |s, tx| {
+                s.apply_live_event(
+                    Event {
+                        kind: "run.waiting".into(),
+                        data: Value::Null,
+                        seq: 1,
+                        live: true,
+                    },
+                    Some(snap),
+                    tx,
+                );
+            })
+        };
+        apply(&mut rt, snapshot("approved", "confirmed", "other"));
+        assert!(!rt.state.settings_motion.contains_key("receipt-other"));
+        apply(&mut rt, snapshot("approved", "pending", "tracked"));
+        assert!(!rt.state.settings_motion.contains_key("receipt-tracked"));
+        apply(&mut rt, snapshot("denied", "confirmed", "tracked"));
+        assert!(!rt.state.settings_motion.contains_key("receipt-tracked"));
+        apply(&mut rt, snapshot("approved", "confirmed", "tracked"));
+        let token = rt.state.settings_motion["receipt-tracked"].token;
+        apply(&mut rt, snapshot("approved", "confirmed", "tracked"));
+        assert_eq!(rt.state.settings_motion["receipt-tracked"].token, token);
+    }
+
+    #[test]
+    fn revised_or_resolved_approval_does_not_resurrect_an_armed_confirmation() {
+        let mut state = State::default();
+        state.session = "primary".into();
+        let original = json!({"approval_id":"first","args":{"body":"A"}});
+        let other = json!({"approval_id":"second","args":{"body":"Keep"}});
+        state.snapshot.pending_approvals = vec![original.clone(), other.clone()];
+        let first = "confirm:primary:first:aaaa:false";
+        let second = "confirm:primary:second:bbbb:false";
+        state
+            .flags
+            .extend([first.into(), second.into(), "unrelated".into()]);
+        let apply = |state: &mut State, approvals| {
+            let mut snap = Snapshot::default();
+            snap.pending_approvals = approvals;
+            state.apply_event(
+                Event {
+                    kind: "run.waiting".into(),
+                    data: Value::Null,
+                    seq: 1,
+                    live: true,
+                },
+                Some(snap),
+            );
+        };
+        apply(&mut state, vec![other.clone(), original.clone()]);
+        assert!(state.flags.contains(first) && state.flags.contains(second));
+        apply(
+            &mut state,
+            vec![
+                json!({"approval_id":"first","args":{"body":"B"}}),
+                other.clone(),
+            ],
+        );
+        assert!(!state.flags.contains(first) && state.flags.contains(second));
+        apply(&mut state, vec![original, other]);
+        assert!(!state.flags.contains(first) && state.flags.contains(second));
+        apply(&mut state, vec![]);
+        assert!(!state.flags.contains(second) && state.flags.contains("unrelated"));
+    }
+
+    #[test]
     fn replay_cannot_restore_raw_ui_or_override_projected_state() {
         let mut state = State::default();
         let projected = json!({"surface_id":"brief","revision":3,"status":"failed"});
@@ -1412,13 +1845,14 @@ mod tests {
         s1.patch_preferences(
             json!({"owner_name":"Alex","appearance":{"theme":"paper"},"approval_mode":"auto"}),
         );
-        s1.patch_preferences(json!({"appearance":{"mode":"dark"}}));
+        s1.patch_preferences(json!({"appearance":{"mode":"dark","backdrop":"bayer"}}));
+        s1.patch_preferences(json!({"appearance":{"backdrop":"invalid"}}));
 
         let mut s2 = State::default();
         s2.load_ui_state(path.clone());
         assert_eq!(
             s2.doc("settings"),
-            &json!({"owner_name":"Alex","appearance":{"mode":"dark","theme":"paper"}})
+            &json!({"owner_name":"Alex","appearance":{"mode":"dark","theme":"paper","backdrop":"bayer"}})
         );
         assert!(s2.snoozed.contains("event:abc"));
         assert!(!s2.expire_snoozes(deadline - 1));
