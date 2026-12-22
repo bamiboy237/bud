@@ -1469,6 +1469,36 @@ mod motion_tests {
     }
 
     #[test]
+    fn secure_native_key_editor_does_not_admit_ime_preedit() {
+        for first_run in [false, true] {
+            let mut rt = crate::app()
+                .init(move || {
+                    let mut s = State::default();
+                    preview(&mut s, if first_run { "key" } else { "accounts" });
+                    s.setup_step = SetupStep::Key("OPENAI_API_KEY".into());
+                    s.clear_fields(&["OPENAI_API_KEY"]);
+                    s.error = None;
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            rt.click("OPENAI_API_KEY");
+            rt.paste("synthetic-key");
+            rt.ime(rune::Ime::Preedit("candidate".into(), None, Vec::new()));
+            rt.frame(0.0);
+            assert!(!rt.state.field_is_composing("OPENAI_API_KEY"));
+            assert_eq!(rt.state.field("OPENAI_API_KEY"), "synthetic-key");
+            assert!(
+                rt.accessibility_tree()
+                    .nodes
+                    .iter()
+                    .all(|(_, node)| node.label() != Some("synthetic-key"))
+            );
+        }
+    }
+
+    #[test]
     fn account_refresh_requires_the_actual_connect_mutation() {
         let mut s = State::default();
         preview(&mut s, "accounts");

@@ -377,10 +377,13 @@ impl State {
     }
 
     pub fn set_approval_mode(&mut self, strict: bool) {
-        if !matches!(
-            self.doc("runtime")["approval_mode"].as_str(),
-            Some("strict" | "auto")
-        ) {
+        if self.settings_errors.contains_key("runtime")
+            || self.settings_pending.contains("runtime")
+            || !matches!(
+                self.doc("runtime")["approval_mode"].as_str(),
+                Some("strict" | "auto")
+            )
+        {
             return;
         }
         let mode = if strict { "strict" } else { "auto" };
@@ -400,7 +403,7 @@ impl State {
                         "approval-mode".into(),
                         "Bud didn’t confirm the approval mode.".into(),
                     );
-                    s.load("runtime");
+                    s.load_settings_if_idle("runtime");
                 }
             },
         );
@@ -578,17 +581,36 @@ impl State {
         self.error = None;
         match tab {
             Tab::Permissions => {
-                self.load("runtime");
-                self.load("grants");
+                self.load_settings_if_idle("runtime");
+                self.load_settings_if_idle("grants");
             }
             Tab::Integrations if self.doc("runtime")["mode"] != "simulate" => {
                 self.load("connections");
                 self.load("tool-sources");
                 crate::tool_connections::load_catalog(self);
             }
-            Tab::Computers => self.load("macs"),
+            Tab::Computers => self.load_settings_if_idle("macs"),
             _ => {}
         }
+    }
+
+    // Mark these actual Settings reads pending, keep cached values explicitly
+    // stale, and avoid competing GETs while a current write is settling.
+    pub(crate) fn load_settings_if_idle(&mut self, path: &'static str) {
+        if self.api.is_none()
+            || self.handle.is_none()
+            || (path == "runtime" && self.settings_pending.contains("approval-mode"))
+            || (path == "grants"
+                && self
+                    .settings_pending
+                    .iter()
+                    .any(|scope| scope.starts_with("revoke-")))
+            || !self.settings_pending.insert(path.into())
+        {
+            return;
+        }
+        self.settings_errors.remove(path);
+        self.load(path);
     }
 
     pub fn load(&self, path: &'static str) {
@@ -961,6 +983,9 @@ impl State {
                             crate::onboarding::restore_login_error_focus(s, tx, action);
                         }
                         if let Some(key) = scope {
+                            if key.starts_with("revoke-") {
+                                crate::settings::restore_revoke_error_focus(s, tx, &key);
+                            }
                             s.settings_errors.insert(key, error);
                         } else {
                             s.error = Some(error);
