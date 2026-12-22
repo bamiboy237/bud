@@ -248,6 +248,7 @@ pub fn view(s: &State, t: Theme) -> El {
 
 fn resource_name(resource: &str) -> &str {
     match resource {
+        "runtime" => "approval settings",
         "grants" => "permissions",
         "connections" => "connected apps",
         "macs" => "paired computers",
@@ -516,21 +517,34 @@ fn general(s: &State, t: Theme) -> El {
             }
         });
     let mode = string(s.doc("runtime"), "approval_mode");
-    let approval = if matches!(mode, "strict" | "auto") {
+    let mode_known = matches!(mode, "strict" | "auto");
+    let approval = if mode_known {
         let strict = mode == "strict";
-        toggle("Strict approvals", strict, t)
-            .key("change-approval-mode")
-            .fill(if strict { t.primary } else { t.switch_off })
-            .hover_fill(if strict {
-                t.primary.alpha(0.90)
-            } else {
-                t.hover
-            })
-            .help("Auto approves workspace writes, not sends.")
-            .disabled(s.busy)
-            .on_press(move |s: &mut State| s.set_approval_mode(!strict))
+        pair(
+            "Strict approvals",
+            "",
+            toggle("Strict approvals", strict, t)
+                .key("change-approval-mode")
+                .fill(if strict { t.primary } else { t.switch_off })
+                .hover_fill(if strict {
+                    t.primary.alpha(0.90)
+                } else {
+                    t.hover
+                })
+                .help("Auto approves workspace writes, not sends.")
+                .disabled(s.busy)
+                .on_press(move |s: &mut State| s.set_approval_mode(!strict)),
+            t,
+        )
     } else {
-        loading(s, "runtime", t)
+        pair(
+            "Strict approvals",
+            s.settings_errors
+                .get("runtime")
+                .map_or("Loading…", String::as_str),
+            refresh(s, "runtime", t),
+            t,
+        )
     };
     col()
         .w_full()
@@ -553,16 +567,18 @@ fn general(s: &State, t: Theme) -> El {
         .child(section(
             "Approvals & models",
             [
-                col()
-                    .w_full()
-                    .child(pair("Strict approvals", "", approval, t))
-                    .children(s.settings_errors.get("approval-mode").map(|error| {
-                        label(error, DETAIL, t.error)
-                            .w_full()
-                            .px(16.0)
-                            .pb(12.0)
-                            .wrap_anywhere()
-                    })),
+                col().w_full().child(approval).children(
+                    s.settings_errors
+                        .get("approval-mode")
+                        .filter(|_| mode_known)
+                        .map(|error| {
+                            label(error, DETAIL, t.error)
+                                .w_full()
+                                .px(16.0)
+                                .pb(12.0)
+                                .wrap_anywhere()
+                        }),
+                ),
                 navigation_row(s, "manage-accounts", "Accounts and API keys", t).on_press(
                     |s: &mut State, tx: &mut Tx| {
                         s.onboarding_open = true;
@@ -2022,6 +2038,129 @@ mod tests {
             assert_eq!(string(rt.state.doc("settings"), "owner_name"), "Alex");
             std::fs::remove_dir(&path).unwrap();
         }
+    }
+
+    #[test]
+    fn approval_settings_loading_is_a_single_bounded_row() {
+        for size in [(720., 510.), (1120., 780.)] {
+            for mode in ["light", "dark"] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s);
+                        s.docs.remove("runtime");
+                        s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                        s
+                    })
+                    .headless_runtime(size, Env::default());
+                rt.set_system_reduced_motion(true);
+                rt.frame(0.);
+                let label = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.text.as_deref() == Some("Strict approvals"))
+                    .unwrap();
+                assert!(
+                    label.rect[2] >= 100.,
+                    "loading must not squeeze label into a single-glyph column"
+                );
+                assert!(label.rect[3] <= 24.);
+                let refresh = rt.presented("refresh-runtime").unwrap().0;
+                let nav = rt.presented("manage-accounts").unwrap().0;
+                assert!(
+                    nav[1] + nav[3] < size.1 - 8.,
+                    "account access should remain visible during loading"
+                );
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert("runtime".into(), "Couldn’t load approval settings.".into());
+                });
+                rt.frame(0.);
+                assert_eq!(rt.presented("refresh-runtime").unwrap().0, refresh);
+                assert_eq!(rt.presented("manage-accounts").unwrap().0, nav);
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some("Couldn’t load approval settings."))
+                );
+                rt.click("manage-accounts");
+                assert!(rt.find("account-access-done").is_some());
+                rt.click("account-access-done");
+                rt.update(|s, _| {
+                    s.docs.insert(
+                        "runtime",
+                        json!({"mode":"accounts","approval_mode":"strict"}),
+                    );
+                    s.settings_errors.remove("runtime");
+                });
+                rt.frame(0.);
+                assert!(rt.find("change-approval-mode").is_some());
+                assert!(rt.find("refresh-runtime").is_none());
+                assert!(rt.duplicate_keys().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn profile_uses_real_keyboard_edits_and_persists_names_without_layout_shift() {
+        let path =
+            std::env::temp_dir().join(format!("bud-profile-stress-{}", uuid::Uuid::new_v4()));
+        let state_path = path.clone();
+        let mut rt = crate::app()
+            .init(move || {
+                let mut s = State::default();
+                preview(&mut s);
+                s.load_ui_state(state_path);
+                s
+            })
+            .headless_runtime((720., 510.), Env::default());
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.);
+        let field = rt.presented("owner-name").unwrap().0;
+        let avatar = rt.presented("owner-avatar").unwrap().0;
+        let mut clock = 0.0;
+        for (name, icon) in [
+            ("🦊".to_owned(), "owner-unknown"),
+            ("界".repeat(200), "owner-initials"),
+            ("".to_owned(), "owner-unknown"),
+        ] {
+            rt.click("owner-name");
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('a'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            if name.is_empty() {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Backspace,
+                    mods: Default::default(),
+                });
+            } else {
+                rt.paste(&name);
+            }
+            rt.frame(clock);
+            assert_eq!(rt.state.field("owner-name"), name);
+            assert_eq!(rt.presented("owner-name").unwrap().0, field);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: Default::default(),
+            });
+            rt.frame(clock);
+            assert_eq!(rt.presented_focus_key(), Some("owner-name"));
+            assert_eq!(rt.presented("owner-name").unwrap().0, field);
+            assert_eq!(rt.presented("owner-avatar").unwrap().0, avatar);
+            assert!(rt.find(icon).is_some());
+            clock += 0.3;
+            rt.frame(clock);
+            assert!(rt.find("save-owner").is_none());
+            let mut fresh = State::default();
+            fresh.load_ui_state(path.clone());
+            assert_eq!(string(fresh.doc("settings"), "owner_name"), name);
+            assert!(rt.duplicate_keys().is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

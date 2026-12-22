@@ -945,6 +945,11 @@ impl State {
                         if path.contains("/approvals/") {
                             s.approval_in_flight = None;
                         }
+                        if path == "onboarding/keys" {
+                            crate::onboarding::restore_key_error_focus(s, tx, scope.as_deref());
+                        } else if let Some(action) = path.strip_prefix("onboarding/chatgpt/") {
+                            crate::onboarding::restore_login_error_focus(s, tx, action);
+                        }
                         if let Some(key) = scope {
                             s.settings_errors.insert(key, error);
                         } else {

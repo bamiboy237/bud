@@ -715,6 +715,37 @@ fn account_row(s: &State, t: Theme, login: &Value) -> El {
     account
 }
 
+pub(crate) fn restore_login_error_focus(s: &mut State, tx: &mut Tx, action: &str) {
+    s.flags.remove("account-connect-pending");
+    s.settings_motion.remove("account-connect");
+    let login = &s.doc("onboarding")["chatgpt"];
+    let status = string(login, "status");
+    let target = if s.needs_onboarding && matches!(s.setup_step, SetupStep::Welcome) {
+        match status {
+            "waiting" if action != "cancel" && !string(login, "url").is_empty() => "Reopen sign-in",
+            "waiting" | "connecting" => "setup-cancel",
+            "error" if action == "cancel" => "setup-cancel",
+            "error" => "setup-retry",
+            _ => "Continue with ChatGPT",
+        }
+    } else if !s.needs_onboarding && s.page == Page::Settings && s.onboarding_open {
+        match status {
+            "waiting" if action != "cancel" && !string(login, "url").is_empty() => "account-reopen",
+            "waiting" | "connecting" => "account-cancel",
+            _ if action == "cancel" && login["retry_available"] == true => "account-cancel",
+            _ if action == "logout" && (login["connected"] == true || status == "connected") => {
+                "account-sign-out"
+            }
+            _ => "account-connect",
+        }
+    } else {
+        return;
+    };
+    if matches!(tx.focused(), None | Some("Settings")) || tx.focused() == Some(target) {
+        tx.focus(target, true);
+    }
+}
+
 fn login_action(s: &mut State, action: &'static str) {
     if s.busy {
         return;
@@ -733,15 +764,22 @@ fn login_action(s: &mut State, action: &'static str) {
         (!first_run).then(|| "chatgpt".into()),
         move |s, doc, tx| {
             s.flags.remove("account-connect-pending");
+            s.settings_motion.remove("account-connect");
             let status = string(&doc["chatgpt"], "status");
             if first_run && s.needs_onboarding && action == "cancel" && status == "idle" {
                 tx.focus("Continue with ChatGPT", true);
             }
             if action == "start" && status == "waiting" {
                 open_link(s, tx, string(&doc["chatgpt"], "url"));
-            } else if action == "logout" && s.onboarding_open {
+            } else if action == "logout"
+                && s.onboarding_open
+                && s.page == Page::Settings
+                && matches!(
+                    tx.focused(),
+                    None | Some("Settings" | "account-sign-out-confirm")
+                )
+            {
                 tx.focus("account-connect", true);
-                s.settings_motion.remove("account-connect");
             }
         },
     );
@@ -878,6 +916,7 @@ pub fn providers(s: &State, t: Theme, group: &str) -> El {
                                 return;
                             }
                             reset_step(s);
+                            s.settings_errors.remove(&select);
                             s.setup_step = SetupStep::Key(select.clone());
                             settings::cue(s, tx, format!("editor-{select}"), "key");
                             tx.focus(&select, tx.focus_visible());
@@ -917,6 +956,7 @@ fn cancel_key_removal(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     if let SetupStep::Key(key) = &s.setup_step {
+        s.settings_errors.remove(key);
         let focus = if can_remove_key(s, key) {
             format!("remove-{key}")
         } else {
@@ -925,6 +965,33 @@ fn cancel_key_removal(s: &mut State, tx: &mut Tx) -> bool {
         tx.focus(&focus, tx.focus_visible());
     }
     true
+}
+
+fn key_focus_is_local(tx: &Tx, key: &str) -> bool {
+    // Disabling the active editor falls back to the Settings rail (or no
+    // focus in initial setup). Other focused controls indicate user intent.
+    matches!(tx.focused(), None | Some("Settings")) || tx.focus_within(&format!("key-form-{key}"))
+}
+
+pub(crate) fn restore_key_error_focus(s: &State, tx: &mut Tx, scope: Option<&str>) {
+    let SetupStep::Key(key) = &s.setup_step else {
+        return;
+    };
+    let active = if s.needs_onboarding {
+        scope.is_none()
+    } else {
+        scope == Some(key.as_str())
+            && s.page == Page::Settings
+            && (s.onboarding_open || s.tab == Tab::Integrations)
+    };
+    if !active || !key_focus_is_local(tx, key) {
+        return;
+    }
+    if s.flags.contains(CONFIRM_REMOVE_KEY) && can_remove_key(s, key) {
+        tx.focus(format!("cancel-remove-{key}"), true);
+    } else {
+        tx.focus(key, true);
+    }
 }
 
 fn save_key(s: &mut State, key: &str, remove: bool) {
@@ -970,13 +1037,17 @@ fn save_key(s: &mut State, key: &str, remove: bool) {
                     key.into(),
                     "Bud did not confirm the key change. Try again.".into(),
                 );
+                restore_key_error_focus(s, tx, Some(key));
                 return;
             }
             // An async save may complete after the user leaves the editor.
             // Update the verified resource, but only close/focus the active form.
             if matches!(&s.setup_step, SetupStep::Key(selected) if selected == key) {
+                let restore_focus = key_focus_is_local(tx, key);
                 reset_step(s);
-                tx.focus(&focus, true);
+                if restore_focus {
+                    tx.focus(&focus, true);
+                }
                 if !remove {
                     settings::cue(s, tx, focus.clone(), "check");
                 }
@@ -1012,6 +1083,8 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
     let name = string(spec, "label");
     let confirming = settings == Some(true) && s.flags.contains(CONFIRM_REMOVE_KEY);
     let editor_enabled = !s.busy && !confirming;
+    let detail_inset = if settings.is_some() { 24.0 } else { 0.0 };
+    let pending = s.busy && (settings.is_none() || s.settings_pending.contains(key));
     let submit = key.to_owned();
     let save = key.to_owned();
     let save_first_run = key.to_owned();
@@ -1060,7 +1133,7 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                     .key("api-key-actions")
                     .gap(4.0)
                     .items_center()
-                    .child(if configured {
+                    .children(configured.then(|| {
                         settings::icon_control(
                             s,
                             control_theme(t, editor_enabled),
@@ -1074,13 +1147,12 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                         .on_press(move |s: &mut State, tx: &mut Tx| {
                             if !s.busy && can_remove_key(s, &remove) {
                                 s.flags.remove(CONFIRM_SIGN_OUT);
+                                s.settings_errors.remove(&remove);
                                 s.flags.insert(CONFIRM_REMOVE_KEY.into());
                                 tx.focus(format!("cancel-remove-{remove}"), true);
                             }
                         })
-                    } else {
-                        rune::el()
-                    })
+                    }))
                     .child({
                         let control = settings::icon_control(
                             s,
@@ -1197,52 +1269,51 @@ fn key_input(s: &State, t: Theme, key: &str, spec: &Value, settings: Option<bool
                         .on_press(move |s: &mut State| save_key(s, &confirm_remove, true)),
                 )
         }))
-        .child(if key == "COMPOSIO_API_KEY" {
+        .children((key == "COMPOSIO_API_KEY").then(|| {
             paragraph(
                 "Copy a project API key from Composio’s Project Settings.",
                 t.secondary,
             )
             .key("key-type-help")
-        } else {
-            rune::el().key("key-type-help")
-        })
-        .child(
-            if let Some(error) = if settings.is_some() {
+            .pl(detail_inset)
+        }))
+        .children(
+            if let Some(error) = (if settings.is_some() {
                 s.settings_errors.get(key)
             } else {
                 s.error.as_ref()
-            } {
-                label(
-                    error,
-                    if settings.is_some() { DETAIL } else { META },
-                    t.error,
+            })
+            .filter(|_| !pending)
+            {
+                Some(
+                    label(
+                        error,
+                        if settings.is_some() { DETAIL } else { META },
+                        t.error,
+                    )
+                    .key("api-key-error")
+                    .pl(detail_inset)
+                    .wrap_anywhere(),
                 )
-                .key("api-key-error")
-                .wrap_anywhere()
             } else {
-                if settings.is_some() {
-                    rune::el().key("api-key-storage")
-                } else {
+                (settings.is_none() && !pending).then(|| {
                     label("Stored on this Bud server.", META, t.secondary).key("api-key-storage")
-                }
+                })
             },
         )
-        .child(
-            if s.busy && (settings.is_none() || s.settings_pending.contains(key)) {
-                label(
-                    if confirming {
-                        "Removing…"
-                    } else {
-                        "Saving…"
-                    },
-                    DETAIL,
-                    t.secondary,
-                )
-                .key("api-key-pending")
-            } else {
-                rune::el().key("api-key-pending")
-            },
-        )
+        .children(pending.then(|| {
+            label(
+                if confirming {
+                    "Removing…"
+                } else {
+                    "Saving…"
+                },
+                DETAIL,
+                t.secondary,
+            )
+            .key("api-key-pending")
+            .pl(detail_inset)
+        }))
 }
 
 pub fn preview(s: &mut State, scene: &str) {
@@ -1834,6 +1905,411 @@ mod tests {
         assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
         assert_eq!(rt.presented_focus_key(), Some(select.as_str()));
         assert!(rt.state.field(key).is_empty());
+    }
+
+    #[test]
+    fn sign_in_failure_restores_the_relevant_control_without_stealing_navigation() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        for (scene, control, action, navigate) in [
+            ("welcome", "Continue with ChatGPT", "start", false),
+            ("retry", "setup-retry", "retry", false),
+            ("waiting", "setup-cancel", "cancel", false),
+            ("connecting", "setup-cancel", "cancel", false),
+            ("accounts", "account-connect", "start", false),
+            ("accounts", "account-connect", "start", true),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tokio = tokio::runtime::Runtime::new().unwrap();
+            let _guard = tokio.enter();
+            let app = crate::app();
+            let handle = app.handle();
+            let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+            let mut rt = app
+                .init(move || {
+                    let mut s = State::with_handle(handle);
+                    preview(&mut s, scene);
+                    s.api = Some(api);
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            rt.click(control);
+            rt.frame(0.);
+            assert!(rt.state.busy, "{scene}");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("No sign-in request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim(),
+                format!("POST /onboarding/chatgpt/{action} HTTP/1.1")
+            );
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            if navigate {
+                rt.click("Home");
+                rt.frame(0.);
+                assert!(rt.state.page == Page::Home);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+            drop(stream);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while rt.state.busy {
+                assert!(
+                    Instant::now() < deadline,
+                    "sign-in rejection did not settle"
+                );
+                rt.frame(0.2);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if navigate {
+                assert!(rt.state.page == Page::Home);
+                assert_ne!(rt.presented_focus_key(), Some(control));
+            } else {
+                assert_eq!(rt.presented_focus_key(), Some(control), "{scene}");
+                assert!(!rt.state.flags.contains("account-connect-pending"));
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|part| part.text.as_deref()
+                            == Some("Bud couldn’t complete the request."))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_key_request_restores_only_the_active_editor_keyboard_focus() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        fn receive(listener: &TcpListener) -> (TcpStream, Value) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("No expected key request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "POST /onboarding/keys HTTP/1.1");
+            let mut len = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            (stream, serde_json::from_slice(&body).unwrap())
+        }
+
+        fn settle(rt: &mut rune::Runtime<State>) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while rt.state.busy {
+                assert!(Instant::now() < deadline, "key request did not settle");
+                rt.frame(0.2);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        for outcome in [
+            "retry",
+            "escape",
+            "focus elsewhere",
+            "focus elsewhere success",
+            "navigate",
+            "remove",
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let tokio = tokio::runtime::Runtime::new().unwrap();
+            let _guard = tokio.enter();
+            let app = crate::app();
+            let handle = app.handle();
+            let api = crate::api::Api::approval_fixture(listener.local_addr().unwrap());
+            let key = if outcome == "remove" {
+                "OPENAI_API_KEY"
+            } else {
+                "MISTRAL_API_KEY"
+            };
+            let select = format!("select-{key}");
+            let mut rt = app
+                .init(move || {
+                    let mut s = State::with_handle(handle);
+                    preview(&mut s, "accounts");
+                    s.api = Some(api);
+                    s
+                })
+                .headless_runtime((720., 510.), rune::Env::default());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.);
+            rt.click(&select);
+            rt.paste("synthetic-rejected-credential");
+            rt.frame(0.);
+            if outcome == "remove" {
+                rt.click(&format!("remove-{key}"));
+                rt.click(&format!("confirm-remove-{key}"));
+            } else {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Enter,
+                    mods: Default::default(),
+                });
+            }
+            rt.frame(0.);
+            assert!(rt.state.busy, "{outcome}");
+            let (mut stream, body) = receive(&listener);
+            assert_eq!(
+                body,
+                json!({"keys":{(key):if outcome == "remove" {Value::Null} else {json!("synthetic-rejected-credential")}}})
+            );
+            if outcome.starts_with("focus elsewhere") {
+                rt.update(|_, tx| tx.focus("Home", true));
+                rt.frame(0.);
+                assert_eq!(rt.presented_focus_key(), Some("Home"));
+            } else if outcome == "navigate" {
+                rt.click("Home");
+                rt.frame(0.);
+                assert!(rt.state.page == Page::Home);
+            }
+            if outcome == "focus elsewhere success" {
+                let mut response = rt.state.doc("onboarding").clone();
+                response["keys"][key]["configured"] = json!(true);
+                let payload = response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                )
+                .unwrap();
+                drop(stream);
+                settle(&mut rt);
+                assert_eq!(rt.presented_focus_key(), Some("Home"));
+                assert!(rt.find(&select).is_some());
+                assert!(rt.find("api-key-error").is_none());
+                continue;
+            }
+            stream.write_all(b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            drop(stream);
+            settle(&mut rt);
+            if outcome == "navigate" {
+                assert!(rt.state.page == Page::Home);
+                assert!(rt.find(&format!("key-form-{key}")).is_none());
+                assert_ne!(rt.presented_focus_key(), Some(key));
+                rt.click("Settings");
+                rt.frame(0.4);
+                rt.settle_all();
+                rt.frame(0.6);
+                rt.click("manage-accounts");
+                rt.frame(0.7);
+                rt.settle_all();
+                rt.click(&select);
+                rt.frame(0.8);
+                assert!(rt.find("api-key-error").is_none());
+                assert!(rt.state.field(key).is_empty());
+                continue;
+            }
+            assert!(rt.find("api-key-error").is_some());
+            assert_eq!(rt.state.field(key), "synthetic-rejected-credential");
+            assert!(!rt.state.settings_pending.contains(key));
+            if outcome == "focus elsewhere" {
+                assert_eq!(rt.presented_focus_key(), Some("Home"));
+            } else if outcome == "remove" {
+                let cancel = format!("cancel-remove-{key}");
+                assert_eq!(rt.presented_focus_key(), Some(cancel.as_str()));
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+                rt.frame(0.);
+                assert!(!rt.state.flags.contains(CONFIRM_REMOVE_KEY));
+                assert_eq!(rt.state.field(key), "synthetic-rejected-credential");
+                assert!(rt.find("api-key-error").is_none());
+            } else {
+                assert_eq!(rt.presented_focus_key(), Some(key), "{outcome}");
+                if outcome == "escape" {
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Tab,
+                        mods: Default::default(),
+                    });
+                    rt.frame(0.);
+                    assert_eq!(rt.presented_focus_key(), Some("Cancel"));
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default(),
+                    });
+                    rt.frame(0.);
+                    assert_eq!(rt.presented_focus_key(), Some(select.as_str()));
+                    assert!(rt.state.field(key).is_empty());
+                    rt.click(&select);
+                    rt.frame(0.);
+                    assert!(rt.find("api-key-error").is_none());
+                } else {
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Command('a'),
+                        mods: rune::Mods {
+                            cmd: true,
+                            ..Default::default()
+                        },
+                    });
+                    rt.paste("synthetic-corrected-credential");
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Enter,
+                        mods: Default::default(),
+                    });
+                    rt.frame(0.);
+                    assert!(rt.state.busy);
+                    let (mut stream, body) = receive(&listener);
+                    assert_eq!(
+                        body,
+                        json!({"keys":{(key):"synthetic-corrected-credential"}})
+                    );
+                    let mut response = rt.state.doc("onboarding").clone();
+                    response["keys"][key]["configured"] = json!(true);
+                    let payload = response.to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                    .unwrap();
+                    drop(stream);
+                    settle(&mut rt);
+                    assert!(rt.find("api-key-error").is_none());
+                    assert_eq!(rt.presented_focus_key(), Some(select.as_str()));
+                    assert!(rt.state.field(key).is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_key_form_only_uses_space_for_visible_children() {
+        const KEY: &str = "MISTRAL_API_KEY";
+        for mode in ["light", "dark"] {
+            for reduce in [true, false] {
+                let mut rt = crate::app()
+                    .init(move || {
+                        let mut s = State::default();
+                        preview(&mut s, "accounts");
+                        s.docs.get_mut("settings").unwrap()["appearance"]["mode"] = json!(mode);
+                        s
+                    })
+                    .headless_runtime((720., 510.), rune::Env::default());
+                rt.set_system_reduced_motion(reduce);
+                rt.frame(0.);
+                rt.click("select-MISTRAL_API_KEY");
+                rt.settle_all();
+                let field = rt.presented(KEY).unwrap().0;
+                let form = rt.presented("key-form-MISTRAL_API_KEY").unwrap().0;
+                let save = rt.presented("save-MISTRAL_API_KEY").unwrap().0;
+                assert_eq!(
+                    form[3], 44.,
+                    "32pt row plus 12pt bottom inset, no phantom gaps"
+                );
+                assert_eq!(rt.presented_focus_key(), Some(KEY));
+                rt.paste("synthetic-invalid-key");
+                rt.frame(0.);
+                rt.update(|s, _| {
+                    s.settings_errors
+                        .insert(KEY.into(), "Invalid key. ".repeat(16));
+                });
+                rt.frame(0.);
+                rt.settle_all();
+                assert_eq!(rt.presented(KEY).unwrap().0, field);
+                assert_eq!(rt.presented("save-MISTRAL_API_KEY").unwrap().0, save);
+                let error = rt
+                    .elements()
+                    .into_iter()
+                    .find(|part| part.key.as_deref() == Some("api-key-error"))
+                    .unwrap();
+                assert!((error.rect[0] + error.inset[0] - field[0]).abs() < 1.);
+                assert!(error.rect[1] >= field[1] + field[3]);
+                assert!(error.rect[0] + error.rect[2] <= form[0] + form[2] + 1.);
+                rt.update(|s, _| {
+                    s.docs.get_mut("settings").unwrap()["appearance"]["mode"] =
+                        json!(if mode == "light" { "dark" } else { "light" });
+                });
+                rt.frame(0.);
+                assert_eq!(rt.presented(KEY).unwrap().0, field);
+                assert!(rt.find("api-key-error").is_some());
+                assert!(rt.duplicate_keys().is_empty());
+                rt.update(|s, _| {
+                    s.busy = true;
+                    s.settings_pending.insert(KEY.into());
+                });
+                rt.frame(0.);
+                assert!(rt.find("api-key-error").is_none());
+                assert!(rt.find("api-key-pending").is_some());
+                assert_eq!(rt.presented(KEY).unwrap().0, field);
+                rt.update(|s, tx| {
+                    s.busy = false;
+                    s.settings_pending.remove(KEY);
+                    restore_key_error_focus(s, tx, Some(KEY));
+                });
+                rt.frame(0.);
+                assert!(rt.find("api-key-pending").is_none());
+                assert!(rt.find("api-key-error").is_some());
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+                rt.frame(0.);
+                assert!(rt.find("key-form-MISTRAL_API_KEY").is_none());
+                assert_eq!(rt.presented_focus_key(), Some("select-MISTRAL_API_KEY"));
+                assert!(rt.state.field(KEY).is_empty());
+            }
+        }
     }
 
     #[test]
