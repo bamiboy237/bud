@@ -534,9 +534,11 @@ fn spec() -> AppSpec<State> {
                     serde_json::json!("dark");
             }),
             ("chat-code", chat::preview_code),
+            #[cfg(debug_assertions)]
             ("chat-composer-busy", |s| {
                 chat::preview_composer_state(s, "busy")
             }),
+            #[cfg(debug_assertions)]
             ("chat-composer-failure", |s| {
                 chat::preview_composer_state(s, "failure")
             }),
@@ -550,12 +552,15 @@ fn spec() -> AppSpec<State> {
                 s.draft = TextEdit::new("Keep this follow-up.");
                 s.error = Some("Couldn’t complete the approval. Please try again.".into());
             }),
+            #[cfg(debug_assertions)]
             ("chat-composer-queue", |s| {
                 chat::preview_composer_state(s, "queue")
             }),
+            #[cfg(debug_assertions)]
             ("chat-composer-long-error", |s| {
                 chat::preview_composer_state(s, "long-error")
             }),
+            #[cfg(debug_assertions)]
             ("chat-composer-attachment", |s| {
                 chat::preview_composer_state(s, "attachment")
             }),

@@ -375,14 +375,24 @@ def build_local_release(
             raise UpdateError(f"App bundle not found at {app_path}.")
         shutil.copytree(app_path, staging_dir / "Bud.app", symlinks=True)
     elif build_app and sys.platform == "darwin":
-        build_script = repo / "mac" / "build.sh"
-        code, _, stderr = _default_runner([str(build_script)], cwd=repo)
+        build_script = repo / "desktop-rune" / "build-app.sh"
+        built_app = staging_dir / "Bud.app"
+        code, _, stderr = _default_runner(
+            [
+                str(build_script),
+                "--wheel-dir",
+                str(wheel_dir),
+                "--version",
+                version,
+                "--output",
+                str(built_app),
+            ],
+            cwd=repo,
+        )
         if code != 0:
-            raise UpdateError(f"./mac/build.sh failed: {stderr.strip()}")
-        built_app = repo / "mac" / "build" / "bud.app"
+            raise UpdateError(f"./desktop-rune/build-app.sh failed: {stderr.strip()}")
         if not built_app.is_dir():
             raise UpdateError(f"Expected built app at {built_app}.")
-        shutil.copytree(built_app, staging_dir / "Bud.app", symlinks=True)
 
     tui_bin = repo / "tui" / "target" / "release" / "bud-tui"
     if build_tui and (repo / "tui" / "Cargo.toml").is_file():
@@ -434,7 +444,7 @@ def _sign_app_if_needed(
         code, _, stderr = run(["codesign", "--force", "--sign", chosen, str(helper)])
         if code != 0:
             raise UpdateError(f"Failed to sign bundled browse helper: {stderr.strip()}")
-    code, _, stderr = run(["codesign", "--force", "--sign", chosen, str(app_path)])
+    code, _, stderr = run(["codesign", "--force", "--deep", "--sign", chosen, str(app_path)])
     if code != 0:
         raise UpdateError(f"Failed to sign Bud.app: {stderr.strip()}")
 

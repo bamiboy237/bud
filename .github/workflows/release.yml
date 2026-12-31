@@ -46,7 +46,7 @@ jobs:
           build_local_release(
               Path(sys.argv[1]),
               Path(sys.argv[2]),
-              build_app=False,
+              build_app=True,
               build_tui=False,
           )
           PY
@@ -58,7 +58,7 @@ jobs:
           arch=$(uname -m)
           bundle_name="bud-${version}-darwin-${arch}"
           mv "$RUNNER_TEMP/staging/bundle" "$RUNNER_TEMP/staging/${bundle_name}"
-          tar -C "$RUNNER_TEMP/staging" -czf "dist/${bundle_name}.tar.gz" "${bundle_name}"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/staging" -czf "dist/${bundle_name}.tar.gz" "${bundle_name}"
           (cd dist && shasum -a 256 "${bundle_name}.tar.gz" > SHA256SUMS.txt)
           ls -la dist
 
@@ -78,6 +78,7 @@ jobs:
           bundle = safe_extract_tar(archive, Path(sys.argv[2]))
           version, installed = install_release_dir(bundle, Path(sys.argv[3]))
           assert (installed / "bin" / "bud").exists()
+          assert (installed / "Bud.app").is_dir()
           print("smoke-installed", version, installed)
           PY
           "$RUNNER_TEMP"/smoke-home/releases/*/bin/bud --version
