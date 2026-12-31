@@ -27,16 +27,13 @@ if [ -z "$version" ]; then
   exit 1
 fi
 
-tmp=""
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/bud-app.XXXXXX")"
 cleanup() {
-  if [ -n "$tmp" ]; then
-    rm -rf "$tmp"
-  fi
+  rm -rf "$tmp"
 }
 trap cleanup EXIT
 
 if [ -z "$wheel_dir" ]; then
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/bud-app.XXXXXX")"
   wheel_dir="$tmp/wheel"
   mkdir -p "$wheel_dir"
   (cd "$repo" && uv build --wheel --out-dir "$wheel_dir" && uv export --locked --no-dev --no-emit-project -q -o "$wheel_dir/constraints.txt")
@@ -62,10 +59,15 @@ echo "Building bud-rune..."
 cp "$here/target/release/bud-rune" "$output/Contents/MacOS/bud"
 chmod 755 "$output/Contents/MacOS/bud"
 
-python_bin="$(uv python find --no-project --no-config --managed-python 3.14 2>/dev/null || true)"
+python_dir="$tmp/python"
+uv python install --no-bin --install-dir "$python_dir" 3.14
+python_bin="$(find "$python_dir" -maxdepth 4 -type f -name 'python3.14' | sort | head -n 1)"
 if [ -z "$python_bin" ]; then
-  uv python install 3.14
-  python_bin="$(uv python find --no-project --no-config --managed-python 3.14)"
+  python_bin="$(find "$python_dir" -maxdepth 4 -type f -name 'python3' | sort | head -n 1)"
+fi
+if [ -z "$python_bin" ]; then
+  echo "Error: Could not locate a standalone Python 3.14 install." >&2
+  exit 1
 fi
 python_bin="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$python_bin")"
 python_root="$(dirname "$(dirname "$python_bin")")"
@@ -88,6 +90,10 @@ for candidate in "$runtime/python/bin/python3.14" "$runtime/python/bin/python3" 
 done
 if [ -z "$runtime_python" ]; then
   echo "Error: Bundled Python executable not found." >&2
+  exit 1
+fi
+if otool -L "$runtime_python" | grep -Eq '(/opt/homebrew|/usr/local)'; then
+  echo "Error: Bundled Python links outside the app bundle." >&2
   exit 1
 fi
 

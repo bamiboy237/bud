@@ -1,6 +1,6 @@
 [project]
 name = "bud"
-version = "0.2.1"
+version = "0.2.2"
 description = "A personal AI teammate"
 license = "MIT"
 license-files = ["LICENSE"]
