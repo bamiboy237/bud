@@ -1,4 +1,9 @@
-use std::{env, path::Path, process::Stdio, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use reqwest::{Client, Method, Response, Url};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -244,16 +249,41 @@ async fn checked(response: reqwest::Result<Response>) -> Result<Response> {
     .to_owned())
 }
 
+fn bundled_runtime() -> Option<(PathBuf, PathBuf)> {
+    let executable = env::current_exe().ok()?;
+    let contents = executable.parent()?.parent()?;
+    let runtime = contents.join("Resources").join("runtime");
+    if !runtime.join("src/bud/core/server.py").is_file() {
+        return None;
+    }
+    let python = [
+        "python/bin/python3.14",
+        "python/bin/python3",
+        "python/bin/python",
+    ]
+    .into_iter()
+    .map(|relative| runtime.join(relative))
+    .find(|candidate| candidate.is_file())?;
+    Some((runtime, python))
+}
+
 async fn local_server() -> Result<(String, String, Child)> {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("desktop-rune lives inside Bud");
+    let bundled = bundled_runtime();
     let root = env::var_os("BUD_SOURCE_ROOT")
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .filter(|path| path.join("src/bud/core/server.py").is_file())
+        .or_else(|| bundled.as_ref().map(|(root, _)| root.clone()))
         .unwrap_or_else(|| checkout.to_path_buf());
     let project_python = root.join(".venv/bin/python");
     let python = env::var_os("BUD_PYTHON")
+        .or_else(|| {
+            bundled.as_ref().and_then(|(bundled_root, python)| {
+                (bundled_root == &root).then(|| python.as_os_str().to_os_string())
+            })
+        })
         .or_else(|| {
             project_python
                 .is_file()

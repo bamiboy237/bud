@@ -63,6 +63,6 @@ worktrees/
 # Local backup of the retired Python TUI (history keeps it)
 archive/
 
-# macOS companion build output
-mac/.build/
-mac/build/
+# Desktop app build output
+desktop-rune/target/
+desktop-rune/build/
